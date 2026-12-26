@@ -42,12 +42,11 @@ dev = [
     "mypy>=1.15.0,<2.5.0",
 ]
 docs = [
-    "furo<2026.0.0",
-    "myst-parser>=1.0.0",
-    "sphinx>=6.2.0,<9.0.0",
-    "sphinx-rtd-theme>=3.0.2,<4.0.0",
-    "sphinxcontrib-mermaid>=0.9.2,<2.2.0",
-    "sphinx-argparse>=0.5.0",
+    "furo<2026.0.0; python_version >= '3.13'",
+    "myst-parser>=1.0.0; python_version >= '3.13'",
+    "sphinx>=9.2.0,<10.0.0; python_version >= '3.13'",
+    "sphinxcontrib-mermaid>=0.9.2,<2.2.0; python_version >= '3.13'",
+    "sphinx-argparse>=0.5.0; python_version >= '3.13'",
 ]
 pre-commit = ["pre-commit==4.7.0"]
 audit = ["pip-audit==2.10.1"]
@@ -454,12 +453,6 @@ constraint-dependencies = [
     "opentelemetry-api>=1.45.2",
     "apache-airflow-providers-smtp>=3.2.2",
     "filelock>=4.3.0",
-]
-# Sphinx <=9.1.x (the last line supporting Python 3.12) caps docutils<0.23, while
-# docutils<0.23.1 is affected by CVE-2026-144963 (GHSA-c3cf-rq9c-2hg9) and
-# CVE-2026-144966 (GHSA-v94f-35v7-v735). Override docutils in the workspace lockfile
-# until Sphinx supports Python 3.12+ with docutils>=0.23.1 or Python 3.12 is dropped.
-override-dependencies = [
     "docutils>=0.23.1",
 ]
 

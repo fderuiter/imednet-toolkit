@@ -812,7 +812,7 @@ jobs:
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           extra-groups: "docs"
 
       - name: Restore Docs Mypy Cache
@@ -820,9 +820,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .mypy_cache/docs
-          key: mypy-docs-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          key: mypy-docs-${{ runner.os }}-py3.13-${{ hashFiles('uv.lock', 'pyproject.toml') }}
           restore-keys: |
-            mypy-docs-${{ runner.os }}-py3.12-
+            mypy-docs-${{ runner.os }}-py3.13-
 
       - name: Build and Validate Documentation
         run: uv run --group docs python scripts/build_docs.py --mypy-cache-dir .mypy_cache/docs
@@ -832,7 +832,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .mypy_cache/docs
-          key: mypy-docs-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
+          key: mypy-docs-${{ runner.os }}-py3.13-${{ hashFiles('uv.lock', 'pyproject.toml') }}
 
       - name: Restore Playwright Chromium Cache
         id: cache-playwright
@@ -1039,7 +1039,7 @@ jobs:
       - name: Setup Workspace
         uses: ./.github/actions/setup-workspace
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           extra-groups: "docs"
 
       - name: Restore Playwright Chromium Cache

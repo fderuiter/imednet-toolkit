@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 from defusedxml import ElementTree as DefusedET
-from docs import conf as docs_conf
 from scripts.validate_docs import check_built_html_seo, check_sphinx_seo_configuration
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -18,6 +17,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 @pytest.mark.unit
 def test_conf_sets_empty_templates_path_and_seo_hooks() -> None:
     """Verify docs/conf.py sets templates_path = [] and passes static SEO config check."""
+    pytest.importorskip("sphinx")
+    from docs import conf as docs_conf
+
     assert docs_conf.templates_path == []
     assert check_sphinx_seo_configuration(REPO_ROOT) is False
 
@@ -25,6 +27,9 @@ def test_conf_sets_empty_templates_path_and_seo_hooks() -> None:
 @pytest.mark.unit
 def test_conf_resolves_compatible_mermaid_version() -> None:
     """Verify docs/conf.py selects Mermaid 10.2.0 for 0.x and >=10.3.0 for sphinxcontrib-mermaid >=1.0."""
+    pytest.importorskip("sphinx")
+    from docs import conf as docs_conf
+
     assert docs_conf._resolve_mermaid_version("0.9.2") == "10.2.0"
     assert docs_conf._resolve_mermaid_version("2.1.1") == "11.12.1"
     assert docs_conf._resolve_mermaid_version("invalid") == "10.2.0"
@@ -45,6 +50,7 @@ def test_check_sphinx_seo_configuration_detects_invalid_configs(tmp_path: Path) 
 @pytest.mark.unit
 def test_sphinx_seo_hooks_emit_meta_tags_sitemap_robots_and_404(tmp_path: Path) -> None:
     """Verify native Sphinx hooks generate social metadata, sitemap.xml, robots.txt, and 404.html."""
+    pytest.importorskip("sphinx")
     src_dir = tmp_path / "docs"
     out_dir = tmp_path / "_build" / "html"
     doctree_dir = tmp_path / "_build" / "doctrees"

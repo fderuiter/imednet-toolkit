@@ -1776,6 +1776,7 @@ def test_showcase_mock_data_matches_postman_contract_schemas() -> None:
 
 def test_pyodide_study_key_defaults_to_canonical_study() -> None:
     """Verify docs/conf.py and thebe_pyodide.js default IMEDNET_STUDY_KEY to 'STUDY'."""
+    pytest.importorskip("sphinx")
     from docs.conf import pyodide_config
 
     assert pyodide_config["env"]["IMEDNET_STUDY_KEY"] == "STUDY"

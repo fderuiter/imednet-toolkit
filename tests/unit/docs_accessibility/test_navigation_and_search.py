@@ -12,6 +12,7 @@ from tests.unit.docs_accessibility._helpers import REPO_ROOT
 @pytest.mark.unit
 def test_navigation_keyboard_css_and_controller_contracts() -> None:
     """Verify conf.py, custom.css, and navigation.js contracts for switches, drawers, and modindex."""
+    pytest.importorskip("sphinx")
     from docs import conf as docs_conf
 
     assert docs_conf.templates_path == []

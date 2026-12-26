@@ -68,6 +68,7 @@ from imednet.models.records import Record
 
 def _load_docs_conf():
     """Load docs/conf.py as an isolated module for direct hook testing."""
+    pytest.importorskip("sphinx")
     conf_path = Path(__file__).resolve().parents[2] / "docs" / "conf.py"
     spec = importlib.util.spec_from_file_location("_test_docs_conf", conf_path)
     assert spec is not None and spec.loader is not None
@@ -332,6 +333,7 @@ def test_check_cli_snippets_validates_flags_against_parser(tmp_path: Path) -> No
 
 def test_sphinx_html_renders_curated_core_pagination_sdk_and_endpoints(tmp_path: Path) -> None:
     """Mini Sphinx HTML build with docs/conf.py renders core, pagination, SDK, and endpoint pages."""
+    pytest.importorskip("sphinx")
     repo_root = Path(__file__).resolve().parents[2]
     src_dir = tmp_path / "docs"
     api_dir = src_dir / "reference" / "api"
@@ -753,6 +755,7 @@ def test_build_docs_main_honors_skip_linkcheck_and_mypy_cache_dir(
 
 def _load_api_reference_ext():
     """Load docs/_ext/api_reference.py directly for isolated helper testing."""
+    pytest.importorskip("sphinx")
     ext_path = Path(__file__).resolve().parents[2] / "docs" / "_ext" / "api_reference.py"
     spec = importlib.util.spec_from_file_location("_test_api_reference_ext", ext_path)
     assert spec is not None and spec.loader is not None
@@ -846,6 +849,7 @@ def test_sphinx_html_renders_overloads_enums_dataclasses_typeddicts_protocols_an
     tmp_path: Path,
 ) -> None:
     """Strict Sphinx HTML build renders overloads, Enums, dataclasses, TypedDicts, Protocols, and BaseModels."""
+    pytest.importorskip("sphinx")
     repo_root = Path(__file__).resolve().parents[2]
     src_dir = tmp_path / "docs"
     api_dir = src_dir / "reference" / "api"
@@ -1843,6 +1847,7 @@ def test_check_duckdb_relations_parity_passes_repo_and_rejects_stale_names(tmp_p
 
 def test_sphinx_shadowed_methods_and_spi_compliance_html_links(tmp_path: Path) -> None:
     """Sphinx renders RecordRevision.validate_chain and resolves imednet.spi.* and imednet.datadict.* links."""
+    pytest.importorskip("sphinx")
     repo_root = Path(__file__).resolve().parents[2]
     src_dir = tmp_path / "docs_src"
     html_dir = tmp_path / "html_out"
@@ -2434,3 +2439,52 @@ def test_md_link_regex_bounded_time_on_backtick_heavy_input() -> None:
 
     assert match is None
     assert elapsed < 0.5
+
+
+def test_qualify_builtin_type_xrefs_prevents_attribute_collision() -> None:
+    """qualify_builtin_type_xrefs qualifies builtin py:class xrefs while preserving other xrefs."""
+    pytest.importorskip("sphinx")
+    from docutils import nodes
+    from sphinx import addnodes
+
+    _load_docs_conf()
+    import api_reference
+
+    doctree = nodes.document("", nodes.Element())
+    builtin_type_xref = addnodes.pending_xref(
+        "",
+        nodes.emphasis("", "type"),
+        refdomain="py",
+        reftype="class",
+        reftarget="type",
+        refspecific=True,
+    )
+    attr_type_xref = addnodes.pending_xref(
+        "",
+        nodes.literal("", "type"),
+        refdomain="py",
+        reftype="attr",
+        reftarget="type",
+        refspecific=True,
+    )
+    custom_class_xref = addnodes.pending_xref(
+        "",
+        nodes.emphasis("", "Study"),
+        refdomain="py",
+        reftype="class",
+        reftarget="Study",
+        refspecific=True,
+    )
+    doctree += [builtin_type_xref, attr_type_xref, custom_class_xref]
+
+    api_reference.qualify_builtin_type_xrefs(None, doctree)
+
+    assert builtin_type_xref["reftarget"] == "builtins.type"
+    assert "refspecific" not in builtin_type_xref
+    assert builtin_type_xref.astext() == "type"
+
+    assert attr_type_xref["reftarget"] == "type"
+    assert attr_type_xref["refspecific"] is True
+
+    assert custom_class_xref["reftarget"] == "Study"
+    assert custom_class_xref["refspecific"] is True

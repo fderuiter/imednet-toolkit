@@ -1794,6 +1794,9 @@ autodoc_default_options = {
     "show-inheritance": True,
 }
 autodoc_class_signature = "separated"
+# Sphinx 9+ requires legacy class-based autodoc for custom Documenter subclasses
+# registered by docs/_ext/api_reference.py.
+autodoc_use_legacy_class_based = True
 
 # Napoleon – enforce Google-style docstrings.
 napoleon_google_docstring = True

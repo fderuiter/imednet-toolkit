@@ -441,6 +441,7 @@ __result__ = {
 @pytest.mark.unit
 def test_pyodide_cells_sphinx_extension_and_conf() -> None:
     """Verify native Sphinx Pyodide extension directives, HTML context hooks, and conf.py config."""
+    pytest.importorskip("sphinx")
     from docs import conf as docs_conf
     from docs._ext.pyodide_cells import (
         PyodideButtonNode,

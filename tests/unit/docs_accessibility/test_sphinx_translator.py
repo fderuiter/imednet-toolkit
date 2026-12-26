@@ -8,6 +8,7 @@ import pytest
 @pytest.mark.unit
 def test_accessible_html5_translator_toctree_caption_aria_levels(tmp_path: Path) -> None:
     """Verify _AccessibleHTML5Translator emits contextual aria-level on toctree captions (WCAG 4.1.2, 1.3.1, ARIA12, G141)."""
+    pytest.importorskip("sphinx")
     from docs import conf as docs_conf
     from docutils import nodes
     from docutils.utils import new_document
@@ -181,6 +182,7 @@ def test_accessible_html5_translator_toctree_caption_aria_levels(tmp_path: Path)
 @pytest.mark.unit
 def test_accessible_translator_link_labels_and_viewcode_backlinks(tmp_path: Path) -> None:
     """Verify target-specific aria-labels on a.headerlink, [source], and [docs] links."""
+    pytest.importorskip("sphinx")
     from docs import conf as docs_conf
     from docutils import nodes
     from docutils.utils import new_document
@@ -384,6 +386,7 @@ def test_accessible_translator_link_labels_and_viewcode_backlinks(tmp_path: Path
 @pytest.mark.unit
 def test_accessible_html5_translator_card_rubric_aria_levels(tmp_path: Path) -> None:
     """Verify _AccessibleHTML5Translator emits contextual aria-level only on card-title rubrics."""
+    pytest.importorskip("sphinx")
     from docs import conf as docs_conf
     from docutils import nodes
     from docutils.utils import new_document
