@@ -10,8 +10,15 @@ import os
 import secrets
 import stat
 import sys
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
+
+if sys.platform == "win32":  # pragma: no cover - Windows-only advisory locking
+    import msvcrt
+else:
+    import fcntl
 
 from imednet.auth.credentials import Credentials, CredentialStore
 from imednet.errors.validation import ConfigurationError
@@ -29,6 +36,8 @@ _VAULT_PAYLOAD_VERSION = 2
 _PBKDF2_ITERATIONS = 600_000
 _MIN_PBKDF2_ITERATIONS = 100_000
 _VALID_BACKENDS = ("auto", "keyring", "vault", "none")
+_VAULT_THREAD_LOCKS_GUARD = threading.Lock()
+_VAULT_THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
 __all__ = [
     "CREDENTIAL_BACKEND_ENV",
@@ -299,6 +308,40 @@ class KeyringCredentialStore:
         )
 
 
+def _get_vault_thread_lock(lock_path: Path) -> threading.Lock:
+    """Return a process-local threading lock keyed by normalized *lock_path*."""
+    try:
+        key = lock_path.resolve()
+    except OSError:
+        key = lock_path.absolute()
+    with _VAULT_THREAD_LOCKS_GUARD:
+        lock = _VAULT_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _VAULT_THREAD_LOCKS[key] = lock
+        return lock
+
+
+def _acquire_os_lock(fd: int) -> None:
+    """Acquire an exclusive OS advisory lock on open file descriptor *fd*."""
+    if sys.platform == "win32":  # pragma: no cover - Windows-only advisory locking
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\0")
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _release_os_lock(fd: int) -> None:
+    """Release an OS advisory lock on open file descriptor *fd*."""
+    if sys.platform == "win32":  # pragma: no cover - Windows-only advisory locking
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def _derive_fernet_key_from_passphrase(
     passphrase: str,
     *,
@@ -379,24 +422,86 @@ class EncryptedFileCredentialStore:
         """Return True when a Fernet key or passphrase is configured."""
         return self._effective_key() is not None or self._effective_passphrase() is not None
 
-    def _resolve_write_material(self) -> tuple[bytes, dict[str, Any]]:
+    def _lock_path(self) -> Path:
+        """Return the persistent sibling lock file path for this vault."""
+        return self._path.with_name(f"{self._path.name}.lock")
+
+    def _ensure_parent_dir(self) -> Path:
+        """Create the vault parent directory and restrict mode to ``0700`` when appropriate."""
+        parent = self._path.parent
+        parent_existed = parent.exists()
+        parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix" and (not parent_existed or _is_default_vault_dir(parent)):
+            with contextlib.suppress(OSError):
+                os.chmod(parent, 0o700)
+        return parent
+
+    @contextlib.contextmanager
+    def _vault_lock(self) -> Iterator[None]:
+        """Serialize vault mutations across threads and processes via a sibling ``.lock`` file."""
+        lock_path = self._lock_path()
+        with _get_vault_thread_lock(lock_path):
+            self._ensure_parent_dir()
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                if os.name == "posix":
+                    os.chmod(lock_path, 0o600)
+                _acquire_os_lock(fd)
+                try:
+                    yield
+                finally:
+                    with contextlib.suppress(OSError):
+                        _release_os_lock(fd)
+            finally:
+                os.close(fd)
+
+    def _build_fernet_write_material(self) -> tuple[bytes, dict[str, Any]] | None:
         key_bytes = self._effective_key()
-        if key_bytes is not None:
-            return key_bytes, {"version": _VAULT_PAYLOAD_VERSION, "kdf": "fernet"}
+        if key_bytes is None:
+            return None
+        return key_bytes, {"version": _VAULT_PAYLOAD_VERSION, "kdf": "fernet"}
+
+    def _build_pbkdf2_write_material(self) -> tuple[bytes, dict[str, Any]] | None:
         passphrase = self._effective_passphrase()
-        if passphrase is not None:
-            salt = secrets.token_bytes(16)
-            derived = _derive_fernet_key_from_passphrase(
-                passphrase,
-                salt=salt,
-                iterations=_PBKDF2_ITERATIONS,
-            )
-            return derived, {
-                "version": _VAULT_PAYLOAD_VERSION,
-                "kdf": "pbkdf2-sha256",
-                "iterations": _PBKDF2_ITERATIONS,
-                "salt": base64.urlsafe_b64encode(salt).decode("ascii"),
-            }
+        if passphrase is None:
+            return None
+        salt = secrets.token_bytes(16)
+        derived = _derive_fernet_key_from_passphrase(
+            passphrase,
+            salt=salt,
+            iterations=_PBKDF2_ITERATIONS,
+        )
+        return derived, {
+            "version": _VAULT_PAYLOAD_VERSION,
+            "kdf": "pbkdf2-sha256",
+            "iterations": _PBKDF2_ITERATIONS,
+            "salt": base64.urlsafe_b64encode(salt).decode("ascii"),
+        }
+
+    def _resolve_write_material(
+        self,
+        *,
+        preferred_kdf: str | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        if preferred_kdf == "pbkdf2-sha256":
+            material = self._build_pbkdf2_write_material()
+            if material is None:
+                raise ConfigurationError(
+                    f"Encrypted credential vault requires {VAULT_PASSPHRASE_ENV} to write."
+                )
+            return material
+        if preferred_kdf == "fernet":
+            material = self._build_fernet_write_material()
+            if material is None:
+                raise ConfigurationError(
+                    f"Encrypted credential vault requires {VAULT_KEY_ENV} to write."
+                )
+            return material
+        if preferred_kdf is not None:
+            raise ValueError(f"Unsupported vault KDF: {preferred_kdf!r}")
+        material = self._build_fernet_write_material() or self._build_pbkdf2_write_material()
+        if material is not None:
+            return material
         raise ConfigurationError(
             "Encrypted credential vault requires a key or passphrase "
             f"(set {VAULT_KEY_ENV} or {VAULT_PASSPHRASE_ENV})."
@@ -433,7 +538,7 @@ class EncryptedFileCredentialStore:
             )
         raise ValueError(f"Unsupported vault KDF: {kdf_name!r}")
 
-    def _decrypt_vault_payload(self) -> tuple[Credentials | None, dict[str, Credentials]]:
+    def _decrypt_vault_payload(self) -> tuple[Credentials | None, dict[str, Credentials], str]:
         raw_envelope = self._path.read_text(encoding="utf-8")
         envelope = json.loads(raw_envelope)
         if not isinstance(envelope, dict) or not isinstance(envelope.get("ciphertext"), str):
@@ -446,15 +551,19 @@ class EncryptedFileCredentialStore:
                 "Install it with: pip install 'imednet[crypto]'"
             ) from None
         key_bytes = self._resolve_read_key(envelope)
+        kdf_name = str(envelope["kdf"])
         plaintext = (
             Fernet(key_bytes).decrypt(envelope["ciphertext"].encode("ascii")).decode("utf-8")
         )
-        return _parse_vault_payload(plaintext)
+        default_creds, profiles = _parse_vault_payload(plaintext)
+        return default_creds, profiles, kdf_name
 
     def _write_vault_payload(
         self,
         default_creds: Credentials | None,
         profiles: dict[str, Credentials],
+        *,
+        preferred_kdf: str | None = None,
     ) -> None:
         try:
             from cryptography.fernet import Fernet
@@ -463,18 +572,15 @@ class EncryptedFileCredentialStore:
                 "Encrypted vault backend requires the optional crypto extra. "
                 "Install it with: pip install 'imednet[crypto]'"
             ) from None
-        key_bytes, header = self._resolve_write_material()
+        key_bytes, header = self._resolve_write_material(preferred_kdf=preferred_kdf)
         plaintext = _serialize_vault_payload(default_creds, profiles).encode("utf-8")
         ciphertext = Fernet(key_bytes).encrypt(plaintext).decode("ascii")
         envelope = {**header, "ciphertext": ciphertext}
         serialized = json.dumps(envelope, separators=(",", ":")) + "\n"
 
         parent = self._path.parent
-        parent_existed = parent.exists()
-        parent.mkdir(parents=True, exist_ok=True)
-        if os.name == "posix" and (not parent_existed or _is_default_vault_dir(parent)):
-            with contextlib.suppress(OSError):
-                os.chmod(parent, 0o700)
+        if not parent.exists():
+            parent = self._ensure_parent_dir()
 
         tmp_name = f".{self._path.name}.{secrets.token_hex(8)}.tmp"
         tmp_path = parent / tmp_name
@@ -499,46 +605,52 @@ class EncryptedFileCredentialStore:
         """Decrypt and return stored credentials for this profile, or ``None`` if absent."""
         if not self._path.exists():
             return None
-        default_creds, profiles = self._decrypt_vault_payload()
+        try:
+            default_creds, profiles, _ = self._decrypt_vault_payload()
+        except FileNotFoundError:
+            return None
         if self._profile is None:
             return default_creds
         return profiles.get(self._profile)
 
     def set_credentials(self, credentials: Credentials) -> None:
         """Encrypt *credentials* for this profile and atomically write the ``0600`` vault file."""
-        if self._path.exists():
-            default_creds, profiles = self._decrypt_vault_payload()
-        else:
-            default_creds, profiles = None, {}
-        if self._profile is None:
-            default_creds = credentials
-        else:
-            profiles[self._profile] = credentials
-        self._write_vault_payload(default_creds, profiles)
+        with self._vault_lock():
+            if self._path.exists():
+                default_creds, profiles, existing_kdf = self._decrypt_vault_payload()
+            else:
+                default_creds, profiles, existing_kdf = None, {}, None
+            if self._profile is None:
+                default_creds = credentials
+            else:
+                profiles[self._profile] = credentials
+            self._write_vault_payload(default_creds, profiles, preferred_kdf=existing_kdf)
 
     def clear(self) -> None:
         """Remove this profile's credentials and delete the vault file only when empty."""
-        if not self._path.exists():
-            return
-        if not self.has_unlock_material():
-            raise ConfigurationError(
-                "Encrypted credential vault requires a key or passphrase to clear "
-                f"(set {VAULT_KEY_ENV} or {VAULT_PASSPHRASE_ENV}, or use clear_all() "
-                "to delete the entire vault file)."
-            )
-        default_creds, profiles = self._decrypt_vault_payload()
-        if self._profile is None:
-            default_creds = None
-        else:
-            profiles.pop(self._profile, None)
-        if default_creds is None and not profiles:
-            self._path.unlink(missing_ok=True)
-            return
-        self._write_vault_payload(default_creds, profiles)
+        with self._vault_lock():
+            if not self._path.exists():
+                return
+            if not self.has_unlock_material():
+                raise ConfigurationError(
+                    "Encrypted credential vault requires a key or passphrase to clear "
+                    f"(set {VAULT_KEY_ENV} or {VAULT_PASSPHRASE_ENV}, or use clear_all() "
+                    "to delete the entire vault file)."
+                )
+            default_creds, profiles, existing_kdf = self._decrypt_vault_payload()
+            if self._profile is None:
+                default_creds = None
+            else:
+                profiles.pop(self._profile, None)
+            if default_creds is None and not profiles:
+                self._path.unlink(missing_ok=True)
+                return
+            self._write_vault_payload(default_creds, profiles, preferred_kdf=existing_kdf)
 
     def clear_all(self) -> None:
         """Delete the entire encrypted vault file without requiring decryption."""
-        self._path.unlink(missing_ok=True)
+        with self._vault_lock():
+            self._path.unlink(missing_ok=True)
 
     def file_mode_octal(self) -> str | None:
         """Return POSIX permission bits (e.g. ``'0600'``) if the vault file exists."""
