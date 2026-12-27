@@ -830,3 +830,162 @@ async def test_tui_reload_simulation_toggle_and_profile_switch_with_credential_s
         assert app.sdk.config.profile == "staging"
         assert app.sdk.config.default_study_key == "STAGING-STUDY-02"
         assert dashboard.selected_study_key == "STAGING-STUDY-02"
+
+
+@pytest.mark.asyncio
+async def test_tui_vault_named_profiles_ignore_cwd_dotenv_and_preserve_oidc_leeway(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TUI launch, reload, simulation toggle, and profile switch ignore CWD .env and keep oidc_leeway."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+    from imednet.spi.cli import PROFILES_FILE_ENV, build_profile_sdk, load_profile_registry
+
+    (tmp_path / ".env").write_text(
+        "IMEDNET_API_KEY=cwd-api-override\n"  # pragma: allowlist secret
+        "IMEDNET_SECURITY_KEY=cwd-sec-override\n"  # pragma: allowlist secret
+        "IMEDNET_OIDC_TOKEN=cwd-oidc-override\n"  # pragma: allowlist secret
+        "IMEDNET_BASE_URL=https://cwd.example.com\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "tui_cwd_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    for var in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    uat_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat")
+    uat_store.set_credentials(
+        Credentials(oidc_token="vault-uat-oidc-v1")  # pragma: allowlist secret
+    )
+    prod_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod")
+    prod_store.set_credentials(
+        Credentials(
+            api_key="vault-prod-api",  # pragma: allowlist secret
+            security_key="vault-prod-sec",  # pragma: allowlist secret
+        )
+    )
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://uat.imednetapi.com",
+            environment="UAT",
+            auth_mode="oidc",
+            study_key="UAT-STUDY-01",
+            oidc_leeway=30.0,
+        ),
+        activate=True,
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            environment="PROD",
+            study_key="PROD-STUDY-01",
+            oidc_leeway=45.0,
+        ),
+        path=cfg_path,
+    )
+
+    registry = load_profile_registry()
+    uat_profile = registry.get("uat")
+    prod_profile = registry.get("prod")
+    assert uat_profile is not None and prod_profile is not None
+
+    def _real_config_builder(
+        profile: ProfileSpec,
+        *,
+        credential_source: Any = None,
+        simulation_override: bool | None = None,
+    ) -> MagicMock:
+        with build_profile_sdk(
+            profile,
+            credential_source=credential_source,
+            simulation_override=simulation_override,
+        ) as real_sdk:
+            cfg = real_sdk.config
+        mock_sdk = _make_mock_sdk(
+            base_url=cfg.base_url or "https://simulation.local",
+            api_key=cfg.api_key,
+            security_key=cfg.security_key,
+            oidc_token=cfg.oidc_token,
+            simulation_mode=cfg.simulation_mode,
+            studies=[
+                Study(
+                    study_key=cfg.default_study_key or "SIM-STUDY",
+                    study_name="Test Study",
+                )
+            ],
+        )
+        mock_sdk.config = cfg
+        mock_sdk.profile = cfg.profile
+        mock_sdk.default_study_key = cfg.default_study_key
+        return mock_sdk
+
+    initial_sdk = _real_config_builder(uat_profile)
+    assert initial_sdk.config.oidc_token == "vault-uat-oidc-v1"  # noqa: S105
+    assert initial_sdk.config.base_url == "https://uat.imednetapi.com"
+    assert initial_sdk.config.oidc_verification is not None
+    assert initial_sdk.config.oidc_verification.leeway == 30.0
+
+    app = ImednetTuiApp(
+        initial_sdk,
+        profile=uat_profile,
+        available_profiles=[uat_profile, prod_profile],
+        study_key="UAT-STUDY-01",
+        sdk_builder=_real_config_builder,
+        owns_sdk=True,
+    )
+
+    async with app.run_test(size=(120, 32)) as pilot:
+        await _settle(pilot)
+
+        # 1. Reload credentials ignores CWD .env and preserves oidc_leeway
+        uat_store.set_credentials(
+            Credentials(oidc_token="vault-uat-oidc-v2")  # pragma: allowlist secret
+        )
+        app.action_reload_credentials()
+        await _settle(pilot)
+        assert app.sdk.config.oidc_token == "vault-uat-oidc-v2"  # noqa: S105
+        assert app.sdk.config.base_url == "https://uat.imednetapi.com"
+        assert app.sdk.config.oidc_verification is not None
+        assert app.sdk.config.oidc_verification.leeway == 30.0
+
+        # 2. Simulation toggle on/off returns to vault-backed UAT profile without CWD .env leakage
+        app.action_toggle_simulation()
+        await _settle(pilot)
+        assert app.sdk.config.simulation_mode is True
+
+        app.action_toggle_simulation()
+        await _settle(pilot)
+        assert app.sdk.config.simulation_mode is False
+        assert app.sdk.config.oidc_token == "vault-uat-oidc-v2"  # noqa: S105
+        assert app.sdk.config.base_url == "https://uat.imednetapi.com"
+        assert app.sdk.config.oidc_verification is not None
+        assert app.sdk.config.oidc_verification.leeway == 30.0
+
+        # 3. Profile switch to 'prod' uses vault credentials, base_url=None, and oidc_leeway=45.0
+        app._apply_profile_switch(prod_profile, preserve_state=False)
+        await _settle(pilot)
+        assert app.sdk.config.api_key == "vault-prod-api"  # pragma: allowlist secret
+        assert app.sdk.config.security_key == "vault-prod-sec"  # pragma: allowlist secret
+        assert app.sdk.config.base_url is None
+        assert app.sdk.config.oidc_verification is not None
+        assert app.sdk.config.oidc_verification.leeway == 45.0

@@ -765,3 +765,146 @@ async def test_sdk_async_sdk_and_clients_propagate_oidc_verification(
         oidc_verification=custom_verification,
     ) as async_client:
         assert async_client.config.oidc_verification == custom_verification
+
+
+def test_resolve_profile_config_propagates_oidc_leeway_and_isolates_cwd_dotenv_public_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """resolve_profile_config preserves oidc_leeway across sources and isolates CWD .env pubkeys."""
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    now = int(time.time())
+    prod_secret = "prod-leeway-hmac-secret"  # pragma: allowlist secret
+    expired_within_leeway_token = _make_hs256_jwt(
+        {
+            "sub": "leeway-user",
+            "iss": "https://prod.idp.example",
+            "aud": "prod-aud",
+            "exp": now - 20,
+        },
+        prod_secret,
+    )
+
+    (tmp_path / ".env").write_text(
+        "PROD_OIDC_PUBKEY=cwd-leaked-secret\n"  # pragma: allowlist secret
+        "IMEDNET_OIDC_TOKEN=cwd-leaked-token\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_PROFILES_FILE", str(tmp_path / "missing-profiles.toml"))
+    for var in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "PROD_OIDC_PUBKEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            base_url="https://edc.prod.imednetapi.com",
+            auth_mode="oidc",
+            oidc_issuer="https://prod.idp.example",
+            oidc_audience="prod-aud",
+            oidc_algorithms=("HS256",),
+            oidc_public_key_env="PROD_OIDC_PUBKEY",
+            oidc_leeway=45.0,
+        ),
+        path=cfg_path,
+    )
+
+    # 1. Named profile ignores PROD_OIDC_PUBKEY in CWD .env while preserving oidc_leeway=45.0
+    prod_spec = load_profile_registry().get("prod")
+    assert prod_spec is not None
+    assert prod_spec.oidc_leeway == 45.0
+
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", expired_within_leeway_token)
+    cfg_no_env_key = resolve_profile_config(prod_spec)
+    assert cfg_no_env_key.oidc_verification is not None
+    assert cfg_no_env_key.oidc_verification.leeway == 45.0
+    assert cfg_no_env_key.oidc_verification.public_key is None
+
+    # 2. With PROD_OIDC_PUBKEY in os.environ, build_profile_sdk verifies JWT with 45.0s leeway
+    monkeypatch.setenv("PROD_OIDC_PUBKEY", prod_secret)
+    with build_profile_sdk(prod_spec) as prod_sdk:
+        assert prod_sdk.config.oidc_verification is not None
+        assert prod_sdk.config.oidc_verification.leeway == 45.0
+        assert isinstance(prod_sdk.auth, OIDCAuth)
+        assert prod_sdk.auth.leeway == 45.0
+        assert prod_sdk.auth.get_user_id() == "leeway-user"
+
+    # 3. Legacy profiles.toml propagates oidc_leeway
+    legacy_toml = tmp_path / "legacy_profiles.toml"
+    legacy_toml.write_text(
+        """
+[profiles.legacy-oidc]
+base_url = "https://uat.imednetapi.com"
+auth_mode = "oidc"
+oidc_issuer = "https://prod.idp.example"
+oidc_leeway = 30.0
+""",
+        encoding="utf-8",
+    )
+    legacy_spec = load_profile_registry(legacy_toml).get("legacy-oidc")
+    assert legacy_spec is not None
+    legacy_cfg = resolve_profile_config(legacy_spec)
+    assert legacy_cfg.oidc_verification is not None
+    assert legacy_cfg.oidc_verification.leeway == 30.0
+
+    # 4. Explicit profile env_file falls back to IMEDNET_OIDC_LEEWAY when profile.oidc_leeway is None
+    env_file = tmp_path / "uat.env"
+    env_file.write_text(
+        f"IMEDNET_OIDC_TOKEN={expired_within_leeway_token}\n"
+        f"IMEDNET_OIDC_PUBLIC_KEY={prod_secret}\n"
+        "IMEDNET_OIDC_ISSUER=https://prod.idp.example\n"
+        "IMEDNET_OIDC_AUDIENCE=prod-aud\n"
+        "IMEDNET_OIDC_ALGORITHMS=HS256\n"
+        "IMEDNET_OIDC_LEEWAY=35.5\n",
+        encoding="utf-8",
+    )
+    env_file_spec = ProfileSpec(
+        name="uat-env-leeway",
+        base_url="https://uat.imednetapi.com",
+        auth_mode=AUTH_MODE_OIDC,
+        env_file=str(env_file),
+    )
+    env_file_cfg = resolve_profile_config(env_file_spec)
+    assert env_file_cfg.oidc_verification is not None
+    assert env_file_cfg.oidc_verification.leeway == 35.5
+
+    # 5. Explicit profile.oidc_leeway=0.0 overrides env_file IMEDNET_OIDC_LEEWAY
+    zero_leeway_spec = ProfileSpec(
+        name="uat-zero-leeway",
+        base_url="https://uat.imednetapi.com",
+        auth_mode=AUTH_MODE_OIDC,
+        env_file=str(env_file),
+        oidc_leeway=0.0,
+    )
+    zero_cfg = resolve_profile_config(zero_leeway_spec)
+    assert zero_cfg.oidc_verification is not None
+    assert zero_cfg.oidc_verification.leeway == 0.0
+
+    # 6. Invalid IMEDNET_OIDC_LEEWAY in env_file raises ConfigurationError
+    for bad_val, match in (
+        ("-5", "non-negative"),
+        ("not-a-float", "must be a number"),
+        ("inf", "finite"),
+    ):
+        bad_env = tmp_path / "bad_leeway.env"
+        bad_env.write_text(
+            f"IMEDNET_OIDC_TOKEN={expired_within_leeway_token}\nIMEDNET_OIDC_LEEWAY={bad_val}\n",
+            encoding="utf-8",
+        )
+        bad_spec = ProfileSpec(
+            name="uat-bad-leeway",
+            base_url="https://uat.imednetapi.com",
+            auth_mode=AUTH_MODE_OIDC,
+            env_file=str(bad_env),
+        )
+        with pytest.raises(ConfigurationError, match=match):
+            resolve_profile_config(bad_spec)

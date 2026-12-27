@@ -999,3 +999,235 @@ def test_resolve_profile_config_populates_profile_and_default_study_in_live_and_
     assert sim_cfg.simulation_mode is True
     assert sim_cfg.profile == "uat"
     assert sim_cfg.default_study_key == "STUDY-META-01"
+
+
+def test_resolve_profile_config_named_profile_matches_load_config_and_ignores_cwd_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vault-backed named profile ignores CWD .env credentials/base_url and matches load_config."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.config import dotenv_fallback_context, load_config
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    cwd_dotenv = tmp_path / ".env"
+    cwd_dotenv.write_text(
+        "IMEDNET_API_KEY=cwd-api-key\n"  # pragma: allowlist secret
+        "IMEDNET_SECURITY_KEY=cwd-sec-key\n"  # pragma: allowlist secret
+        "IMEDNET_OIDC_TOKEN=cwd-oidc-token\n"  # pragma: allowlist secret
+        "IMEDNET_BASE_URL=https://cwd.example.com\n"
+        "PROD_OIDC_PUBKEY=cwd-leaked-pubkey\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "prod_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    for var in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_BASE_URL",
+        "PROD_OIDC_PUBKEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod").set_credentials(
+        Credentials(
+            api_key="vault-prod-api",  # pragma: allowlist secret
+            security_key="vault-prod-sec",  # pragma: allowlist secret
+        )
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            oidc_public_key_env="PROD_OIDC_PUBKEY",
+            oidc_leeway=45.0,
+        ),
+        path=cfg_path,
+    )
+
+    env_before = dict(os.environ)
+    prod_spec = load_profile_registry().get("prod")
+    assert prod_spec is not None
+    assert prod_spec.oidc_leeway == 45.0
+
+    resolved = resolve_profile_config(prod_spec)
+    with dotenv_fallback_context(
+        {
+            "IMEDNET_API_KEY": "cwd-api-key",  # pragma: allowlist secret
+            "IMEDNET_SECURITY_KEY": "cwd-sec-key",  # pragma: allowlist secret
+            "IMEDNET_BASE_URL": "https://cwd.example.com",
+        }
+    ):
+        loaded = load_config(profile="prod", config_file=cfg_path)
+
+    assert resolved.api_key == "vault-prod-api"  # pragma: allowlist secret
+    assert resolved.security_key == "vault-prod-sec"  # pragma: allowlist secret
+    assert resolved.base_url is None
+    assert resolved.oidc_verification is not None
+    assert resolved.oidc_verification.leeway == 45.0
+    assert resolved.oidc_verification.public_key is None
+
+    assert resolved.api_key == loaded.api_key
+    assert resolved.security_key == loaded.security_key
+    assert resolved.base_url == loaded.base_url
+    assert resolved.oidc_verification == loaded.oidc_verification
+    assert dict(os.environ) == env_before
+
+
+def test_resolve_profile_config_explicit_default_profile_isolated_from_cwd_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit [profiles.default] in config.toml or profiles.toml never inherits CWD .env."""
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    (tmp_path / ".env").write_text(
+        "IMEDNET_API_KEY=cwd-api-key\n"  # pragma: allowlist secret
+        "IMEDNET_SECURITY_KEY=cwd-sec-key\n"  # pragma: allowlist secret
+        "IMEDNET_BASE_URL=https://cwd.example.com\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    for var in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # 1. Explicit [profiles.default] in config.toml
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    upsert_profile(ProfileConfig(name="default"), path=cfg_path)
+    toml_default = load_profile_registry().get("default")
+    assert toml_default is not None
+    with pytest.raises(ConfigurationError, match="API key and security key are required"):
+        resolve_profile_config(toml_default)
+
+    # 2. Explicit [profiles.default] in legacy profiles.toml
+    legacy_path = tmp_path / "profiles.toml"
+    legacy_path.write_text(
+        '[profiles.default]\nauth_mode = "api_key"\n',
+        encoding="utf-8",
+    )
+    legacy_default = load_profile_registry(legacy_path).get("default")
+    assert legacy_default is not None
+    assert legacy_default.config_source_path is None
+    with pytest.raises(ConfigurationError, match="API key and security key are required"):
+        resolve_profile_config(legacy_default)
+
+
+def test_resolve_profile_config_unscoped_default_tier_precedence_with_cwd_dotenv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Synthetic unscoped default profile resolves CredentialSource > env > vault > CWD .env."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.stores import EncryptedFileCredentialStore
+
+    (tmp_path / ".env").write_text(
+        "IMEDNET_API_KEY=cwd-default-api\n"  # pragma: allowlist secret
+        "IMEDNET_SECURITY_KEY=cwd-default-sec\n"  # pragma: allowlist secret
+        "IMEDNET_BASE_URL=https://cwd-default.example.com\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    vault_path = tmp_path / "unscoped_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    for var in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_BASE_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    synthetic_default = ProfileSpec(name="default")
+
+    # 1. Empty vault + empty env -> falls back to Tier 5 CWD .env
+    cfg_dotenv = resolve_profile_config(synthetic_default)
+    assert cfg_dotenv.api_key == "cwd-default-api"  # pragma: allowlist secret
+    assert cfg_dotenv.security_key == "cwd-default-sec"  # pragma: allowlist secret
+    assert cfg_dotenv.base_url == "https://cwd-default.example.com"
+
+    # 2. Tier 4 persistent CredentialStore overrides Tier 5 CWD .env
+    vault_store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    vault_store.set_credentials(
+        Credentials(
+            api_key="vault-default-api",  # pragma: allowlist secret
+            security_key="vault-default-sec",  # pragma: allowlist secret
+        )
+    )
+    cfg_vault = resolve_profile_config(synthetic_default)
+    assert cfg_vault.api_key == "vault-default-api"  # pragma: allowlist secret
+    assert cfg_vault.security_key == "vault-default-sec"  # pragma: allowlist secret
+
+    # 3. Tier 2 os.environ overrides Tier 4 vault and Tier 5 CWD .env
+    monkeypatch.setenv("IMEDNET_API_KEY", "env-default-api")
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "env-default-sec")
+    cfg_env = resolve_profile_config(synthetic_default)
+    assert cfg_env.api_key == "env-default-api"  # pragma: allowlist secret
+    assert cfg_env.security_key == "env-default-sec"  # pragma: allowlist secret
+
+    # 4. Tier 1 explicit CredentialSource overrides all lower tiers
+    explicit_source = MemoryCredentialStore(
+        Credentials(
+            api_key="source-default-api",  # pragma: allowlist secret
+            security_key="source-default-sec",  # pragma: allowlist secret
+        )
+    )
+    cfg_source = resolve_profile_config(synthetic_default, credential_source=explicit_source)
+    assert cfg_source.api_key == "source-default-api"  # pragma: allowlist secret
+    assert cfg_source.security_key == "source-default-sec"  # pragma: allowlist secret
+
+
+def test_load_profile_registry_legacy_parses_and_validates_oidc_leeway(tmp_path: Path) -> None:
+    """Legacy profiles.toml parses valid oidc_leeway values and rejects invalid ones."""
+    valid_file = tmp_path / "valid_profiles.toml"
+    valid_file.write_text(
+        """
+[profiles.prod]
+base_url = "https://api.imednet.com"
+oidc_leeway = 45.5
+
+[profiles.zero]
+base_url = "https://uat.imednetapi.com"
+oidc_leeway = 0
+""",
+        encoding="utf-8",
+    )
+    registry = load_profile_registry(valid_file)
+    prod = registry.get("prod")
+    zero = registry.get("zero")
+    assert prod is not None and prod.oidc_leeway == 45.5
+    assert zero is not None and zero.oidc_leeway == 0.0
+
+    for bad_line, match in (
+        ("oidc_leeway = -1.0", "non-negative"),
+        ("oidc_leeway = nan", "finite"),
+        ("oidc_leeway = inf", "finite"),
+        ("oidc_leeway = true", "must be a number"),
+        ('oidc_leeway = "10"', "must be a number"),
+    ):
+        bad_file = tmp_path / "bad_profiles.toml"
+        bad_file.write_text(f"[profiles.bad]\n{bad_line}\n", encoding="utf-8")
+        with pytest.raises(ConfigurationError, match=match):
+            load_profile_registry(bad_file)
