@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import os
 import stat
 import tempfile
@@ -16,9 +15,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
+from imednet._profile_resolution import (
+    ProfileResolutionOptions,
+    ProfileResolutionSpec,
+    filter_credentials_for_auth_mode,
+    load_cwd_dotenv,
+    load_profile_env_file,
+    normalize_auth_mode,
+    resolve_profile_auth,
+    resolve_profile_oidc_verification,
+)
 from imednet.auth.credentials import CredentialSource
 from imednet.config import Config, OIDCVerificationConfig, merge_config_overrides
 from imednet.constants import DEFAULT_BASE_URL
+from imednet.errors.hints import resolve_config_recovery_hint
 from imednet.errors.validation import ConfigurationError
 from imednet.profiles import (
     ProfileConfig,
@@ -162,17 +172,13 @@ def infer_auth_mode(
     """Resolve the display authentication mode (``OIDC``, ``API Key``, or ``Sim``)."""
     if simulation:
         return AUTH_MODE_SIM
-    if explicit and explicit.strip():
-        normalized = explicit.strip().lower().replace("-", "_").replace(" ", "_")
-        if normalized in {"sim", "simulation"}:
-            return AUTH_MODE_SIM
-        if normalized in {"oidc", "bearer", "token"}:
-            return AUTH_MODE_OIDC
-        if normalized in {"api_key", "apikey", "keys"}:
-            return AUTH_MODE_API_KEY
-        raise ConfigurationError(
-            f"Invalid profile auth_mode {explicit!r}; expected one of: oidc, api_key, sim"
-        )
+    normalized = normalize_auth_mode(explicit)
+    if normalized == "sim":
+        return AUTH_MODE_SIM
+    if normalized == "oidc":
+        return AUTH_MODE_OIDC
+    if normalized == "api_key":
+        return AUTH_MODE_API_KEY
     if oidc_token and oidc_token.strip():
         return AUTH_MODE_OIDC
     if (api_key and api_key.strip()) or (security_key and security_key.strip()):
@@ -521,90 +527,40 @@ def load_profile_registry(
 
 def _read_dotenv_file(env_file: Path | None) -> dict[str, str]:
     """Read key/value pairs from a ``.env`` file without mutating ``os.environ``."""
-    try:
-        from dotenv import dotenv_values, find_dotenv
-    except Exception:
-        if env_file is not None:
-            raise ConfigurationError(
-                f"Cannot read profile env_file '{env_file}': python-dotenv is not available"
-            ) from None
-        return {}
-    try:
-        if env_file is not None:
-            raw = dotenv_values(env_file)
-        else:
-            dotenv_path = find_dotenv(usecwd=True)
-            raw = dotenv_values(dotenv_path) if dotenv_path else {}
-    except Exception as exc:
-        if env_file is not None:
-            raise ConfigurationError(
-                f"Failed to read profile env_file '{env_file}': {type(exc).__name__}"
-            ) from None
-        return {}
-    return {
-        str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and v
-    }
+    if env_file is not None:
+        return load_profile_env_file(env_file, profile_name=str(env_file))
+    return load_cwd_dotenv()
 
 
-def _lookup_env_value(
-    var_name: str,
+def _build_resolution_spec(
+    profile: ProfileSpec,
     *,
-    env_file_values: Mapping[str, str],
-    fallback_dotenv: Mapping[str, str],
-) -> str | None:
-    """Resolve an environment variable from profile ``env_file``, ``os.environ``, or ``.env``."""
-    from_profile = env_file_values.get(var_name)
-    if from_profile is not None and from_profile.strip():
-        return from_profile.strip()
-    direct = os.environ.get(var_name)
-    if direct is not None and direct.strip():
-        return direct.strip()
-    from_default = fallback_dotenv.get(var_name)
-    if from_default is not None and from_default.strip():
-        return from_default.strip()
-    return None
-
-
-def _lookup_profile_raw_value(
-    var_name: str,
-    *,
-    env_file_values: Mapping[str, str],
-    fallback_dotenv: Mapping[str, str],
-    allow_ambient_env: bool = False,
-) -> str | None:
-    """Resolve a profile-scoped value preserving multiline formatting (e.g. PEM keys)."""
-    from_profile = env_file_values.get(var_name)
-    if from_profile is not None and from_profile.strip():
-        return from_profile
-    if allow_ambient_env:
-        direct = os.environ.get(var_name)
-        if direct is not None and direct.strip():
-            return direct
-        from_default = fallback_dotenv.get(var_name)
-        if from_default is not None and from_default.strip():
-            return from_default
-    return None
-
-
-def _parse_oidc_leeway_str(raw: str | None, *, profile_name: str) -> float | None:
-    """Parse and validate a non-negative finite float from ``IMEDNET_OIDC_LEEWAY``."""
-    if raw is None or not raw.strip():
-        return None
-    try:
-        value = float(raw.strip())
-    except ValueError:
-        raise ConfigurationError(
-            f"Profile {profile_name!r} env_file 'IMEDNET_OIDC_LEEWAY' must be a number"
-        ) from None
-    if not math.isfinite(value):
-        raise ConfigurationError(
-            f"Profile {profile_name!r} env_file 'IMEDNET_OIDC_LEEWAY' must be a finite number"
-        )
-    if value < 0:
-        raise ConfigurationError(
-            f"Profile {profile_name!r} env_file 'IMEDNET_OIDC_LEEWAY' must be non-negative"
-        )
-    return value
+    config_profile: ProfileConfig | None,
+) -> ProfileResolutionSpec:
+    """Adapt a TUI :class:`ProfileSpec` and optional :class:`ProfileConfig` to the core resolver."""
+    return ProfileResolutionSpec(
+        name=profile.name,
+        base_url=profile.base_url,
+        api_key=config_profile.api_key if config_profile is not None else None,
+        security_key=config_profile.security_key if config_profile is not None else None,
+        oidc_token=config_profile.oidc_token if config_profile is not None else None,
+        simulation_mode=(
+            True
+            if profile.simulation
+            else (config_profile.simulation_mode if config_profile is not None else None)
+        ),
+        auth_mode=profile.auth_mode,
+        env_file=profile.env_file,
+        api_key_env=profile.api_key_env,
+        security_key_env=profile.security_key_env,
+        oidc_token_env=profile.oidc_token_env,
+        oidc_issuer=profile.oidc_issuer,
+        oidc_audience=profile.oidc_audience,
+        oidc_jwks_url=profile.oidc_jwks_url,
+        oidc_algorithms=profile.oidc_algorithms,
+        oidc_public_key_env=profile.oidc_public_key_env,
+        oidc_leeway=profile.oidc_leeway,
+    )
 
 
 def _resolve_oidc_verification(
@@ -614,82 +570,13 @@ def _resolve_oidc_verification(
     fallback_dotenv: Mapping[str, str],
 ) -> OIDCVerificationConfig | None:
     """Resolve optional OIDC verification metadata for *profile*."""
-    oidc_issuer = (
-        profile.oidc_issuer or (env_file_values.get("IMEDNET_OIDC_ISSUER") or "").strip() or None
+    return resolve_profile_oidc_verification(
+        _build_resolution_spec(profile, config_profile=None),
+        env_file_values=env_file_values,
+        fallback_dotenv=fallback_dotenv,
+        auth_mode=normalize_auth_mode(profile.auth_mode),
+        simulation_mode=profile.simulation,
     )
-    oidc_audience = (
-        profile.oidc_audience
-        or (env_file_values.get("IMEDNET_OIDC_AUDIENCE") or "").strip()
-        or None
-    )
-    oidc_jwks_url = (
-        profile.oidc_jwks_url
-        or (env_file_values.get("IMEDNET_OIDC_JWKS_URL") or "").strip()
-        or None
-    )
-    env_file_algos_raw = env_file_values.get("IMEDNET_OIDC_ALGORITHMS")
-    oidc_algorithms: tuple[str, ...] | None = profile.oidc_algorithms
-    if oidc_algorithms is None and env_file_algos_raw and env_file_algos_raw.strip():
-        parsed_algos = tuple(item.strip() for item in env_file_algos_raw.split(",") if item.strip())
-        oidc_algorithms = parsed_algos or None
-
-    if profile.oidc_public_key_env:
-        oidc_public_key = _lookup_profile_raw_value(
-            profile.oidc_public_key_env,
-            env_file_values=env_file_values,
-            fallback_dotenv=fallback_dotenv,
-            allow_ambient_env=True,
-        )
-    else:
-        oidc_public_key = _lookup_profile_raw_value(
-            "IMEDNET_OIDC_PUBLIC_KEY",
-            env_file_values=env_file_values,
-            fallback_dotenv=fallback_dotenv,
-            allow_ambient_env=False,
-        )
-
-    oidc_leeway: float | None = (
-        _clean_optional_float(
-            {"oidc_leeway": profile.oidc_leeway},
-            "oidc_leeway",
-            context=f"Profile {profile.name!r}",
-            allow_zero=True,
-        )
-        if profile.oidc_leeway is not None
-        else _parse_oidc_leeway_str(
-            env_file_values.get("IMEDNET_OIDC_LEEWAY"),
-            profile_name=profile.name,
-        )
-    )
-
-    if any(
-        value is not None
-        for value in (
-            oidc_issuer,
-            oidc_audience,
-            oidc_jwks_url,
-            oidc_public_key,
-            oidc_algorithms,
-            oidc_leeway,
-        )
-    ):
-        return OIDCVerificationConfig(
-            issuer=oidc_issuer,
-            audience=oidc_audience,
-            jwks_url=oidc_jwks_url,
-            public_key=oidc_public_key,
-            algorithms=oidc_algorithms,
-            leeway=oidc_leeway if oidc_leeway is not None else 0.0,
-        )
-    return None
-
-
-def _clean_credential_value(value: str | None) -> str | None:
-    """Return a stripped non-empty credential string, or ``None``."""
-    if not isinstance(value, str):
-        return None
-    cleaned = value.strip()
-    return cleaned or None
 
 
 def _filter_credentials_for_auth_mode(
@@ -700,30 +587,11 @@ def _filter_credentials_for_auth_mode(
     auth_mode: AuthMode | None,
 ) -> tuple[str | None, str | None, str | None]:
     """Normalize credential strings and drop fields incompatible with *auth_mode*."""
-    clean_api = _clean_credential_value(api_key)
-    clean_sec = _clean_credential_value(security_key)
-    clean_oidc = _clean_credential_value(oidc_token)
-    if auth_mode == AUTH_MODE_OIDC:
-        return None, None, clean_oidc
-    if auth_mode == AUTH_MODE_API_KEY:
-        return clean_api, clean_sec, None
-    return clean_api, clean_sec, clean_oidc
-
-
-def _lookup_mapping_credentials(
-    mapping: Mapping[str, str],
-    *,
-    api_key_var: str,
-    security_key_var: str,
-    oidc_var: str,
-    auth_mode: AuthMode | None,
-) -> tuple[str | None, str | None, str | None]:
-    """Read credentials from a single env-like mapping without cross-tier mixing."""
-    return _filter_credentials_for_auth_mode(
-        mapping.get(api_key_var),
-        mapping.get(security_key_var),
-        mapping.get(oidc_var),
-        auth_mode=auth_mode,
+    return filter_credentials_for_auth_mode(
+        api_key,
+        security_key,
+        oidc_token,
+        auth_mode=normalize_auth_mode(auth_mode),
     )
 
 
@@ -747,96 +615,20 @@ def _resolve_persistent_store_profile(
     return profile.name
 
 
-def _resolve_profile_credentials(
-    profile: ProfileSpec,
-    *,
-    credential_source: CredentialSource | None,
-    env_file_values: Mapping[str, str],
-    fallback_dotenv: Mapping[str, str],
-    config_profile: ProfileConfig | None,
-) -> tuple[str | None, str | None, str | None]:
-    """Resolve profile credentials strictly one tier at a time without partial-key mixing."""
-    from imednet.config import _read_credential_source, _resolve_persistent_store
-
-    api_key_var = profile.api_key_env or "IMEDNET_API_KEY"
-    security_key_var = profile.security_key_env or "IMEDNET_SECURITY_KEY"
-    oidc_var = profile.oidc_token_env or "IMEDNET_OIDC_TOKEN"
-
-    # Tier 1: explicit caller-owned CredentialSource
-    if credential_source is not None:
-        snapshot = _read_credential_source(credential_source)
-        tier_creds = _filter_credentials_for_auth_mode(
-            snapshot.api_key,
-            snapshot.security_key,
-            snapshot.oidc_token,
-            auth_mode=profile.auth_mode,
-        )
-        if any(tier_creds):
-            return tier_creds
-
-    # Tier 2: profile env_file -> os.environ (strictly isolated per source)
-    env_tiers: tuple[Mapping[str, str], ...] = (
-        (env_file_values, os.environ) if profile.env_file else (os.environ,)
-    )
-    for mapping in env_tiers:
-        tier_creds = _lookup_mapping_credentials(
-            mapping,
-            api_key_var=api_key_var,
-            security_key_var=security_key_var,
-            oidc_var=oidc_var,
-            auth_mode=profile.auth_mode,
-        )
-        if any(tier_creds):
-            return tier_creds
-
-    # Tier 3: legacy plaintext credentials in config.toml profile table
-    if config_profile is not None:
-        tier_creds = _filter_credentials_for_auth_mode(
-            config_profile.api_key,
-            config_profile.security_key,
-            config_profile.oidc_token,
-            auth_mode=profile.auth_mode,
-        )
-        if any(tier_creds):
-            return tier_creds
-
-    # Tier 4: persistent profile-scoped CredentialStore (OS keyring or v2 encrypted vault)
-    store_profile = _resolve_persistent_store_profile(profile, config_profile=config_profile)
-    persistent_store = _resolve_persistent_store(profile=store_profile)
-    if persistent_store is not None:
-        stored = _read_credential_source(persistent_store)
-        tier_creds = _filter_credentials_for_auth_mode(
-            stored.api_key,
-            stored.security_key,
-            stored.oidc_token,
-            auth_mode=profile.auth_mode,
-        )
-        if any(tier_creds):
-            return tier_creds
-
-    # Tier 5: CWD .env fallback (synthetic unscoped default profile only)
-    if store_profile is None and fallback_dotenv:
-        tier_creds = _lookup_mapping_credentials(
-            fallback_dotenv,
-            api_key_var=api_key_var,
-            security_key_var=security_key_var,
-            oidc_var=oidc_var,
-            auth_mode=profile.auth_mode,
-        )
-        if any(tier_creds):
-            return tier_creds
-
-    return None, None, None
-
-
 def resolve_profile_config(
     profile: ProfileSpec,
     *,
     credential_source: CredentialSource | None = None,
     simulation_override: bool | None = None,
 ) -> Config:
-    """Resolve a fresh :class:`Config` for *profile* without persisting secrets."""
+    """Resolve a fresh :class:`Config` for *profile* without persisting secrets.
+
+    Uses the shared core profile resolver with ``env_precedence="env_file_first"`` so
+    TUI profile switching isolates a profile's ``env_file`` and custom ``*_env``
+    variables from ambient shell ``IMEDNET_*`` keys.
+    """
     from imednet.cli._redaction import register_cli_secret_env_vars, set_active_profile_secrets
+    from imednet.config import _read_credential_source, _resolve_persistent_store
 
     register_cli_secret_env_vars(*profile.secret_env_vars)
 
@@ -844,11 +636,34 @@ def resolve_profile_config(
     if profile.config_source_path is not None:
         config_profile = load_config_registry(profile.config_source_path).get(profile.name)
 
+    store_profile = _resolve_persistent_store_profile(profile, config_profile=config_profile)
+    spec = _build_resolution_spec(profile, config_profile=config_profile)
+
     effective_sim = (
-        bool(simulation_override) if simulation_override is not None else profile.simulation
+        bool(simulation_override)
+        if simulation_override is not None
+        else (profile.simulation or normalize_auth_mode(profile.auth_mode) == "sim")
+    )
+    fallback_dotenv: dict[str, str] = (
+        load_cwd_dotenv()
+        if (not effective_sim and not profile.env_file and store_profile is None)
+        else {}
     )
 
-    if effective_sim:
+    resolved = resolve_profile_auth(
+        spec,
+        ProfileResolutionOptions(
+            explicit_simulation_mode=simulation_override,
+            credential_source=credential_source,
+            read_credential_source=_read_credential_source,
+            persistent_store_loader=lambda: _resolve_persistent_store(profile=store_profile),
+            fallback_dotenv=fallback_dotenv,
+            allow_cwd_dotenv=(store_profile is None),
+            env_precedence="env_file_first",
+        ),
+    )
+
+    if resolved.effective_simulation:
         sim_config = merge_config_overrides(
             Config(),
             base_url=profile.base_url,
@@ -872,63 +687,36 @@ def resolve_profile_config(
         )
         return sim_config
 
-    store_profile = _resolve_persistent_store_profile(profile, config_profile=config_profile)
-    env_file_values: dict[str, str] = {}
-    fallback_dotenv: dict[str, str] = {}
-    if profile.env_file:
-        env_path = Path(profile.env_file).expanduser()
-        if not env_path.exists():
-            raise ConfigurationError(
-                f"Profile {profile.name!r} env_file does not exist: '{env_path}'"
-            )
-        env_file_values = _read_dotenv_file(env_path)
-    elif store_profile is None:
-        fallback_dotenv = _read_dotenv_file(None)
-
-    api_key, security_key, oidc_token = _resolve_profile_credentials(
-        profile,
-        credential_source=credential_source,
-        env_file_values=env_file_values,
-        fallback_dotenv=fallback_dotenv,
-        config_profile=config_profile,
-    )
-    base_url = profile.base_url or _lookup_env_value(
-        "IMEDNET_BASE_URL",
-        env_file_values=env_file_values,
-        fallback_dotenv=fallback_dotenv,
-    )
-
-    oidc_verification = (
-        None
-        if profile.auth_mode == AUTH_MODE_API_KEY
-        else _resolve_oidc_verification(
-            profile,
-            env_file_values=env_file_values,
-            fallback_dotenv=fallback_dotenv,
-        )
-    )
-
     set_active_profile_secrets(
-        api_key,
-        security_key,
-        oidc_token,
+        resolved.api_key,
+        resolved.security_key,
+        resolved.oidc_token,
         config_profile.api_key if config_profile is not None else None,
         config_profile.security_key if config_profile is not None else None,
         config_profile.oidc_token if config_profile is not None else None,
-        oidc_verification.public_key
-        if oidc_verification is not None and isinstance(oidc_verification.public_key, str)
+        resolved.oidc_verification.public_key
+        if resolved.oidc_verification is not None
+        and isinstance(resolved.oidc_verification.public_key, str)
         else None,
     )
 
+    if resolved.normalized_auth_mode == "oidc" and not (
+        resolved.oidc_token and resolved.oidc_token.strip()
+    ):
+        raise ConfigurationError(
+            f"OIDC token is required for profile {profile.name!r} (auth_mode='oidc')",
+            hint=resolve_config_recovery_hint("both"),
+        )
+
     return merge_config_overrides(
         Config(),
-        api_key=api_key,
-        security_key=security_key,
-        base_url=base_url,
-        oidc_token=oidc_token,
+        api_key=resolved.api_key,
+        security_key=resolved.security_key,
+        base_url=resolved.base_url,
+        oidc_token=resolved.oidc_token,
         timeout=config_profile.timeout if config_profile is not None else None,
         strict_mode=config_profile.strict_mode if config_profile is not None else None,
-        oidc_verification=oidc_verification,
+        oidc_verification=resolved.oidc_verification,
         result_resolution_policy=(
             config_profile.result_resolution_policy if config_profile is not None else None
         ),

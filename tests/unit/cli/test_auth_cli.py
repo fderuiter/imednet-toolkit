@@ -1814,3 +1814,85 @@ def test_auth_login_plaintext_warnings_and_stdin_secret_redaction(
     assert res_err_vpass.exit_code == 1
     assert leaked_stdin_vault_pass not in res_err_vpass.stderr
     assert "********" in res_err_vpass.stderr
+
+
+def test_auth_status_enforces_auth_mode_over_shell_and_store_and_isolates_partial_tiers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auth status matches load_config for auth_mode filtering and non-mixing partial tiers."""
+    from cryptography.fernet import Fernet
+
+    from imednet.profiles import CONFIG_FILE_ENV
+
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    monkeypatch.setattr(
+        KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: False)
+    )
+
+    api_env_file = tmp_path / "api.env"
+    api_env_file.write_text(
+        "IMEDNET_API_KEY=file-api-val\nIMEDNET_SECURITY_KEY=file-sec-val\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    partial_env_file = tmp_path / "partial.env"
+    partial_env_file.write_text(
+        "STATUS_PARTIAL_API=only-api-in-file\n",
+        encoding="utf-8",
+    )
+
+    cfg_path.write_text(
+        f"""
+[profiles.api-only]
+auth_mode = "api-key"
+env_file = "{api_env_file.as_posix()}"
+
+[profiles.oidc-store-only]
+auth_mode = "oidc"
+
+[profiles.partial-split]
+env_file = "{partial_env_file.as_posix()}"
+api_key_env = "STATUS_PARTIAL_API"  # pragma: allowlist secret
+security_key_env = "STATUS_PARTIAL_SEC"  # pragma: allowlist secret
+""",
+        encoding="utf-8",
+    )
+
+    # Store API keys in vault for oidc-store-only -> must be filtered out by auth_mode="oidc"
+    EncryptedFileCredentialStore(
+        path=vault_path, key=fernet_key, profile="oidc-store-only"
+    ).set_credentials(
+        Credentials(
+            api_key="vault-api-ignored",  # pragma: allowlist secret
+            security_key="vault-sec-ignored",  # pragma: allowlist secret
+        )
+    )
+
+    # 1. Shell IMEDNET_OIDC_TOKEN is filtered out by auth_mode="api-key", so profile env_file wins
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", "shell-oidc-ignored")
+    res_api = _run_cli(["auth", "status", "--profile", "api-only", "--format", "json"])
+    assert res_api.exit_code == 0, res_api.stderr
+    api_item = json.loads(res_api.stdout)["items"][0]
+    assert api_item["active_source"] == "profile"
+    assert api_item["auth_mode"] == "api-key"
+    monkeypatch.delenv("IMEDNET_OIDC_TOKEN", raising=False)
+
+    # 2. Vault API keys are filtered out by auth_mode="oidc" -> reports unconfigured
+    res_oidc = _run_cli(["auth", "status", "--profile", "oidc-store-only", "--format", "json"])
+    assert res_oidc.exit_code == 0, res_oidc.stderr
+    oidc_item = json.loads(res_oidc.stdout)["items"][0]
+    assert oidc_item["active_source"] == "none"
+    assert oidc_item["auth_mode"] == "unconfigured"
+
+    # 3. Partial credentials split across env_file and os.environ NEVER mix
+    monkeypatch.setenv("STATUS_PARTIAL_SEC", "shell-sec-must-not-mix")
+    res_partial = _run_cli(["auth", "status", "--profile", "partial-split", "--format", "json"])
+    assert res_partial.exit_code == 0, res_partial.stderr
+    partial_item = json.loads(res_partial.stdout)["items"][0]
+    assert partial_item["active_source"] == "none"
+    assert partial_item["auth_mode"] == "unconfigured"

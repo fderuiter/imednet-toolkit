@@ -35,6 +35,7 @@ from ._redaction import (
     _extract_sdk_config_secrets,
     _redact_env_and_runtime_secrets,
     cli_secret_context,
+    preserve_active_profile_secrets,
     redact_cli_secrets,
     register_cli_secret_env_vars,
     set_active_profile_secrets,
@@ -75,22 +76,23 @@ def cli_execution_guard() -> Iterator[None]:
         print_error,
     )
 
-    try:
-        yield
-    except SystemExit:
-        flush_stdout()
-        raise
-    except KeyboardInterrupt:
-        clear_line()
-        print_error("\nAborted by user.")
-        sys.exit(130)
-    except BaseException as exc:
-        if _is_broken_pipe_error(exc):
-            _silence_broken_pipe(sys.stdout)
-            return
-        raise
-    else:
-        flush_stdout()
+    with preserve_active_profile_secrets():
+        try:
+            yield
+        except SystemExit:
+            flush_stdout()
+            raise
+        except KeyboardInterrupt:
+            clear_line()
+            print_error("\nAborted by user.")
+            sys.exit(130)
+        except BaseException as exc:
+            if _is_broken_pipe_error(exc):
+                _silence_broken_pipe(sys.stdout)
+                return
+            raise
+        else:
+            flush_stdout()
 
 
 def validate_cli_path_segment(value: Any, name: str = "segment") -> None:
@@ -181,6 +183,7 @@ def with_sdk(func: Callable[Concatenate[ImednetSDK, P], R]) -> Callable[P, R]:
 
         sdk: Any = None
         with cli_study_ctx, ExitStack() as secret_stack:
+            secret_stack.enter_context(preserve_active_profile_secrets())
             try:
                 with _context_mod.offline_dry_run_context(is_offline_dry_run):
                     if (

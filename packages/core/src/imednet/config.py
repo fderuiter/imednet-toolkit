@@ -433,29 +433,17 @@ def _resolve_persistent_store(profile: str | None = None) -> CredentialSource | 
 
 def _resolve_profile_oidc_verification(profile: ProfileConfig) -> OIDCVerificationConfig | None:
     """Build ``OIDCVerificationConfig`` strictly from *profile* without ambient env fallback."""
-    issuer = _normalize_optional_str(profile.oidc_issuer)
-    audience = _normalize_optional_str(profile.oidc_audience)
-    jwks_url = _normalize_optional_str(profile.oidc_jwks_url)
-    algorithms = _normalize_algorithms(profile.oidc_algorithms)
-    leeway = profile.oidc_leeway
+    from imednet._profile_resolution import (
+        ProfileResolutionSpec,
+        normalize_auth_mode,
+        resolve_profile_oidc_verification,
+    )
 
-    public_key: str | None = None
-    if profile.oidc_public_key_env:
-        raw_public_key = os.getenv(profile.oidc_public_key_env)
-        public_key = (
-            raw_public_key if isinstance(raw_public_key, str) and raw_public_key.strip() else None
-        )
-
-    if all(value is None for value in (issuer, audience, jwks_url, public_key, algorithms, leeway)):
-        return None
-
-    return OIDCVerificationConfig(
-        issuer=issuer,
-        audience=audience,
-        jwks_url=jwks_url,
-        public_key=public_key,
-        algorithms=algorithms,
-        leeway=leeway if leeway is not None else 0.0,
+    return resolve_profile_oidc_verification(
+        ProfileResolutionSpec.from_profile_config(profile),
+        env_file_values={},
+        auth_mode=normalize_auth_mode(profile.auth_mode),
+        simulation_mode=bool(profile.simulation_mode),
     )
 
 
@@ -480,13 +468,23 @@ def load_config(
     """Return configuration using deterministic precedence across args, env, profiles, and stores.
 
     Precedence order (highest to lowest):
+
     1. Explicit arguments passed to :func:`load_config`.
     2. Caller-owned ``credential_source`` (for credentials).
     3. Real shell ``IMEDNET_*`` environment variables (including ``IMEDNET_PROFILE`` and ``IMEDNET_STUDY_KEY``).
-    4. Selected profile and active study from ``~/.imednet/config.toml``.
+    4. Selected profile from ``~/.imednet/config.toml`` (including ``env_file``, custom ``*_env``
+       references, ``auth_mode``, and legacy inline credentials; ``auth_mode`` filters credentials
+       across shell, profile, and persistent store tiers without mutating ``os.environ``).
     5. Persistent :class:`~imednet.auth.CredentialStore` (OS keyring or encrypted vault).
-    6. Scoped ``.env`` fallback context (ignored for credentials and ``base_url`` when a named profile is selected).
+    6. Scoped ``.env`` fallback context (ignored for credentials, ``base_url``, and OIDC
+       verification whenever a named profile is selected, including explicit ``[profiles.default]``).
     7. Built-in defaults.
+
+    Note:
+        Unlike TUI :func:`imednet.cli.utils.profiles.resolve_profile_config` (which prioritizes a
+        profile's ``env_file`` over ambient ``os.environ`` so interactive profile switching stays
+        isolated from shell keys), :func:`load_config` preserves real shell ``IMEDNET_*`` overrides
+        above profile ``env_file`` and custom ``*_env`` settings.
 
     Args:
         api_key: The API key for authentication. Defaults to IMEDNET_API_KEY environment variable.
@@ -499,9 +497,10 @@ def load_config(
         result_resolution_policy: Policy governing automatic terminal ``resultUrl`` verification.
             Defaults to IMEDNET_RESULT_RESOLUTION_POLICY environment variable or ``if_result_url``.
         oidc_verification: Optional immutable OIDC token verification configuration. When omitted,
-            named profiles resolve OIDC verification strictly from the selected profile (and its
-            ``oidc_public_key_env`` variable) without falling back to ambient ``IMEDNET_OIDC_*``
-            environment variables; unprofiled loads fall back to ``OIDCVerificationConfig.from_env()``.
+            named profiles resolve OIDC verification strictly from the selected profile and its
+            ``env_file`` (skipped when ``auth_mode`` is ``api-key``) without falling back to
+            ambient ``IMEDNET_OIDC_*`` environment variables; unprofiled loads fall back to
+            ``OIDCVerificationConfig.from_env()``.
         profile: Optional named profile from ``config.toml`` (overrides ``IMEDNET_PROFILE`` and ``active_profile``).
         default_study_key: Optional default study key (overrides ``IMEDNET_STUDY_KEY`` and profile ``study_key``).
         config_file: Optional explicit path to ``config.toml``.
@@ -516,8 +515,14 @@ def load_config(
 
     Raises:
         ConfigurationError: If required authentication parameters are missing, a requested profile
-            is undefined, or credential loading fails.
+            is undefined, a configured ``env_file`` is missing or unreadable, or credential loading fails.
     """
+    from imednet._profile_resolution import (
+        ProfileResolutionOptions,
+        ProfileResolutionSpec,
+        resolve_profile_auth,
+    )
+
     dotenv_values = get_dotenv_context()
 
     requested_profile = _normalize_optional_str(profile) or _normalize_optional_str(
@@ -531,44 +536,95 @@ def load_config(
     if requested_profile is not None or registry.active_profile is not None:
         resolved_profile_name, selected_profile = registry.resolve_profile(requested_profile)
 
-    credentials = _read_credential_source(credential_source)
-
-    # Tiers 1-3: explicit arguments -> credential_source -> real shell IMEDNET_* env vars
-    higher_api_key = api_key if api_key is not None else credentials.api_key
-    higher_security_key = security_key if security_key is not None else credentials.security_key
-    higher_oidc_token = oidc_token if oidc_token is not None else credentials.oidc_token
-    higher_api_key = higher_api_key if higher_api_key is not None else os.getenv("IMEDNET_API_KEY")
-    higher_security_key = (
-        higher_security_key
-        if higher_security_key is not None
-        else os.getenv("IMEDNET_SECURITY_KEY")
-    )
-    higher_oidc_token = (
-        higher_oidc_token if higher_oidc_token is not None else os.getenv("IMEDNET_OIDC_TOKEN")
-    )
-
-    # Tier 4: legacy TOML profile credentials (isolated so any higher-tier credential
-    # input suppresses fallback to profile credentials without mixing partial keys)
-    has_higher_credentials = (
-        higher_api_key is not None
-        or higher_security_key is not None
-        or higher_oidc_token is not None
-    )
-
-    if selected_profile is not None and not has_higher_credentials:
-        api_key = selected_profile.api_key
-        security_key = selected_profile.security_key
-        oidc_token = selected_profile.oidc_token
+    resolved_oidc_verification: OIDCVerificationConfig | None
+    resolved_auth_mode: str | None = None
+    if selected_profile is not None:
+        resolved_auth = resolve_profile_auth(
+            ProfileResolutionSpec.from_profile_config(selected_profile),
+            ProfileResolutionOptions(
+                explicit_api_key=api_key,
+                explicit_security_key=security_key,
+                explicit_oidc_token=oidc_token,
+                explicit_base_url=base_url,
+                explicit_simulation_mode=simulation_mode,
+                explicit_oidc_verification=oidc_verification,
+                credential_source=credential_source,
+                read_credential_source=_read_credential_source,
+                persistent_store_loader=(
+                    (lambda: _resolve_persistent_store(profile=resolved_profile_name))
+                    if (require_credentials and not has_transport)
+                    else None
+                ),
+                allow_cwd_dotenv=False,
+                env_precedence="shell_first",
+            ),
+        )
+        api_key = resolved_auth.api_key
+        security_key = resolved_auth.security_key
+        oidc_token = resolved_auth.oidc_token
+        base_url = resolved_auth.base_url
+        simulation_mode = resolved_auth.effective_simulation
+        resolved_oidc_verification = resolved_auth.oidc_verification
+        resolved_auth_mode = resolved_auth.normalized_auth_mode
     else:
-        api_key = higher_api_key
-        security_key = higher_security_key
-        oidc_token = higher_oidc_token
+        credentials = _read_credential_source(credential_source)
 
-    base_url = base_url if base_url is not None else os.getenv("IMEDNET_BASE_URL")
-    if base_url is None and selected_profile is not None:
-        base_url = selected_profile.base_url
-    if base_url is None and selected_profile is None:
-        base_url = dotenv_values.get("IMEDNET_BASE_URL")
+        # Tiers 1-3: explicit arguments -> credential_source -> real shell IMEDNET_* env vars
+        api_key = api_key if api_key is not None else credentials.api_key
+        security_key = security_key if security_key is not None else credentials.security_key
+        oidc_token = oidc_token if oidc_token is not None else credentials.oidc_token
+        api_key = api_key if api_key is not None else os.getenv("IMEDNET_API_KEY")
+        security_key = (
+            security_key if security_key is not None else os.getenv("IMEDNET_SECURITY_KEY")
+        )
+        oidc_token = oidc_token if oidc_token is not None else os.getenv("IMEDNET_OIDC_TOKEN")
+
+        base_url = base_url if base_url is not None else os.getenv("IMEDNET_BASE_URL")
+        if base_url is None:
+            base_url = dotenv_values.get("IMEDNET_BASE_URL")
+
+        if simulation_mode is None:
+            env_simulation_mode = os.getenv("IMEDNET_SIMULATION_MODE")
+            if env_simulation_mode is not None:
+                simulation_mode = parse_bool(env_simulation_mode, strict=False)
+
+        # Tier 5: persistent CredentialStore (consulted before scoped .env fallback)
+        if (
+            require_credentials
+            and not simulation_mode
+            and not has_transport
+            and oidc_token is None
+            and api_key is None
+            and security_key is None
+        ):
+            persistent_store = _resolve_persistent_store(profile=None)
+            if persistent_store is not None:
+                stored = _read_credential_source(persistent_store)
+                api_key = stored.api_key
+                security_key = stored.security_key
+                oidc_token = stored.oidc_token
+
+        # Tier 6: scoped .env fallback (unprofiled only)
+        has_resolved_credentials = (
+            oidc_token is not None or api_key is not None or security_key is not None
+        )
+        if not has_resolved_credentials:
+            if simulation_mode is None:
+                dotenv_simulation_mode = dotenv_values.get("IMEDNET_SIMULATION_MODE")
+                if dotenv_simulation_mode is not None:
+                    simulation_mode = parse_bool(dotenv_simulation_mode, strict=False)
+            api_key = dotenv_values.get("IMEDNET_API_KEY")
+            security_key = dotenv_values.get("IMEDNET_SECURITY_KEY")
+            oidc_token = dotenv_values.get("IMEDNET_OIDC_TOKEN")
+
+        if simulation_mode is None:
+            simulation_mode = False
+
+        resolved_oidc_verification = (
+            oidc_verification
+            if oidc_verification is not None
+            else OIDCVerificationConfig.from_env()
+        )
 
     env_timeout_str = os.getenv("IMEDNET_TIMEOUT")
     if timeout is None and env_timeout_str is not None:
@@ -599,45 +655,6 @@ def load_config(
         else:
             strict_mode = False
 
-    if simulation_mode is None:
-        env_simulation_mode = os.getenv("IMEDNET_SIMULATION_MODE")
-        if env_simulation_mode is not None:
-            simulation_mode = parse_bool(env_simulation_mode, strict=False)
-        elif selected_profile is not None and selected_profile.simulation_mode is not None:
-            simulation_mode = selected_profile.simulation_mode
-
-    # Tier 5: persistent CredentialStore (consulted before scoped .env fallback)
-    if (
-        require_credentials
-        and not simulation_mode
-        and not has_transport
-        and oidc_token is None
-        and api_key is None
-        and security_key is None
-    ):
-        persistent_store = _resolve_persistent_store(profile=resolved_profile_name)
-        if persistent_store is not None:
-            stored = _read_credential_source(persistent_store)
-            api_key = stored.api_key
-            security_key = stored.security_key
-            oidc_token = stored.oidc_token
-
-    # Tier 6: scoped .env fallback (never mixed with a selected named profile or higher-tier credentials)
-    has_resolved_credentials = (
-        oidc_token is not None or api_key is not None or security_key is not None
-    )
-    if selected_profile is None and not has_resolved_credentials:
-        if simulation_mode is None:
-            dotenv_simulation_mode = dotenv_values.get("IMEDNET_SIMULATION_MODE")
-            if dotenv_simulation_mode is not None:
-                simulation_mode = parse_bool(dotenv_simulation_mode, strict=False)
-        api_key = dotenv_values.get("IMEDNET_API_KEY")
-        security_key = dotenv_values.get("IMEDNET_SECURITY_KEY")
-        oidc_token = dotenv_values.get("IMEDNET_OIDC_TOKEN")
-
-    if simulation_mode is None:
-        simulation_mode = False
-
     raw_policy: ResultResolutionPolicy | str | None = result_resolution_policy
     if raw_policy is None:
         raw_policy = os.getenv("IMEDNET_RESULT_RESOLUTION_POLICY")
@@ -657,6 +674,19 @@ def load_config(
         )
     )
 
+    if (
+        selected_profile is not None
+        and resolved_auth_mode == "oidc"
+        and require_credentials
+        and not has_transport
+        and not simulation_mode
+        and not (oidc_token and oidc_token.strip())
+    ):
+        raise ConfigurationError(
+            f"OIDC token is required for profile {selected_profile.name!r} (auth_mode='oidc')",
+            hint=resolve_config_recovery_hint("both"),
+        )
+
     api_key, security_key, base_url, oidc_token = _finalize_credentials(
         api_key,
         security_key,
@@ -666,13 +696,6 @@ def load_config(
         require_credentials=require_credentials,
         has_transport=has_transport,
     )
-
-    if oidc_verification is not None:
-        resolved_oidc_verification: OIDCVerificationConfig | None = oidc_verification
-    elif selected_profile is not None:
-        resolved_oidc_verification = _resolve_profile_oidc_verification(selected_profile)
-    else:
-        resolved_oidc_verification = OIDCVerificationConfig.from_env()
 
     return Config(
         api_key=api_key,

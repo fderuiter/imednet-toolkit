@@ -56,6 +56,16 @@ def set_active_profile_secrets(*secrets: str | None) -> None:
 
 
 @contextmanager
+def preserve_active_profile_secrets() -> Iterator[None]:
+    """Save and restore active profile secrets across a scoped CLI command invocation."""
+    token = _CLI_ACTIVE_PROFILE_SECRETS.set(_CLI_ACTIVE_PROFILE_SECRETS.get())
+    try:
+        yield
+    finally:
+        _CLI_ACTIVE_PROFILE_SECRETS.reset(token)
+
+
+@contextmanager
 def cli_secret_context(*secrets: str | None) -> Iterator[None]:
     """Register transient CLI secret values so error/log redaction scrubs them."""
     additions = tuple(s for s in secrets if isinstance(s, str) and s)
@@ -73,6 +83,12 @@ def cli_secret_context(*secrets: str | None) -> Iterator[None]:
 def _collect_profile_secret_env_vars() -> set[str]:
     """Collect custom ``*_env`` secret variable names from registered and configured profiles."""
     env_vars: set[str] = set(_CLI_DYNAMIC_SECRET_ENV_VARS)
+    with suppress(Exception):
+        from imednet.profiles import load_config_registry
+
+        config_registry = load_config_registry()
+        for cfg_profile in config_registry.profiles.values():
+            env_vars.update(cfg_profile.secret_env_vars)
     with suppress(Exception):
         from .utils.profiles import load_profile_registry
 

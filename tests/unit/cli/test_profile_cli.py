@@ -1016,3 +1016,187 @@ def test_profile_use_and_add_sync_session_state_and_isolate_cli_study_resolution
     res_readonly = runner.invoke(cli.app, ["profile", "use", "prod"])
     assert res_readonly.exit_code == 0, res_readonly.stderr
     assert load_config_registry().active_profile == "prod"
+
+
+def test_profile_add_auth_mode_env_file_and_custom_env_flags_validate_preserve_and_clear(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile add persists, validates, preserves when omitted, and clears with '' auth/env flags."""
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    env_file = tmp_path / "uat.env"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+
+    # 1. Create profile with all 5 new flags
+    res_add = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "uat",
+            "--base-url",
+            "https://edc.uat.imednetapi.com",
+            "--auth-mode",
+            "api_key",
+            "--env-file",
+            str(env_file),
+            "--api-key-env",
+            "UAT_API_KEY",
+            "--security-key-env",
+            "UAT_SEC_KEY",
+            "--oidc-token-env",
+            "UAT_OIDC_TOKEN",
+        ],
+    )
+    assert res_add.exit_code == 0, res_add.stderr
+    prof = load_config_registry().get("uat")
+    assert prof is not None
+    assert prof.auth_mode == "api-key"
+    assert prof.env_file == str(env_file)
+    assert prof.api_key_env == "UAT_API_KEY"  # pragma: allowlist secret
+    assert prof.security_key_env == "UAT_SEC_KEY"  # pragma: allowlist secret
+    assert prof.oidc_token_env == "UAT_OIDC_TOKEN"  # pragma: allowlist secret
+
+    # 2. Updating another field preserves omitted auth_mode, env_file, and *_env fields
+    res_update = runner.invoke(
+        cli.app,
+        ["profile", "add", "uat", "--study-key", "STUDY1"],
+    )
+    assert res_update.exit_code == 0, res_update.stderr
+    prof_preserved = load_config_registry().get("uat")
+    assert prof_preserved is not None
+    assert prof_preserved.study_key == "STUDY1"
+    assert prof_preserved.auth_mode == "api-key"
+    assert prof_preserved.env_file == str(env_file)
+    assert prof_preserved.api_key_env == "UAT_API_KEY"  # pragma: allowlist secret
+    assert prof_preserved.security_key_env == "UAT_SEC_KEY"  # pragma: allowlist secret
+    assert prof_preserved.oidc_token_env == "UAT_OIDC_TOKEN"  # pragma: allowlist secret
+
+    # 3. Validation rejects invalid auth_mode and invalid *_env names
+    res_bad_mode = runner.invoke(
+        cli.app,
+        ["profile", "add", "uat", "--auth-mode", "basic-auth"],
+    )
+    assert res_bad_mode.exit_code == 1
+    assert "Invalid profile auth_mode" in res_bad_mode.stderr
+
+    for bad_flag, bad_val in (
+        ("--api-key-env", "123_INVALID"),
+        ("--security-key-env", "BAD=VALUE"),
+        ("--oidc-token-env", "has space"),
+    ):
+        res_bad_env = runner.invoke(cli.app, ["profile", "add", "uat", bad_flag, bad_val])
+        assert res_bad_env.exit_code == 1
+        assert "valid environment variable name" in res_bad_env.stderr
+
+    # 4. Passing empty string clears each field
+    res_clear = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "uat",
+            "--auth-mode",
+            "",
+            "--env-file",
+            "",
+            "--api-key-env",
+            "",
+            "--security-key-env",
+            "",
+            "--oidc-token-env",
+            "",
+        ],
+    )
+    assert res_clear.exit_code == 0, res_clear.stderr
+    prof_cleared = load_config_registry().get("uat")
+    assert prof_cleared is not None
+    assert prof_cleared.auth_mode is None
+    assert prof_cleared.env_file is None
+    assert prof_cleared.api_key_env is None
+    assert prof_cleared.security_key_env is None
+    assert prof_cleared.oidc_token_env is None
+
+
+def test_get_sdk_resolves_profile_env_file_and_registers_cli_redaction(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """CLI get_sdk() loads profile env_file/custom *_env and registers secrets for CLI redaction."""
+    from imednet.cli.decorators import redact_cli_secrets
+    from imednet.cli.utils.context import get_sdk
+    from imednet.profiles import ProfileConfig, upsert_profile
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+
+    secret_api = "cli-envfile-api-secret-xyz"  # pragma: allowlist secret
+    secret_sec = "cli-envfile-sec-secret-xyz"  # pragma: allowlist secret
+    env_file = tmp_path / "cli_uat.env"
+    env_file.write_text(
+        f"CLI_UAT_API={secret_api}\nCLI_UAT_SEC={secret_sec}\nIMEDNET_BASE_URL=https://edc.uat.imednetapi.com\n",
+        encoding="utf-8",
+    )
+
+    upsert_profile(
+        ProfileConfig(
+            name="cli-uat",
+            env_file=str(env_file),
+            api_key_env="CLI_UAT_API",  # pragma: allowlist secret
+            security_key_env="CLI_UAT_SEC",  # pragma: allowlist secret
+            auth_mode="api-key",
+        ),
+        activate=True,
+        path=cfg_path,
+    )
+
+    sdk = get_sdk()
+    try:
+        assert sdk.config.profile == "cli-uat"
+        assert sdk.config.api_key == secret_api
+        assert sdk.config.security_key == secret_sec
+        assert sdk.config.base_url == "https://edc.uat.imednetapi.com"
+        assert "CLI_UAT_API" not in os.environ
+
+        redacted = redact_cli_secrets(f"Request failed with {secret_api} and {secret_sec}")
+        assert secret_api not in redacted
+        assert secret_sec not in redacted
+        assert "********" in redacted
+    finally:
+        sdk.close()
+
+
+def test_with_sdk_and_cli_execution_guard_do_not_leak_active_profile_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Active profile secrets set inside with_sdk or cli_execution_guard do not leak after exit."""
+    from imednet.cli._redaction import set_active_profile_secrets
+    from imednet.cli.decorators import cli_execution_guard, redact_cli_secrets, with_sdk
+
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+    monkeypatch.setenv("IMEDNET_API_KEY", "key")
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "sec-val-123")
+
+    @with_sdk
+    def _dummy_cmd(sdk: object) -> str:
+        assert sdk is not None
+        return redact_cli_secrets("active keys: 1")
+
+    # During command execution, the active API key is redacted.
+    during_out = _dummy_cmd()
+    assert "active keys: 1" not in during_out
+
+    # After @with_sdk exits and env var is removed, 'key' must NOT remain in active secrets.
+    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+    assert redact_cli_secrets("active keys: 1") == "active keys: 1"
+
+    # Similarly, cli_execution_guard restores active profile secrets on exit.
+    with cli_execution_guard():
+        set_active_profile_secrets("transient-secret-token")
+        assert "transient-secret-token" not in redact_cli_secrets("transient-secret-token")
+
+    assert redact_cli_secrets("transient-secret-token") == "transient-secret-token"

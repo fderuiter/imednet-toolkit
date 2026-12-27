@@ -130,9 +130,28 @@ def get_sdk() -> ImednetSDK:
         print_error(_format_config_error(exc))
         sys.exit(1)
 
-    from .._redaction import _extract_config_secrets, cli_secret_context, redact_cli_secrets
+    from .._redaction import (
+        _extract_config_secrets,
+        cli_secret_context,
+        redact_cli_secrets,
+        register_cli_secret_env_vars,
+        set_active_profile_secrets,
+    )
 
-    with cli_secret_context(*_extract_config_secrets(config)):
+    if config.profile:
+        from contextlib import suppress
+
+        from imednet.profiles import load_config_registry
+
+        with suppress(Exception):
+            active_profile = load_config_registry().get(config.profile)
+            if active_profile is not None:
+                register_cli_secret_env_vars(*active_profile.secret_env_vars)
+
+    config_secrets = _extract_config_secrets(config)
+    set_active_profile_secrets(*config_secrets)
+
+    with cli_secret_context(*config_secrets):
         try:
             sdk_cls = globals()["ImednetSDK"] if "ImednetSDK" in globals() else _load_sdk_cls()
             return sdk_cls(config=config)

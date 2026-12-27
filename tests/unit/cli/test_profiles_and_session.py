@@ -1231,3 +1231,76 @@ oidc_leeway = 0
         bad_file.write_text(f"[profiles.bad]\n{bad_line}\n", encoding="utf-8")
         with pytest.raises(ConfigurationError, match=match):
             load_profile_registry(bad_file)
+
+
+def test_load_config_and_resolve_profile_config_parity_for_env_file_custom_env_and_auth_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """load_config and resolve_profile_config resolve identical credentials, base_url, OIDC, and sim mode."""
+    from imednet.config import load_config
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    for var in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_BASE_URL",
+        "IMEDNET_SIMULATION_MODE",
+        "PARITY_API_KEY",
+        "PARITY_SEC_KEY",
+        "PARITY_OIDC_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+
+    env_file = tmp_path / "parity.env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "PARITY_API_KEY=parity-api-secret",  # pragma: allowlist secret
+                "PARITY_SEC_KEY=parity-sec-secret",  # pragma: allowlist secret
+                "PARITY_OIDC_TOKEN=parity-oidc-secret",  # pragma: allowlist secret
+                "IMEDNET_BASE_URL=https://edc.parity.imednetapi.com",
+                "IMEDNET_OIDC_ISSUER=https://idp.parity.example",
+                "IMEDNET_OIDC_LEEWAY=30",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    for prof in (
+        ProfileConfig(
+            name="parity-api",
+            env_file=str(env_file),
+            api_key_env="PARITY_API_KEY",  # pragma: allowlist secret
+            security_key_env="PARITY_SEC_KEY",  # pragma: allowlist secret
+            auth_mode="api-key",
+        ),
+        ProfileConfig(
+            name="parity-oidc",
+            env_file=str(env_file),
+            oidc_token_env="PARITY_OIDC_TOKEN",  # pragma: allowlist secret
+            auth_mode="oidc",
+        ),
+        ProfileConfig(
+            name="parity-sim",
+            auth_mode="sim",
+            base_url="https://edc.sim.imednetapi.com",
+        ),
+    ):
+        upsert_profile(prof, path=cfg_path)
+
+    registry = load_profile_registry()
+    for name in ("parity-api", "parity-oidc", "parity-sim"):
+        spec = registry.get(name)
+        assert spec is not None
+        core_cfg = load_config(profile=name)
+        tui_cfg = resolve_profile_config(spec)
+        assert core_cfg == tui_cfg
+        assert "PARITY_API_KEY" not in os.environ
+        assert "PARITY_OIDC_TOKEN" not in os.environ

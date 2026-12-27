@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from contextlib import ExitStack
 
+from imednet._profile_resolution import canonical_auth_mode_cli_value, normalize_auth_mode
 from imednet.auth.credentials import Credentials
 from imednet.auth.stores import EncryptedFileCredentialStore, resolve_credential_store
 from imednet.config import ResultResolutionPolicy, parse_result_resolution_policy
@@ -21,9 +23,16 @@ from imednet.profiles import (
 )
 
 from ..auth import _resolve_cli_secret, _SecretInputSpec, _validate_secret_stdin_args
-from ..decorators import cli_secret_context, redact_cli_secrets, validate_cli_path_segment
+from ..decorators import (
+    cli_secret_context,
+    redact_cli_secrets,
+    register_cli_secret_env_vars,
+    validate_cli_path_segment,
+)
 from ..utils.args import add_output_format, resolve_output_format
 from ..utils.output import display_list, print_error
+
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 _PROFILE_API_KEY_SPEC = _SecretInputSpec(
     flag_attr="api_key",
@@ -165,6 +174,67 @@ def _parse_oidc_algorithms_arg(raw: str) -> tuple[str, ...] | None:
     return parsed or None
 
 
+def _resolve_env_var_name_arg(
+    raw: str | None,
+    *,
+    flag: str,
+    existing_value: str | None,
+) -> str | None:
+    """Validate an optional ``--*-env`` variable name flag with empty-string clear support."""
+    if raw is None:
+        return existing_value
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if not _ENV_VAR_NAME_RE.fullmatch(cleaned):
+        raise ConfigurationError(
+            f"{flag} must be a valid environment variable name "
+            "(letters, digits, and underscores, not starting with a digit)."
+        )
+    return cleaned
+
+
+def _resolve_auth_env_add_fields(
+    args: argparse.Namespace,
+    existing: ProfileConfig | None,
+) -> tuple[str | None, str | None, str | None, str | None, str | None]:
+    """Parse ``auth_mode``, ``env_file``, and ``*_env`` flags with clear/preserve support."""
+    raw_auth_mode: str | None = getattr(args, "auth_mode", None)
+    if raw_auth_mode is None:
+        auth_mode = existing.auth_mode if existing else None
+    elif not raw_auth_mode.strip():
+        auth_mode = None
+    else:
+        normalized_mode = normalize_auth_mode(raw_auth_mode)
+        auth_mode = canonical_auth_mode_cli_value(normalized_mode) if normalized_mode else None
+
+    raw_env_file: str | None = getattr(args, "env_file", None)
+    if raw_env_file is None:
+        env_file = existing.env_file if existing else None
+    else:
+        cleaned_env_file = raw_env_file.strip()
+        if "\x00" in cleaned_env_file:
+            raise ConfigurationError("--env-file must not contain NUL bytes.")
+        env_file = cleaned_env_file or None
+
+    api_key_env = _resolve_env_var_name_arg(
+        getattr(args, "api_key_env", None),
+        flag="--api-key-env",
+        existing_value=existing.api_key_env if existing else None,
+    )
+    security_key_env = _resolve_env_var_name_arg(
+        getattr(args, "security_key_env", None),
+        flag="--security-key-env",
+        existing_value=existing.security_key_env if existing else None,
+    )
+    oidc_token_env = _resolve_env_var_name_arg(
+        getattr(args, "oidc_token_env", None),
+        flag="--oidc-token-env",
+        existing_value=existing.oidc_token_env if existing else None,
+    )
+    return auth_mode, env_file, api_key_env, security_key_env, oidc_token_env
+
+
 def _resolve_oidc_add_fields(
     args: argparse.Namespace,
     existing: ProfileConfig | None,
@@ -267,6 +337,13 @@ def _handle_add(args: argparse.Namespace) -> None:
             registry = load_config_registry()
             existing = registry.get(name)
             (
+                auth_mode,
+                env_file,
+                api_key_env,
+                security_key_env,
+                oidc_token_env,
+            ) = _resolve_auth_env_add_fields(args, existing)
+            (
                 oidc_issuer,
                 oidc_audience,
                 oidc_jwks_url,
@@ -274,6 +351,12 @@ def _handle_add(args: argparse.Namespace) -> None:
                 oidc_public_key_env,
                 oidc_leeway,
             ) = _resolve_oidc_add_fields(args, existing)
+            register_cli_secret_env_vars(
+                api_key_env,
+                security_key_env,
+                oidc_token_env,
+                oidc_public_key_env,
+            )
             profile = ProfileConfig(
                 name=name,
                 base_url=(
@@ -305,11 +388,11 @@ def _handle_add(args: argparse.Namespace) -> None:
                     else (existing.result_resolution_policy if existing else None)
                 ),
                 environment=existing.environment if existing else None,
-                auth_mode=existing.auth_mode if existing else None,
-                env_file=existing.env_file if existing else None,
-                api_key_env=existing.api_key_env if existing else None,
-                security_key_env=existing.security_key_env if existing else None,
-                oidc_token_env=existing.oidc_token_env if existing else None,
+                auth_mode=auth_mode,
+                env_file=env_file,
+                api_key_env=api_key_env,
+                security_key_env=security_key_env,
+                oidc_token_env=oidc_token_env,
                 oidc_issuer=oidc_issuer,
                 oidc_audience=oidc_audience,
                 oidc_jwks_url=oidc_jwks_url,
@@ -450,6 +533,36 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         dest="vault_path",
         default=None,
         help="Override path for the encrypted local credential vault.",
+    )
+    add_parser.add_argument(
+        "--auth-mode",
+        dest="auth_mode",
+        default=None,
+        help="Authentication mode for this profile (api-key, oidc, or sim; pass '' to clear).",
+    )
+    add_parser.add_argument(
+        "--env-file",
+        dest="env_file",
+        default=None,
+        help="Path to a dotenv file for this profile (pass '' to clear).",
+    )
+    add_parser.add_argument(
+        "--api-key-env",
+        dest="api_key_env",
+        default=None,
+        help="Environment variable name holding the API key (pass '' to clear).",
+    )
+    add_parser.add_argument(
+        "--security-key-env",
+        dest="security_key_env",
+        default=None,
+        help="Environment variable name holding the security key (pass '' to clear).",
+    )
+    add_parser.add_argument(
+        "--oidc-token-env",
+        dest="oidc_token_env",
+        default=None,
+        help="Environment variable name holding the OIDC bearer token (pass '' to clear).",
     )
     add_parser.add_argument(
         "--oidc-issuer",
