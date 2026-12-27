@@ -3002,9 +3002,9 @@ def _assert_workflow_security_and_timeouts(wf_name: str, wf: dict) -> None:
                         assert key.startswith("uvx-tools-v2-${{ runner.os }}-py"), (
                             f"{step_label} unexpected uvx-tools cache key prefix: {key}"
                         )
-                        assert key.endswith("-${{ hashFiles('pyproject.toml') }}"), (
-                            f"{step_label} unexpected uvx-tools cache key suffix: {key}"
-                        )
+                        assert key.endswith(
+                            "-${{ hashFiles('pyproject.toml', 'uv.lock', '.github/requirements/semgrep-requirements.txt') }}"
+                        ), f"{step_label} unexpected uvx-tools cache key suffix: {key}"
                         if uses.startswith("actions/cache/save@"):
                             assert step_idx > 0, f"{step_label} must be preceded by uv cache prune"
                             prev_step = steps[step_idx - 1]
@@ -3323,7 +3323,9 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
                         assert "uv-cache-v2-${{ runner.os }}-py" in restore_keys
                 elif cache_path == "~/.cache/uvx-tools":
                     assert key.startswith("uvx-tools-v2-${{ runner.os }}-py")
-                    assert key.endswith("-${{ hashFiles('pyproject.toml') }}")
+                    assert key.endswith(
+                        "-${{ hashFiles('pyproject.toml', 'uv.lock', '.github/requirements/semgrep-requirements.txt') }}"
+                    )
                     if uses.startswith("actions/cache/restore@"):
                         assert "uvx-tools-v2-${{ runner.os }}-py" in restore_keys
             if uses.startswith("actions/cache/save@"):
@@ -3402,6 +3404,16 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     assert quality_step_names.index("Prune uvx Tools Cache") < quality_step_names.index(
         "Save uvx Tools Cache"
     )
+    uvx_tools_restore = next(s for s in action_steps if s.get("name") == "Restore uvx Tools Cache")
+    uvx_tools_save = next(
+        s for s in assurance_quality_steps if s.get("name") == "Save uvx Tools Cache"
+    )
+    hash_files_re = re.compile(r"\$\{\{\s*hashFiles\([^)]*\)\s*\}\}")
+    restore_hash_match = hash_files_re.search(str(uvx_tools_restore["with"]["key"]))
+    save_hash_match = hash_files_re.search(str(uvx_tools_save["with"]["key"]))
+    assert restore_hash_match is not None
+    assert save_hash_match is not None
+    assert restore_hash_match.group(0) == save_hash_match.group(0)
     assert quality_step_names.index(
         "Run Workspace Quality & Security Gates"
     ) < quality_step_names.index("Save Mypy Cache")
