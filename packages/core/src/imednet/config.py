@@ -468,6 +468,7 @@ def load_config(
     """Return configuration using deterministic precedence across args, env, profiles, and stores.
 
     Precedence order (highest to lowest):
+
     1. Explicit arguments passed to :func:`load_config`.
     2. Caller-owned ``credential_source`` (for credentials).
     3. Real shell ``IMEDNET_*`` environment variables (including ``IMEDNET_PROFILE`` and ``IMEDNET_STUDY_KEY``).
