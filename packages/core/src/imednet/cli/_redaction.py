@@ -56,6 +56,16 @@ def set_active_profile_secrets(*secrets: str | None) -> None:
 
 
 @contextmanager
+def preserve_active_profile_secrets() -> Iterator[None]:
+    """Save and restore active profile secrets across a scoped CLI command invocation."""
+    token = _CLI_ACTIVE_PROFILE_SECRETS.set(_CLI_ACTIVE_PROFILE_SECRETS.get())
+    try:
+        yield
+    finally:
+        _CLI_ACTIVE_PROFILE_SECRETS.reset(token)
+
+
+@contextmanager
 def cli_secret_context(*secrets: str | None) -> Iterator[None]:
     """Register transient CLI secret values so error/log redaction scrubs them."""
     additions = tuple(s for s in secrets if isinstance(s, str) and s)

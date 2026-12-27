@@ -1166,3 +1166,37 @@ def test_get_sdk_resolves_profile_env_file_and_registers_cli_redaction(
         assert "********" in redacted
     finally:
         sdk.close()
+
+
+def test_with_sdk_and_cli_execution_guard_do_not_leak_active_profile_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Active profile secrets set inside with_sdk or cli_execution_guard do not leak after exit."""
+    from imednet.cli._redaction import set_active_profile_secrets
+    from imednet.cli.decorators import cli_execution_guard, redact_cli_secrets, with_sdk
+
+    _clear_env(monkeypatch)
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+    monkeypatch.setenv("IMEDNET_API_KEY", "key")
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "sec-val-123")
+
+    @with_sdk
+    def _dummy_cmd(sdk: object) -> str:
+        assert sdk is not None
+        return redact_cli_secrets("active keys: 1")
+
+    # During command execution, the active API key is redacted.
+    during_out = _dummy_cmd()
+    assert "active keys: 1" not in during_out
+
+    # After @with_sdk exits and env var is removed, 'key' must NOT remain in active secrets.
+    monkeypatch.delenv("IMEDNET_API_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+    assert redact_cli_secrets("active keys: 1") == "active keys: 1"
+
+    # Similarly, cli_execution_guard restores active profile secrets on exit.
+    with cli_execution_guard():
+        set_active_profile_secrets("transient-secret-token")
+        assert "transient-secret-token" not in redact_cli_secrets("transient-secret-token")
+
+    assert redact_cli_secrets("transient-secret-token") == "transient-secret-token"

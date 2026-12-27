@@ -138,6 +138,21 @@ def reset_study_context_between_tests():
 
 
 @pytest.fixture(autouse=True)
+def reset_cli_redaction_state_between_tests():
+    """Reset CLI active profile secret redaction state before and after each test."""
+    from imednet.cli._redaction import (
+        _CLI_DYNAMIC_SECRET_ENV_VARS,
+        set_active_profile_secrets,
+    )
+
+    set_active_profile_secrets()
+    _CLI_DYNAMIC_SECRET_ENV_VARS.clear()
+    yield
+    set_active_profile_secrets()
+    _CLI_DYNAMIC_SECRET_ENV_VARS.clear()
+
+
+@pytest.fixture(autouse=True)
 def reset_circuit_breaker_between_tests():
     """Reset the global circuit breaker before and after each test to ensure state isolation."""
     from imednet.core.operations.circuit_breaker import get_global_circuit_breaker
