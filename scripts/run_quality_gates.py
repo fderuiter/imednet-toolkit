@@ -76,6 +76,7 @@ def build_commands(
     pins: Mapping[str, str],
     *,
     with_pre_commit: bool = False,
+    skip_dependency_audit: bool = False,
     python_executable: str = sys.executable,
 ) -> list[tuple[str, list[str]]]:
     """Build the ordered list of ``(label, argv)`` quality gate commands."""
@@ -99,22 +100,28 @@ def build_commands(
             )
         )
 
-    commands.extend(
-        [
-            (
-                "ruff-baseline-ratchet",
-                [
-                    python_executable,
-                    "scripts/check_ruff_baseline.py",
-                ],
-            ),
+    commands.append(
+        (
+            "ruff-baseline-ratchet",
+            [
+                python_executable,
+                "scripts/check_ruff_baseline.py",
+            ],
+        )
+    )
+    if not skip_dependency_audit:
+        commands.append(
             (
                 "audit-dependencies",
                 [
                     python_executable,
                     "scripts/audit_dependencies.py",
                 ],
-            ),
+            )
+        )
+
+    commands.extend(
+        [
             (
                 "semgrep",
                 [
@@ -229,6 +236,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run pre-commit hooks across all files before the quality gates.",
     )
     parser.add_argument(
+        "--skip-dependency-audit",
+        action="store_true",
+        help=(
+            "Skip scripts/audit_dependencies.py (intended for scheduled assurance runs "
+            "covered by the dedicated dependency-audit workflow)."
+        ),
+    )
+    parser.add_argument(
         "--pyproject",
         type=Path,
         default=ROOT / "pyproject.toml",
@@ -254,7 +269,11 @@ def main(
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    commands = build_commands(pins, with_pre_commit=args.with_pre_commit)
+    commands = build_commands(
+        pins,
+        with_pre_commit=args.with_pre_commit,
+        skip_dependency_audit=args.skip_dependency_audit,
+    )
     for label, cmd in commands:
         print(f"==> [{label}] {' '.join(cmd)}", flush=True)
         rc = execute(cmd, work_dir)

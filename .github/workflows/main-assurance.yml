@@ -247,9 +247,15 @@ jobs:
           key: mypy-${{ runner.os }}-py3.12-${{ hashFiles('uv.lock', 'pyproject.toml') }}
 
       - name: Run Workspace Quality & Security Gates
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           export UV_CACHE_DIR="$HOME/.cache/uvx-tools"
-          python scripts/run_quality_gates.py
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            python scripts/run_quality_gates.py --skip-dependency-audit
+          else
+            python scripts/run_quality_gates.py
+          fi
 
       - name: Prune uvx Tools Cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.setup-workspace.outputs.uvx-tools-cache-hit != 'true'
