@@ -1837,7 +1837,7 @@ def test_auth_status_enforces_auth_mode_over_shell_and_store_and_isolates_partia
 
     api_env_file = tmp_path / "api.env"
     api_env_file.write_text(
-        "IMEDNET_API_KEY=file-api-val\nIMEDNET_SECURITY_KEY=file-sec-val\n",
+        "IMEDNET_API_KEY=file-api-val\nIMEDNET_SECURITY_KEY=file-sec-val\n",  # pragma: allowlist secret
         encoding="utf-8",
     )
     partial_env_file = tmp_path / "partial.env"

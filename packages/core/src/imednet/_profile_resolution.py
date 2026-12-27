@@ -37,7 +37,7 @@ ResolvedCredentialSource = Literal[
 ]
 
 _CLI_AUTH_MODE_MAP: dict[NormalizedAuthMode, str] = {
-    "api_key": "api-key",
+    "api_key": "api-key",  # pragma: allowlist secret
     "oidc": "oidc",
     "sim": "sim",
 }
