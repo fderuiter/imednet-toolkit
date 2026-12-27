@@ -830,29 +830,51 @@ jobs:
           path: .mypy_cache/docs
           key: mypy-docs-${{ runner.os }}-py3.13-${{ hashFiles('uv.lock', 'pyproject.toml') }}
 
+      - name: Resolve Playwright Version
+        id: playwright-version
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          data = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+          versions = [
+              pkg["version"]
+              for pkg in data.get("package", [])
+              if pkg.get("name") == "playwright" and isinstance(pkg.get("version"), str)
+          ]
+          if len(versions) != 1:
+              raise SystemExit(
+                  f"Expected single locked playwright version in uv.lock, got: {versions!r}"
+              )
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"version={versions[0]}\n")
+          PY
+
       - name: Restore Playwright Chromium Cache
         id: cache-playwright
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-1.65.2
+          key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
 
       - name: Install Playwright Chromium Binaries
         if: steps.cache-playwright.outputs.cache-hit != 'true'
-        run: uv run --no-project --with "playwright==1.65.2" playwright install chromium
+        run: uv run --locked --inexact --only-group playwright playwright install chromium
 
       - name: Save Playwright Chromium Cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-playwright.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-1.65.2
+          key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
 
       - name: Install Playwright Chromium System Dependencies
-        run: uv run --no-project --with "playwright==1.65.2" playwright install-deps chromium
+        run: uv run --locked --inexact --only-group playwright playwright install-deps chromium
 
       - name: Verify Interactive Pyodide Tutorials
-        run: uv run --no-project --with "playwright==1.65.2" python scripts/verify_pyodide_tutorials.py --html-dir docs/_build/html
+        run: uv run --locked --inexact --only-group playwright python scripts/verify_pyodide_tutorials.py --html-dir docs/_build/html
 
       - name: Verify Documentation Accessibility and Diagrams in Chromium
         id: docs-a11y
@@ -860,7 +882,7 @@ jobs:
           IMEDNET_REQUIRE_PLAYWRIGHT: "1"
           IMEDNET_BUILT_HTML_DIR: docs/_build/html
         run: |
-          uv run --with "playwright==1.65.2" pytest -o addopts="" --tb=short -ra --junitxml="${RUNNER_TEMP}/docs-accessibility-junit.xml" tests/unit/test_docs_accessibility.py tests/unit/docs_accessibility
+          uv run --locked --inexact --group playwright pytest -o addopts="" --tb=short -ra --junitxml="${RUNNER_TEMP}/docs-accessibility-junit.xml" tests/unit/test_docs_accessibility.py tests/unit/docs_accessibility
           rm -rf reports coverage.xml .coverage* .pytest_cache test-results playwright-report
 
       - name: Upload Documentation Accessibility JUnit Report
@@ -1038,22 +1060,44 @@ jobs:
           python-version: "3.13"
           extra-groups: "docs"
 
+      - name: Resolve Playwright Version
+        id: playwright-version
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          data = tomllib.loads(Path("uv.lock").read_text(encoding="utf-8"))
+          versions = [
+              pkg["version"]
+              for pkg in data.get("package", [])
+              if pkg.get("name") == "playwright" and isinstance(pkg.get("version"), str)
+          ]
+          if len(versions) != 1:
+              raise SystemExit(
+                  f"Expected single locked playwright version in uv.lock, got: {versions!r}"
+              )
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"version={versions[0]}\n")
+          PY
+
       - name: Restore Playwright Chromium Cache
         id: cache-playwright
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-1.65.2
+          key: playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
 
       - name: Install Playwright Chromium Binaries
         if: steps.cache-playwright.outputs.cache-hit != 'true'
-        run: uv run --no-project --with "playwright==1.65.2" playwright install chromium
+        run: uv run --locked --inexact --only-group playwright playwright install chromium
 
       - name: Install Playwright Chromium System Dependencies
-        run: uv run --no-project --with "playwright==1.65.2" playwright install-deps chromium
+        run: uv run --locked --inexact --only-group playwright playwright install-deps chromium
 
       - name: Capture README visual assets
-        run: uv run --group docs --with "playwright==1.65.2" python scripts/capture_readme_assets.py
+        run: uv run --locked --inexact --group docs --group playwright python scripts/capture_readme_assets.py
 
       - name: Upload refreshed assets artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

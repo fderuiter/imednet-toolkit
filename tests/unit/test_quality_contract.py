@@ -233,6 +233,7 @@ def _assert_guardrail_contract(
         "pylint": "pylint",
         "zizmor": "zizmor",
         "release": "twine",
+        "playwright": "playwright",
     }
     for group_name, pkg_name in expected_tool_groups.items():
         group_deps = dep_groups.get(group_name)
@@ -1119,12 +1120,22 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     assert not any("pip install" in r for r in run_blocks)
     assert not any("hatch run" in r for r in run_blocks)
 
-    playwright_versions = set(re.findall(r'"playwright==([^"]+)"', "\n".join(run_blocks)))
-    assert len(playwright_versions) == 1, (
-        f"Expected single pinned playwright version: {playwright_versions}"
+    assert not any("playwright==" in r for r in run_blocks)
+    assert not any("--with" in r and "playwright" in r for r in run_blocks)
+
+    resolve_pw_steps = [
+        (idx, s)
+        for idx, s in enumerate(steps)
+        if s.get("id") == "playwright-version" and "GITHUB_OUTPUT" in s.get("run", "")
+    ]
+    assert len(resolve_pw_steps) == 1
+    resolve_pw_idx, resolve_pw_step = resolve_pw_steps[0]
+    resolve_pw_run = resolve_pw_step["run"]
+    assert "uv.lock" in resolve_pw_run or "pyproject.toml" in resolve_pw_run
+    assert "${{" not in resolve_pw_run
+    expected_playwright_key = (
+        "playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}"
     )
-    playwright_version = next(iter(playwright_versions))
-    expected_playwright_key = f"playwright-chromium-${{{{ runner.os }}}}-{playwright_version}"
 
     restore_playwright_steps = [
         (idx, s)
@@ -1146,6 +1157,10 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     assert len(install_bin_steps) == 1
     install_bin_idx, install_bin_step = install_bin_steps[0]
     assert install_bin_step.get("if") == cache_miss_expr
+    assert (
+        "uv run --locked --inexact --only-group playwright playwright install chromium"
+        in install_bin_step["run"]
+    )
 
     save_playwright_steps = [
         (idx, s)
@@ -1169,14 +1184,66 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     assert len(install_deps_steps) == 1
     install_deps_idx, install_deps_step = install_deps_steps[0]
     assert "if" not in install_deps_step
+    assert (
+        "uv run --locked --inexact --only-group playwright playwright install-deps chromium"
+        in install_deps_step["run"]
+    )
 
-    verify_tutorials_idx = next(
-        idx
+    verify_tutorials_idx, verify_tutorials_step = next(
+        (idx, s)
         for idx, s in enumerate(steps)
         if "scripts/verify_pyodide_tutorials.py" in s.get("run", "")
     )
-    assert restore_idx < install_bin_idx < save_idx < verify_tutorials_idx
-    assert restore_idx < install_deps_idx < verify_tutorials_idx
+    assert (
+        "uv run --locked --inexact --only-group playwright python "
+        "scripts/verify_pyodide_tutorials.py"
+    ) in verify_tutorials_step["run"]
+    docs_a11y_step = next(
+        s for s in steps if "tests/unit/test_docs_accessibility.py" in s.get("run", "")
+    )
+    assert "uv run --locked --inexact --group playwright pytest" in docs_a11y_step["run"]
+    assert resolve_pw_idx < restore_idx < install_bin_idx < save_idx < verify_tutorials_idx
+    assert resolve_pw_idx < restore_idx < install_deps_idx < verify_tutorials_idx
+
+    ci_docs_steps = ci_docs_job["steps"]
+    ci_docs_run_blocks = [s.get("run", "") for s in ci_docs_steps if "run" in s]
+    assert not any("playwright==" in r for r in ci_docs_run_blocks)
+    assert not any("--with" in r and "playwright" in r for r in ci_docs_run_blocks)
+    ci_resolve_pw_steps = [
+        (idx, s)
+        for idx, s in enumerate(ci_docs_steps)
+        if s.get("id") == "playwright-version" and "GITHUB_OUTPUT" in s.get("run", "")
+    ]
+    assert len(ci_resolve_pw_steps) == 1
+    ci_resolve_pw_idx, ci_resolve_pw_step = ci_resolve_pw_steps[0]
+    assert "${{" not in ci_resolve_pw_step["run"]
+    ci_restore_pw_steps = [
+        (idx, s)
+        for idx, s in enumerate(ci_docs_steps)
+        if s.get("uses", "").startswith("actions/cache/restore@")
+        and s.get("with", {}).get("path") == "~/.cache/ms-playwright"
+    ]
+    assert len(ci_restore_pw_steps) == 1
+    ci_restore_pw_idx, ci_restore_pw_step = ci_restore_pw_steps[0]
+    assert ci_resolve_pw_idx < ci_restore_pw_idx
+    assert ci_restore_pw_step.get("with", {}).get("key") == expected_playwright_key
+    assert "restore-keys" not in ci_restore_pw_step.get("with", {})
+    assert any(
+        "uv run --locked --inexact --only-group playwright playwright install chromium" in r
+        for r in ci_docs_run_blocks
+    )
+    assert any(
+        "uv run --locked --inexact --only-group playwright playwright install-deps chromium" in r
+        for r in ci_docs_run_blocks
+    )
+    assert any(
+        "uv run --locked --inexact --only-group playwright python "
+        "scripts/verify_pyodide_tutorials.py" in r
+        for r in ci_docs_run_blocks
+    )
+    assert any(
+        "uv run --locked --inexact --group playwright pytest" in r for r in ci_docs_run_blocks
+    )
 
     capture_steps = assurance_wf["jobs"]["capture-assets"]["steps"]
     capture_run_blocks = [s.get("run", "") for s in capture_steps if "run" in s]
@@ -1184,15 +1251,17 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     assert capture_setup_step.get("with", {}).get("extra-groups") == "docs"
     assert not any("playwright install --with-deps" in r for r in capture_run_blocks)
     assert not any("pip install" in r for r in capture_run_blocks)
-    assert not any("--with playwright " in r for r in capture_run_blocks)
+    assert not any("playwright==" in r for r in capture_run_blocks)
+    assert not any("--with" in r and "playwright" in r for r in capture_run_blocks)
 
-    capture_playwright_versions = set(
-        re.findall(r'"playwright==([^"]+)"', "\n".join(capture_run_blocks))
-    )
-    assert capture_playwright_versions == {playwright_version}, (
-        f"capture-assets playwright version {capture_playwright_versions} must match docs "
-        f"version {playwright_version!r}"
-    )
+    capture_resolve_pw_steps = [
+        (idx, s)
+        for idx, s in enumerate(capture_steps)
+        if s.get("id") == "playwright-version" and "GITHUB_OUTPUT" in s.get("run", "")
+    ]
+    assert len(capture_resolve_pw_steps) == 1
+    capture_resolve_pw_idx, capture_resolve_pw_step = capture_resolve_pw_steps[0]
+    assert "${{" not in capture_resolve_pw_step["run"]
 
     capture_restore_steps = [
         (idx, s)
@@ -1216,6 +1285,10 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     assert len(capture_install_bin_steps) == 1
     capture_install_bin_idx, capture_install_bin_step = capture_install_bin_steps[0]
     assert capture_install_bin_step.get("if") == capture_cache_miss_expr
+    assert (
+        "uv run --locked --inexact --only-group playwright playwright install chromium"
+        in capture_install_bin_step["run"]
+    )
 
     capture_install_deps_steps = [
         (idx, s)
@@ -1225,6 +1298,10 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     assert len(capture_install_deps_steps) == 1
     capture_install_deps_idx, capture_install_deps_step = capture_install_deps_steps[0]
     assert "if" not in capture_install_deps_step
+    assert (
+        "uv run --locked --inexact --only-group playwright playwright install-deps chromium"
+        in capture_install_deps_step["run"]
+    )
 
     capture_script_steps = [
         (idx, s)
@@ -1234,13 +1311,19 @@ def test_ci_docs_job_enforces_clean_working_tree_and_validation():
     assert len(capture_script_steps) == 1
     capture_script_idx, capture_script_step = capture_script_steps[0]
     capture_script_run = capture_script_step["run"]
-    assert "--group docs" in capture_script_run
-    assert f'"playwright=={playwright_version}"' in capture_script_run
+    assert (
+        "uv run --locked --inexact --group docs --group playwright python "
+        "scripts/capture_readme_assets.py"
+    ) in capture_script_run
     assert "--no-project" not in capture_script_run
     assert "--skip-web" not in capture_script_run
     assert "--skip-tui" not in capture_script_run
-    assert capture_restore_idx < capture_install_bin_idx < capture_script_idx
-    assert capture_restore_idx < capture_install_deps_idx < capture_script_idx
+    assert (
+        capture_resolve_pw_idx < capture_restore_idx < capture_install_bin_idx < capture_script_idx
+    )
+    assert (
+        capture_resolve_pw_idx < capture_restore_idx < capture_install_deps_idx < capture_script_idx
+    )
 
     assert any(
         "git diff --exit-code docs/" in r and "git status --porcelain" in r for r in run_blocks
@@ -3388,12 +3471,14 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
 
     docs_steps = assurance_wf["jobs"]["docs"]["steps"]
     docs_runs = "\n".join(s.get("run", "") for s in docs_steps if "run" in s)
-    assert docs_runs.count('"playwright==') >= 4
-    assert "--with playwright " not in docs_runs
-    docs_playwright_versions = set(re.findall(r'"playwright==([^"]+)"', docs_runs))
-    assert len(docs_playwright_versions) == 1
-    docs_playwright_version = next(iter(docs_playwright_versions))
-    expected_pw_key = f"playwright-chromium-${{{{ runner.os }}}}-{docs_playwright_version}"
+    assert "playwright==" not in docs_runs
+    assert "--with playwright" not in docs_runs
+    assert '--with "playwright' not in docs_runs
+    assert docs_runs.count("uv run --locked --inexact --only-group playwright") >= 3
+    assert "uv run --locked --inexact --group playwright pytest" in docs_runs
+    expected_pw_key = (
+        "playwright-chromium-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}"
+    )
 
     pw_restore = next(
         (
@@ -3422,10 +3507,14 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
 
     capture_steps = assurance_wf["jobs"]["capture-assets"]["steps"]
     capture_runs = "\n".join(s.get("run", "") for s in capture_steps if "run" in s)
-    assert capture_runs.count('"playwright==') >= 3
-    assert "--with playwright " not in capture_runs
-    capture_playwright_versions = set(re.findall(r'"playwright==([^"]+)"', capture_runs))
-    assert capture_playwright_versions == {docs_playwright_version}
+    assert "playwright==" not in capture_runs
+    assert "--with playwright" not in capture_runs
+    assert '--with "playwright' not in capture_runs
+    assert capture_runs.count("uv run --locked --inexact --only-group playwright") >= 2
+    assert (
+        "uv run --locked --inexact --group docs --group playwright python "
+        "scripts/capture_readme_assets.py"
+    ) in capture_runs
     capture_pw_restore = next(
         (
             s
@@ -3452,7 +3541,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
     capture_script_step = next(
         s for s in capture_steps if "scripts/capture_readme_assets.py" in s.get("run", "")
     )
-    assert "--group docs" in capture_script_step["run"]
+    assert "--group docs --group playwright" in capture_script_step["run"]
     assert "--no-project" not in capture_script_step["run"]
 
     quality_runs = "\n".join(
