@@ -393,12 +393,18 @@ def test_run_streaming_export_isolates_checkpoints_per_profile(
     home_dir = _configure_isolated_home(monkeypatch, tmp_path)
 
     staging_sdk = ImednetSDK.from_profile(
-        "staging", api_key="staging_api_key", security_key="staging_sec_key"
+        "staging",
+        api_key="staging_api_key",  # pragma: allowlist secret
+        security_key="staging_sec_key",  # pragma: allowlist secret
     )
-    prod_sdk = ImednetSDK.from_profile("prod", api_key="prod_api_key", security_key="prod_sec_key")
+    prod_sdk = ImednetSDK.from_profile(
+        "prod",
+        api_key="prod_api_key",  # pragma: allowlist secret
+        security_key="prod_sec_key",  # pragma: allowlist secret
+    )
     unprofiled_sdk = ImednetSDK(
-        api_key="raw_api_key",
-        security_key="raw_sec_key",
+        api_key="raw_api_key",  # pragma: allowlist secret
+        security_key="raw_sec_key",  # pragma: allowlist secret
         base_url="https://raw.example.invalid/api/v1/edc",
     )
 
@@ -502,10 +508,14 @@ async def test_async_run_streaming_export_isolates_checkpoints_per_profile(
     home_dir = _configure_isolated_home(monkeypatch, tmp_path)
 
     staging_sdk = AsyncImednetSDK.from_profile(
-        "staging", api_key="staging_api_key", security_key="staging_sec_key"
+        "staging",
+        api_key="staging_api_key",  # pragma: allowlist secret
+        security_key="staging_sec_key",  # pragma: allowlist secret
     )
     prod_sdk = AsyncImednetSDK.from_profile(
-        "prod", api_key="prod_api_key", security_key="prod_sec_key"
+        "prod",
+        api_key="prod_api_key",  # pragma: allowlist secret
+        security_key="prod_sec_key",  # pragma: allowlist secret
     )
 
     def _async_source(ts: str, rec_id: int) -> Any:
@@ -571,7 +581,9 @@ def test_multiform_sync_exports_isolate_checkpoints_and_sdtm_lineage(
     variables = _make_variables()
 
     staging_sdk = ImednetSDK.from_profile(
-        "staging", api_key="staging_api_key", security_key="staging_sec_key"
+        "staging",
+        api_key="staging_api_key",  # pragma: allowlist secret
+        security_key="staging_sec_key",  # pragma: allowlist secret
     )
     _attach_sync_study_data(
         staging_sdk,
@@ -580,7 +592,11 @@ def test_multiform_sync_exports_isolate_checkpoints_and_sdtm_lineage(
         records=[_make_record(1001, date_modified="2026-02-10T10:00:00Z")],
     )
 
-    prod_sdk = ImednetSDK.from_profile("prod", api_key="prod_api_key", security_key="prod_sec_key")
+    prod_sdk = ImednetSDK.from_profile(
+        "prod",
+        api_key="prod_api_key",  # pragma: allowlist secret
+        security_key="prod_sec_key",  # pragma: allowlist secret
+    )
     _attach_sync_study_data(
         prod_sdk,
         forms=forms,
@@ -723,7 +739,9 @@ async def test_multiform_async_exports_isolate_checkpoints_and_sdtm_lineage(
     variables = _make_variables()
 
     staging_sdk = AsyncImednetSDK.from_profile(
-        "staging", api_key="staging_api_key", security_key="staging_sec_key"
+        "staging",
+        api_key="staging_api_key",  # pragma: allowlist secret
+        security_key="staging_sec_key",  # pragma: allowlist secret
     )
     _attach_async_study_data(
         staging_sdk,
@@ -733,7 +751,9 @@ async def test_multiform_async_exports_isolate_checkpoints_and_sdtm_lineage(
     )
 
     prod_sdk = AsyncImednetSDK.from_profile(
-        "prod", api_key="prod_api_key", security_key="prod_sec_key"
+        "prod",
+        api_key="prod_api_key",  # pragma: allowlist secret
+        security_key="prod_sec_key",  # pragma: allowlist secret
     )
     _attach_async_study_data(
         prod_sdk,
@@ -862,11 +882,15 @@ async def test_run_tabular_via_async_prefetch_reads_profile_ledger_watermark(
         return study_key, get_profile_context()
 
     staging_sdk = AsyncImednetSDK.from_profile(
-        "staging", api_key="staging_api_key", security_key="staging_sec_key"
+        "staging",
+        api_key="staging_api_key",  # pragma: allowlist secret
+        security_key="staging_sec_key",  # pragma: allowlist secret
     )
     _attach_async_study_data(staging_sdk, forms=[], variables=[], records=[])
     prod_sdk = AsyncImednetSDK.from_profile(
-        "prod", api_key="prod_api_key", security_key="prod_sec_key"
+        "prod",
+        api_key="prod_api_key",  # pragma: allowlist secret
+        security_key="prod_sec_key",  # pragma: allowlist secret
     )
     _attach_async_study_data(prod_sdk, forms=[], variables=[], records=[])
 
