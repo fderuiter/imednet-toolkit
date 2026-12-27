@@ -264,12 +264,38 @@ class StateProviderProtocol(Protocol):
         ...
 
 
+def _factory_accepts_profile(factory: Any) -> bool:
+    """Return True when *factory* accepts a ``profile`` keyword argument or ``**kwargs``."""
+    try:
+        sig = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "profile" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
 def get_state_provider(
     ledger_path: str | Path | None = None,
     *,
     provider_name: str | None = None,
+    profile: str | None = None,
 ) -> StateProviderProtocol:
-    """Discover and instantiate a pluggable checkpoint state provider at runtime."""
+    """Discover and instantiate a pluggable checkpoint state provider at runtime.
+
+    Args:
+        ledger_path: Optional explicit filesystem path for file-backed checkpoint ledgers.
+        provider_name: Optional entry-point provider name (for example ``"default"``,
+            ``"file"``, or ``"airflow"``).
+        profile: Optional named SDK profile forwarded to the loaded provider factory when
+            the factory accepts a ``profile`` keyword argument or ``**kwargs``.
+    """
     from importlib.metadata import entry_points
 
     target_name = provider_name or "default"
@@ -297,14 +323,20 @@ def get_state_provider(
         )
 
     factory = matched[0].load()
+    profile_kwargs: dict[str, Any] = {}
+    if profile is not None and _factory_accepts_profile(factory):
+        profile_kwargs["profile"] = profile
+
     if target_name == "airflow":
-        provider = factory()
+        provider = factory(**profile_kwargs)
     elif ledger_path is not None:
         provider = (
-            factory(ledger_path=ledger_path) if target_name == "default" else factory(ledger_path)
+            factory(ledger_path=ledger_path, **profile_kwargs)
+            if target_name == "default"
+            else factory(ledger_path, **profile_kwargs)
         )
     else:
-        provider = factory()
+        provider = factory(**profile_kwargs)
     return cast(StateProviderProtocol, provider)
 
 
@@ -4239,22 +4271,28 @@ def _resolve_lineage_target(
         ):
             provider = explicit_prov
         elif isinstance(getattr(cfg, "ledger_path", None), (str, Path)):
-            ledger_key = str(cfg.ledger_path)
+            from imednet.core.context import get_profile_context
+
+            active_profile = get_profile_context()
+            cache_key = (str(cfg.ledger_path), active_profile)
             cached_pair = (
                 getattr(sink_or_config, "_cached_ledger_provider", None) if is_sink else None
             )
             if (
                 isinstance(cached_pair, tuple)
                 and len(cached_pair) == 2
-                and cached_pair[0] == ledger_key
+                and cached_pair[0] == cache_key
             ):
                 provider = cached_pair[1]
             else:
                 with contextlib.suppress(Exception):
-                    provider = get_state_provider(ledger_path=cfg.ledger_path)
+                    provider = get_state_provider(
+                        ledger_path=cfg.ledger_path,
+                        profile=active_profile,
+                    )
                 if is_sink and provider is not None:
                     with contextlib.suppress(Exception):
-                        sink_or_config._cached_ledger_provider = (ledger_key, provider)
+                        sink_or_config._cached_ledger_provider = (cache_key, provider)
     return provider, cfg, str(resolved_study), str(resolved_stream), active_tx
 
 
@@ -6279,23 +6317,11 @@ async def async_run_streaming_export(
     resolved_stream = opts["stream_name"] or stream_name or "records"
     gov_sdk = _caller_sdk if _caller_sdk is not None else sdk
 
-    provider: StateProviderProtocol | None = None
-    if use_checkpoint:
-        provider = (
-            cast(StateProviderProtocol, opts["state_provider"])
-            if opts["state_provider"] is not None
-            else await maybe_to_thread(
-                get_state_provider,
-                ledger_path=opts["ledger_path"],
-                provider_name=default_provider_name,
-            )
-        )
-
     total_written = 0
     total_reconciled = 0
     max_ts: datetime | None = None
 
-    from imednet.core.context import sdk_governance_context
+    from imednet.core.context import extract_sdk_profile, sdk_governance_context
 
     raw_extra = config.extra if isinstance(config, SinkConfig) else getattr(config, "extra", None)
     study_cfg_override = (
@@ -6309,6 +6335,18 @@ async def async_run_streaming_export(
     try:
         async with contextlib.AsyncExitStack() as stack:
             stack.enter_context(sdk_governance_context(gov_sdk))
+            provider: StateProviderProtocol | None = None
+            if use_checkpoint:
+                provider = (
+                    cast(StateProviderProtocol, opts["state_provider"])
+                    if opts["state_provider"] is not None
+                    else await maybe_to_thread(
+                        get_state_provider,
+                        ledger_path=opts["ledger_path"],
+                        provider_name=default_provider_name,
+                        profile=extract_sdk_profile(gov_sdk),
+                    )
+                )
             check_standards = (
                 opts["standards_profile"] is not None or opts["min_standards_score"] is not None
             )

@@ -608,110 +608,116 @@ async def _run_tabular_via_async_prefetch(
     is_inc = bool(incremental or raw_modified_since is not None or explicit_provider is not None)
     exclude_deleted_upstream = not (include_deleted or is_inc)
 
-    provider: StateProviderProtocol | None = None
-    if use_checkpoint:
-        provider = (
-            cast(StateProviderProtocol, explicit_provider)
-            if explicit_provider is not None
-            else get_state_provider(ledger_path=ledger_path)
-        )
+    from imednet.core.context import extract_sdk_profile, sdk_governance_context
 
-    func_name = getattr(tabular_func, "__name__", "")
-    normalized_target = _normalize_tabular_target(target, tabular_func)
-    is_multi_form_target = normalized_target in _MULTI_FORM_STREAM_PREFIXES
-    secondary_specs = _build_secondary_prefetch_specs(func_name, kwargs)
+    with sdk_governance_context(sdk):
+        provider: StateProviderProtocol | None = None
+        if use_checkpoint:
+            provider = (
+                cast(StateProviderProtocol, explicit_provider)
+                if explicit_provider is not None
+                else get_state_provider(
+                    ledger_path=ledger_path,
+                    profile=extract_sdk_profile(sdk),
+                )
+            )
 
-    if is_multi_form_target:
+        func_name = getattr(tabular_func, "__name__", "")
+        normalized_target = _normalize_tabular_target(target, tabular_func)
+        is_multi_form_target = normalized_target in _MULTI_FORM_STREAM_PREFIXES
+        secondary_specs = _build_secondary_prefetch_specs(func_name, kwargs)
 
-        async def _fetch_forms_then_records() -> tuple[list[Any], list[Any]]:
-            fetched_forms = await _async_try_fetch_study_forms(sdk, study_key)
+        if is_multi_form_target:
+
+            async def _fetch_forms_then_records() -> tuple[list[Any], list[Any]]:
+                fetched_forms = await _async_try_fetch_study_forms(sdk, study_key)
+                stream_names, _ = _resolve_tabular_stream_names(
+                    target,
+                    tabular_func,
+                    study_key=study_key,
+                    config=config,
+                    kwargs=kwargs,
+                    forms=fetched_forms,
+                )
+                watermark = _resolve_multi_form_watermark(
+                    provider, study_key, stream_names, fallback_watermark
+                )
+                fetched_records = await _prefetch_filtered_records(
+                    sdk,
+                    study_key,
+                    watermark=watermark,
+                    record_filter=record_filter,
+                    record_data_filter=record_data_filter,
+                    exclude_deleted_upstream=exclude_deleted_upstream,
+                )
+                return fetched_forms, fetched_records
+
+            gathered = await asyncio.gather(
+                _fetch_forms_then_records(),
+                _try_prefetch_variables(sdk, study_key),
+                *(
+                    _try_prefetch_endpoint_items(sdk, study_key, ep_attr, method_name)
+                    for ep_attr, method_name in secondary_specs
+                ),
+            )
+            forms, records = cast(tuple[list[Any], list[Any]], gathered[0])
+            variables = cast(list[Any], gathered[1])
+            secondary_results = cast(list[list[Any]], list(gathered[2:]))
+        else:
             stream_names, _ = _resolve_tabular_stream_names(
                 target,
                 tabular_func,
                 study_key=study_key,
                 config=config,
                 kwargs=kwargs,
-                forms=fetched_forms,
+                forms=[],
             )
-            watermark = _resolve_multi_form_watermark(
-                provider, study_key, stream_names, fallback_watermark
-            )
-            fetched_records = await _prefetch_filtered_records(
-                sdk,
+            watermark = _read_provider_watermark(
+                provider,
                 study_key,
-                watermark=watermark,
-                record_filter=record_filter,
-                record_data_filter=record_data_filter,
-                exclude_deleted_upstream=exclude_deleted_upstream,
+                stream_names[0],
+                fallback_watermark,
             )
-            return fetched_forms, fetched_records
+            gathered = await asyncio.gather(
+                _async_try_fetch_study_forms(sdk, study_key),
+                _try_prefetch_variables(sdk, study_key),
+                _prefetch_filtered_records(
+                    sdk,
+                    study_key,
+                    watermark=watermark,
+                    record_filter=record_filter,
+                    record_data_filter=record_data_filter,
+                    exclude_deleted_upstream=exclude_deleted_upstream,
+                ),
+                *(
+                    _try_prefetch_endpoint_items(sdk, study_key, ep_attr, method_name)
+                    for ep_attr, method_name in secondary_specs
+                ),
+            )
+            forms = cast(list[Any], gathered[0])
+            variables = cast(list[Any], gathered[1])
+            records = cast(list[Any], gathered[2])
+            secondary_results = cast(list[list[Any]], list(gathered[3:]))
 
-        gathered = await asyncio.gather(
-            _fetch_forms_then_records(),
-            _try_prefetch_variables(sdk, study_key),
-            *(
-                _try_prefetch_endpoint_items(sdk, study_key, ep_attr, method_name)
-                for ep_attr, method_name in secondary_specs
-            ),
+        extra_prefetched: dict[str, list[Any]] = {
+            ep_attr: items
+            for (ep_attr, _), items in zip(secondary_specs, secondary_results, strict=True)
+        }
+
+        prefetched_sdk = _PrefetchedSyncFacade(
+            sdk,
+            forms=forms,
+            variables=variables,
+            records=records,
+            **extra_prefetched,
         )
-        forms, records = cast(tuple[list[Any], list[Any]], gathered[0])
-        variables = cast(list[Any], gathered[1])
-        secondary_results = cast(list[list[Any]], list(gathered[2:]))
-    else:
-        stream_names, _ = _resolve_tabular_stream_names(
-            target,
-            tabular_func,
-            study_key=study_key,
-            config=config,
-            kwargs=kwargs,
-            forms=[],
-        )
-        watermark = _read_provider_watermark(
-            provider,
-            study_key,
-            stream_names[0],
-            fallback_watermark,
-        )
-        gathered = await asyncio.gather(
-            _async_try_fetch_study_forms(sdk, study_key),
-            _try_prefetch_variables(sdk, study_key),
-            _prefetch_filtered_records(
-                sdk,
-                study_key,
-                watermark=watermark,
-                record_filter=record_filter,
-                record_data_filter=record_data_filter,
-                exclude_deleted_upstream=exclude_deleted_upstream,
-            ),
-            *(
-                _try_prefetch_endpoint_items(sdk, study_key, ep_attr, method_name)
-                for ep_attr, method_name in secondary_specs
-            ),
-        )
-        forms = cast(list[Any], gathered[0])
-        variables = cast(list[Any], gathered[1])
-        records = cast(list[Any], gathered[2])
-        secondary_results = cast(list[list[Any]], list(gathered[3:]))
 
-    extra_prefetched: dict[str, list[Any]] = {
-        ep_attr: items
-        for (ep_attr, _), items in zip(secondary_specs, secondary_results, strict=True)
-    }
+        def _invoke() -> Any:
+            if config is not None:
+                return tabular_func(prefetched_sdk, study_key, config=config, **kwargs)
+            return tabular_func(prefetched_sdk, study_key, **kwargs)
 
-    prefetched_sdk = _PrefetchedSyncFacade(
-        sdk,
-        forms=forms,
-        variables=variables,
-        records=records,
-        **extra_prefetched,
-    )
-
-    def _invoke() -> Any:
-        if config is not None:
-            return tabular_func(prefetched_sdk, study_key, config=config, **kwargs)
-        return tabular_func(prefetched_sdk, study_key, **kwargs)
-
-    return await maybe_to_thread(_invoke)
+        return await maybe_to_thread(_invoke)
 
 
 def _build_sink_config_for_target(

@@ -8834,22 +8834,51 @@ def _stream_records_across_forms(
     on_before_checkpoints: Callable[[], None] | None = None,
 ) -> int:
     """Stream study records once, route batches per form, and commit checkpoints post-flush."""
+    from imednet.core.context import sdk_governance_context
+
+    with sdk_governance_context(sdk):
+        return _stream_records_across_forms_impl(
+            sdk,
+            study_key,
+            config,
+            contexts,
+            all_variables,
+            on_active_batch=on_active_batch,
+            on_voided_batch=on_voided_batch,
+            on_before_checkpoints=on_before_checkpoints,
+        )
+
+
+def _stream_records_across_forms_impl(
+    sdk: Any,
+    study_key: str,
+    config: TabularSinkConfig,
+    contexts: list[_FormExportContext],
+    all_variables: list[Any],
+    *,
+    on_active_batch: Callable[[_FormExportContext, list[Any], int], int],
+    on_voided_batch: Callable[[_FormExportContext, list[Any], int], int] | None = None,
+    on_before_checkpoints: Callable[[], None] | None = None,
+) -> int:
+    from imednet.core.context import extract_sdk_profile
+
     opts = _extract_safe_config_options(config)
     check_standards = (
         opts["standards_profile"] is not None or opts["min_standards_score"] is not None
     )
     use_checkpoint = opts["incremental"] or opts["state_provider"] is not None
+    sdk_profile = extract_sdk_profile(sdk)
     provider: StateProviderProtocol | None = None
     lineage_provider: StateProviderProtocol | None = None
     if use_checkpoint:
         provider = (
             cast(StateProviderProtocol, opts["state_provider"])
             if opts["state_provider"] is not None
-            else get_state_provider(ledger_path=opts["ledger_path"])
+            else get_state_provider(ledger_path=opts["ledger_path"], profile=sdk_profile)
         )
         lineage_provider = provider
     elif config.as_sdtm and opts["ledger_path"] is not None:
-        lineage_provider = get_state_provider(ledger_path=opts["ledger_path"])
+        lineage_provider = get_state_provider(ledger_path=opts["ledger_path"], profile=sdk_profile)
 
     if not contexts:
         if check_standards:
@@ -9095,23 +9124,58 @@ async def _async_stream_records_across_forms(
     on_before_checkpoints: Callable[[], None] | None = None,
 ) -> int:
     """Asynchronously stream study records once, route batches per form, and commit checkpoints."""
+    from imednet.core.context import sdk_governance_context
+
+    with sdk_governance_context(sdk):
+        return await _async_stream_records_across_forms_impl(
+            sdk,
+            study_key,
+            config,
+            contexts,
+            all_variables,
+            on_active_batch=on_active_batch,
+            on_voided_batch=on_voided_batch,
+            on_before_checkpoints=on_before_checkpoints,
+        )
+
+
+async def _async_stream_records_across_forms_impl(
+    sdk: AsyncImednetSDK | AsyncImednetFacade,
+    study_key: str,
+    config: TabularSinkConfig,
+    contexts: list[_FormExportContext],
+    all_variables: list[Any],
+    *,
+    on_active_batch: Callable[[_FormExportContext, list[Any], int], int],
+    on_voided_batch: Callable[[_FormExportContext, list[Any], int], int] | None = None,
+    on_before_checkpoints: Callable[[], None] | None = None,
+) -> int:
+    from imednet.core.context import extract_sdk_profile
+
     opts = _extract_safe_config_options(config)
     check_standards = (
         opts["standards_profile"] is not None or opts["min_standards_score"] is not None
     )
     use_checkpoint = opts["incremental"] or opts["state_provider"] is not None
+    sdk_profile = extract_sdk_profile(sdk)
     provider: StateProviderProtocol | None = None
     lineage_provider: StateProviderProtocol | None = None
     if use_checkpoint:
         provider = (
             cast(StateProviderProtocol, opts["state_provider"])
             if opts["state_provider"] is not None
-            else await maybe_to_thread(get_state_provider, ledger_path=opts["ledger_path"])
+            else await maybe_to_thread(
+                get_state_provider,
+                ledger_path=opts["ledger_path"],
+                profile=sdk_profile,
+            )
         )
         lineage_provider = provider
     elif config.as_sdtm and opts["ledger_path"] is not None:
         lineage_provider = await maybe_to_thread(
-            get_state_provider, ledger_path=opts["ledger_path"]
+            get_state_provider,
+            ledger_path=opts["ledger_path"],
+            profile=sdk_profile,
         )
 
     if not contexts:
