@@ -2282,3 +2282,95 @@ def test_cli_workflows_config_rotate_key_json_and_text(
     with pytest.raises(SystemExit) as exit_info:
         args_text.func(args_text)
     assert exit_info.value.code == 1
+
+
+def test_config_version_store_profile_scoped_keyring_and_base_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_sdk: MockSDK,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """ConfigVersionStore scopes keyring_path, rotate_encryption_key, and base_url to the active profile."""
+    from imednet import cli
+    from imednet.profiles import (
+        CONFIG_FILE_ENV,
+        PROFILE_ENV,
+        ProfileConfig,
+        set_active_profile,
+        upsert_profile,
+    )
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    cfg_path = tmp_path / "config.toml"
+
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    monkeypatch.delenv("IMEDNET_BASE_URL", raising=False)
+    monkeypatch.delenv("IMEDNET_CONFIG_DB_PATH", raising=False)
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_SECURITY_KEY", raising=False)
+
+    upsert_profile(
+        ProfileConfig(name="sponsor_a", base_url="https://alpha.edc.example.test/api/v1/edc")
+    )
+    upsert_profile(
+        ProfileConfig(name="sponsor_b", base_url="https://beta.edc.example.test/api/v1/edc")
+    )
+    set_active_profile("sponsor_a")
+
+    # Active profile from config.toml scopes db_path (with profile base_url) and keyring_path
+    store_a = ConfigVersionStore()
+    expected_keyring_a = home_dir / ".imednet" / "profiles" / "sponsor_a" / ".config_keyring"
+    expected_db_a = (
+        home_dir
+        / ".imednet"
+        / "profiles"
+        / "sponsor_a"
+        / "alpha.edc.example.test"
+        / "config_versions.sqlite3"
+    )
+    assert store_a.profile == "sponsor_a"
+    assert store_a.db_path == expected_db_a
+    assert store_a.keyring_path == expected_keyring_a
+
+    # Commit and rotate encryption key inside sponsor_a's profile directory
+    cfg_a = _make_config(study_key="STUDY-A", version="1.0.0")
+    commit_id_a = store_a.commit_config("STUDY-A", cfg_a, desc="initial", sdk=mock_sdk)
+    assert expected_keyring_a.is_file()
+    assert not (home_dir / ".imednet" / ".config_keyring").exists()
+    assert store_a.rotate_encryption_key() == 2
+
+    # Historical commit remains decryptable via both instance rollback and static resolve_committed_config
+    assert store_a.rollback_config("STUDY-A", commit_id_a).version == "1.0.0"
+    resolved_a = ConfigVersionStore.resolve_committed_config("STUDY-A")
+    assert resolved_a is not None and resolved_a.version == "1.0.0"
+
+    # IMEDNET_PROFILE switches to sponsor_b with its own base_url and keyring
+    monkeypatch.setenv(PROFILE_ENV, "sponsor_b")
+    store_b = ConfigVersionStore()
+    expected_keyring_b = home_dir / ".imednet" / "profiles" / "sponsor_b" / ".config_keyring"
+    expected_db_b = (
+        home_dir
+        / ".imednet"
+        / "profiles"
+        / "sponsor_b"
+        / "beta.edc.example.test"
+        / "config_versions.sqlite3"
+    )
+    assert store_b.profile == "sponsor_b"
+    assert store_b.db_path == expected_db_b
+    assert store_b.keyring_path == expected_keyring_b
+    assert ConfigVersionStore.resolve_committed_config("STUDY-A") is None
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+
+    # CLI rotate-key with --profile sponsor_b rotates sponsor_b keyring only
+    cli.app(["--profile", "sponsor_b", "workflows", "config", "rotate-key", "--format", "json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["items"][0]["keyringPath"] == str(expected_keyring_b)
+    assert payload["items"][0]["keyCount"] == 1
+    assert expected_keyring_b.is_file()
+    assert len(json.loads(expected_keyring_a.read_text(encoding="utf-8"))["keys"]) == 2
+    assert not (home_dir / ".imednet" / ".config_keyring").exists()

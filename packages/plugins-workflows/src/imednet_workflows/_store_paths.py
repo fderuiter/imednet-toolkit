@@ -17,6 +17,7 @@ from imednet.spi.utils import (
     get_profile_context,
     get_study_context,
     normalize_cache_origin,
+    resolve_ambient_profile_config,
     resolve_sdk_base_url,
     validate_partition_key,
 )
@@ -113,12 +114,19 @@ def resolve_effective_profile(
     *,
     sdk: Any = None,
 ) -> str | None:
-    """Resolve explicit, SDK-bound, or ambient profile name and validate it against path traversal."""
+    """Resolve explicit, SDK-bound, ambient, env, or config profile name and validate it."""
     if profile is not None:
         candidate: str | None = profile
     else:
         sdk_profile = extract_sdk_profile(sdk) if sdk is not None else None
-        candidate = sdk_profile if sdk_profile is not None else get_profile_context()
+        if sdk_profile is not None:
+            candidate = sdk_profile
+        else:
+            ctx_profile = get_profile_context()
+            if ctx_profile is not None:
+                candidate = ctx_profile
+            else:
+                candidate, _ = resolve_ambient_profile_config()
     return validate_profile_name(candidate)
 
 
@@ -144,6 +152,9 @@ def resolve_store_origin(
     env_url = os.environ.get("IMEDNET_BASE_URL")
     if env_url is not None and env_url.strip():
         return env_url.strip()
+    _, configured_base_url = resolve_ambient_profile_config(profile)
+    if configured_base_url is not None and configured_base_url.strip():
+        return configured_base_url.strip()
     return resolve_sdk_base_url(None)
 
 

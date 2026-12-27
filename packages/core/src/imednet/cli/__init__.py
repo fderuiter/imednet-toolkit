@@ -20,6 +20,7 @@ from .utils.args import add_high_contrast, add_no_interactive, add_profile_arg, 
 from .utils.terminal import NON_INTERACTIVE_ENV, OUTPUT_FORMAT_ENV, SIMULATION_MODE_ENV
 
 _PROFILE_ENV = "IMEDNET_PROFILE"
+_SKIP_PROFILE_BINDING_COMMANDS: frozenset[str] = frozenset({"auth", "profile", "tui"})
 _logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
@@ -562,13 +563,44 @@ def app(args: list[str] | None = None) -> None:
         }:
             os.environ[OUTPUT_FORMAT_ENV] = effective_env_format.strip().lower()
 
+        from contextlib import ExitStack
+
         from imednet.config import dotenv_fallback_context
 
         from .decorators import cli_execution_guard
 
         with dotenv_fallback_context(dotenv_values), cli_execution_guard():
             if hasattr(parsed, "func"):
-                parsed.func(parsed)
+                with ExitStack() as profile_stack:
+                    if getattr(parsed, "command", None) not in _SKIP_PROFILE_BINDING_COMMANDS:
+                        from imednet.core.context import base_url_context, profile_context
+                        from imednet.errors.validation import ConfigurationError
+                        from imednet.profiles import load_config_registry
+
+                        requested_profile = (
+                            selected_profile.strip()
+                            if isinstance(selected_profile, str) and selected_profile.strip()
+                            else (os.environ.get(_PROFILE_ENV, "").strip() or None)
+                        )
+                        try:
+                            resolved_profile, resolved_spec = (
+                                load_config_registry().resolve_profile(requested_profile)
+                            )
+                        except ConfigurationError as exc:
+                            from .decorators import _redact_secrets
+                            from .utils.output import print_error
+
+                            print_error(f"Configuration Error: {_redact_secrets(str(exc))}")
+                            sys.exit(1)
+                        if resolved_profile is not None:
+                            profile_stack.enter_context(profile_context(resolved_profile))
+                        if (
+                            resolved_spec is not None
+                            and resolved_spec.base_url
+                            and not os.environ.get("IMEDNET_BASE_URL", "").strip()
+                        ):
+                            profile_stack.enter_context(base_url_context(resolved_spec.base_url))
+                    parsed.func(parsed)
             else:
                 active_parser = _find_active_subparser(parser, args)
                 active_parser.print_help()

@@ -43,7 +43,7 @@ def reset_study_context(token: contextvars.Token[str | None]) -> None:
     _active_study.reset(token)
 
 
-def set_base_url_context(base_url: str) -> contextvars.Token[str | None]:
+def set_base_url_context(base_url: str | None) -> contextvars.Token[str | None]:
     """Set the active base URL for the current thread/task context."""
     return _active_base_url.set(base_url)
 
@@ -56,6 +56,16 @@ def reset_base_url_context(token: contextvars.Token[str | None]) -> None:
 def get_base_url_context() -> str | None:
     """Get the current base URL for the active thread/task context."""
     return _active_base_url.get()
+
+
+@contextmanager
+def base_url_context(base_url: str | None) -> Iterator[None]:
+    """Temporarily set the active base URL for the current thread/task context."""
+    token = set_base_url_context(base_url)
+    try:
+        yield
+    finally:
+        reset_base_url_context(token)
 
 
 def set_security_key_context(security_key: str | None) -> contextvars.Token[str | None]:

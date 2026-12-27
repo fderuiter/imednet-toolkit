@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from imednet.cli.utils.export import resolve_cli_phi_fields
     from imednet.core.context import (
+        base_url_context,
         extract_sdk_base_url,
         extract_sdk_profile,
         extract_sdk_security_key,
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
         normalize_phi_keys_snapshot,
         stamp_tabular_batch,
     )
+    from imednet.profiles import resolve_ambient_profile_config
     from imednet.utils.async_bridge import (
         SyncToAsyncFacadeAdapter,
         call_async_facade_method,
@@ -229,6 +231,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "SensitivityRegistry": ("imednet.utils.security", "SensitivityRegistry"),
     "SyncToAsyncFacadeAdapter": ("imednet.utils.async_bridge", "SyncToAsyncFacadeAdapter"),
     "TabularBatchStamp": ("imednet.integrations.sink_base", "TabularBatchStamp"),
+    "base_url_context": ("imednet.core.context", "base_url_context"),
     "build_filter_string": ("imednet.utils.filters", "build_filter_string"),
     "build_study_sensitivity_registry": (
         "imednet.utils.security",
@@ -352,6 +355,10 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "imednet.core.context",
         "resolve_active_study_sensitivity_registry",
     ),
+    "resolve_ambient_profile_config": (
+        "imednet.profiles",
+        "resolve_ambient_profile_config",
+    ),
     "resolve_async_sdk_result_fetcher": (
         "imednet.utils.job_poller",
         "resolve_async_sdk_result_fetcher",
@@ -458,6 +465,7 @@ __all__ = [
     "SensitivityRegistry",
     "SyncToAsyncFacadeAdapter",
     "TabularBatchStamp",
+    "base_url_context",
     "build_filter_string",
     "build_study_sensitivity_registry",
     "call_async_facade_method",
@@ -533,6 +541,7 @@ __all__ = [
     "reset_profile_context",
     "reset_security_key_context",
     "resolve_active_study_sensitivity_registry",
+    "resolve_ambient_profile_config",
     "resolve_async_sdk_result_fetcher",
     "resolve_cli_phi_fields",
     "resolve_endpoint_list_callable",

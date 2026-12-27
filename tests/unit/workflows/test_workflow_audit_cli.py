@@ -1187,6 +1187,16 @@ def test_ingest_revisions_profile_scoping_and_preexisting_profile_dir_hardening(
     monkeypatch.delenv("IMEDNET_AUDIT_LAKEHOUSE_DB_PATH", raising=False)
     monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
 
+    from imednet.profiles import ProfileConfig, upsert_profile
+
+    for prof_name in ("sponsor_a", "sponsor_b"):
+        upsert_profile(
+            ProfileConfig(
+                name=prof_name,
+                base_url="https://shared.edc.example.test/api/v1/edc",
+            )
+        )
+
     # Pre-create profile-nested leaf directory with loose 0755 permissions to verify hardening
     preexisting_dir = home_dir / ".imednet" / "profiles" / "sponsor_a" / "shared.edc.example.test"
     preexisting_dir.mkdir(parents=True, exist_ok=True)

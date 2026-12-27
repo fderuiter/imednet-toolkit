@@ -904,3 +904,389 @@ def test_resolve_audit_lakehouse_db_path_profile_scoping_and_overrides(
     bad_sdk.profile = "../escape"
     with pytest.raises(PathTraversalValidationError):
         resolve_audit_lakehouse_db_path(sdk=bad_sdk)
+
+
+def test_base_url_context_and_ambient_profile_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify base_url_context, resolve_ambient_profile_config, and full store path precedence."""
+    from imednet.core.context import base_url_context as core_base_url_context
+    from imednet.core.context import get_base_url_context
+    from imednet.profiles import (
+        CONFIG_FILE_ENV,
+        PROFILE_ENV,
+        ProfileConfig,
+        set_active_profile,
+        upsert_profile,
+    )
+    from imednet.spi.utils import base_url_context as spi_base_url_context
+    from imednet.spi.utils import resolve_ambient_profile_config
+    from imednet_workflows._store_paths import resolve_effective_profile, resolve_store_origin
+
+    assert spi_base_url_context is core_base_url_context
+
+    # base_url_context binds and always resets even on exception
+    assert get_base_url_context() is None
+    with spi_base_url_context("https://ctx.example.test/api/v1"):
+        assert get_base_url_context() == "https://ctx.example.test/api/v1"
+    assert get_base_url_context() is None
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        spi_base_url_context("https://err.example.test"),
+    ):
+        assert get_base_url_context() == "https://err.example.test"
+        raise RuntimeError("boom")
+    assert get_base_url_context() is None
+
+    # Isolate config.toml to a nonexistent path and verify read-only (None, None) without dir creation
+    missing_cfg = tmp_path / "nonexistent_dir" / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(missing_cfg))
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    monkeypatch.delenv("IMEDNET_BASE_URL", raising=False)
+    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+
+    assert resolve_ambient_profile_config() == (None, None)
+    assert not missing_cfg.parent.exists()
+    assert resolve_effective_profile(None) is None
+    assert (
+        resolve_store_origin(explicit_db_path=True, base_url=None, sdk=None, profile=None) is None
+    )
+
+    # IMEDNET_PROFILE works even when config.toml does not exist
+    monkeypatch.setenv(PROFILE_ENV, "env_only")
+    assert resolve_ambient_profile_config() == ("env_only", None)
+    assert resolve_effective_profile(None) == "env_only"
+    assert not missing_cfg.parent.exists()
+
+    # Path traversal in IMEDNET_PROFILE is rejected
+    monkeypatch.setenv(PROFILE_ENV, "../escape")
+    with pytest.raises(PathTraversalValidationError):
+        resolve_effective_profile(None)
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+
+    # Configure sponsor_a (active) and sponsor_b in config.toml
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    upsert_profile(
+        ProfileConfig(name="sponsor_a", base_url="https://alpha.edc.example.test/api/v1/edc")
+    )
+    upsert_profile(
+        ProfileConfig(name="sponsor_b", base_url="https://beta.edc.example.test/api/v1/edc")
+    )
+    set_active_profile("sponsor_a")
+
+    # 1. config.toml active_profile fallback
+    assert resolve_ambient_profile_config() == (
+        "sponsor_a",
+        "https://alpha.edc.example.test/api/v1/edc",
+    )
+    assert resolve_effective_profile(None) == "sponsor_a"
+    assert (
+        resolve_store_origin(explicit_db_path=False, base_url=None, sdk=None, profile="sponsor_a")
+        == "https://alpha.edc.example.test/api/v1/edc"
+    )
+
+    # 2. IMEDNET_PROFILE / IMEDNET_BASE_URL override config.toml active_profile
+    monkeypatch.setenv(PROFILE_ENV, "sponsor_b")
+    assert resolve_ambient_profile_config() == (
+        "sponsor_b",
+        "https://beta.edc.example.test/api/v1/edc",
+    )
+    assert resolve_effective_profile(None) == "sponsor_b"
+    assert (
+        resolve_store_origin(explicit_db_path=False, base_url=None, sdk=None, profile="sponsor_b")
+        == "https://beta.edc.example.test/api/v1/edc"
+    )
+
+    monkeypatch.setenv("IMEDNET_BASE_URL", "https://env.edc.example.test/api/v1/edc")
+    assert (
+        resolve_store_origin(explicit_db_path=False, base_url=None, sdk=None, profile="sponsor_b")
+        == "https://env.edc.example.test/api/v1/edc"
+    )
+
+    # 3. Ambient profile_context / base_url_context override env vars
+    with (
+        profile_context("ctx_p"),
+        spi_base_url_context("https://ctx.edc.example.test/api/v1/edc"),
+    ):
+        assert resolve_effective_profile(None) == "ctx_p"
+        assert (
+            resolve_store_origin(explicit_db_path=False, base_url=None, sdk=None, profile="ctx_p")
+            == "https://ctx.edc.example.test/api/v1/edc"
+        )
+
+        # 4. SDK overrides ambient context
+        sdk_p = _make_sync_sdk(
+            studies=["STUDY-001"],
+            base_url="https://sdk.edc.example.test/api/v1/edc",
+        )
+        sdk_p.profile = "sdk_p"
+        assert resolve_effective_profile(None, sdk=sdk_p) == "sdk_p"
+        assert (
+            resolve_store_origin(explicit_db_path=False, base_url=None, sdk=sdk_p, profile="sdk_p")
+            == "https://sdk.edc.example.test"
+        )
+
+        # 5. Explicit argument overrides SDK
+        assert resolve_effective_profile("explicit_p", sdk=sdk_p) == "explicit_p"
+        assert (
+            resolve_store_origin(
+                explicit_db_path=False,
+                base_url="https://explicit.edc.example.test/api/v1/edc",
+                sdk=sdk_p,
+                profile="explicit_p",
+            )
+            == "https://explicit.edc.example.test/api/v1/edc"
+        )
+
+
+def test_cli_local_workflow_commands_bind_active_profile_and_origin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """All ten local workflow commands honor --profile, IMEDNET_PROFILE, and active_profile."""
+    import json
+
+    from imednet import cli
+    from imednet.core.context import get_base_url_context
+    from imednet.profiles import (
+        CONFIG_FILE_ENV,
+        PROFILE_ENV,
+        ProfileConfig,
+        set_active_profile,
+        upsert_profile,
+    )
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    cfg_path = tmp_path / "config.toml"
+
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    monkeypatch.delenv("IMEDNET_BASE_URL", raising=False)
+    monkeypatch.delenv("IMEDNET_SIMULATION_MODE", raising=False)
+    monkeypatch.delenv("IMEDNET_WORKFLOW_LEDGER_PATH", raising=False)
+    monkeypatch.delenv("IMEDNET_TRIAGE_DB_PATH", raising=False)
+    monkeypatch.delenv("IMEDNET_CONFIG_DB_PATH", raising=False)
+    monkeypatch.delenv("IMEDNET_CONFIG_ENCRYPTION_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_ENCRYPTION_KEY", raising=False)
+
+    upsert_profile(
+        ProfileConfig(name="sponsor_a", base_url="https://alpha.edc.example.test/api/v1/edc")
+    )
+    upsert_profile(
+        ProfileConfig(name="sponsor_b", base_url="https://beta.edc.example.test/api/v1/edc")
+    )
+
+    def _run(argv: list[str]) -> str:
+        cli.app(argv)
+        assert get_profile_context() is None
+        assert get_base_url_context() is None
+        return capsys.readouterr().out
+
+    # 1. Undefined --profile exits 1 with ConfigurationError and does not leak ContextVar state
+    with pytest.raises(SystemExit) as exc_info:
+        cli.app(["--profile", "unknown", "workflows", "state", "show"])
+    assert exc_info.value.code == 1
+    err_out = capsys.readouterr().err
+    assert "Configuration Error" in err_out
+    assert "unknown" in err_out
+    assert get_profile_context() is None
+    assert get_base_url_context() is None
+
+    # Profile-management command still succeeds with --profile unknown
+    prof_list_out = _run(["--profile", "unknown", "profile", "list", "--format", "json"])
+    assert "sponsor_a" in prof_list_out
+
+    # 2. workflows state set / show / reset (3 commands) across --profile, IMEDNET_PROFILE, active_profile
+    _run(
+        [
+            "--profile",
+            "sponsor_a",
+            "workflows",
+            "state",
+            "set",
+            "STUDY-A",
+            "--stream",
+            "records",
+            "--timestamp",
+            "2026-01-15T10:00:00Z",
+            "--records-processed",
+            "42",
+        ]
+    )
+    ledger_a = home_dir / ".imednet" / "profiles" / "sponsor_a" / "pipeline_ledger.json"
+    unprofiled_ledger = home_dir / ".imednet" / "pipeline_ledger.json"
+    assert ledger_a.is_file()
+    assert not unprofiled_ledger.exists()
+
+    monkeypatch.setenv(PROFILE_ENV, "sponsor_a")
+    show_payload = json.loads(_run(["workflows", "state", "show", "STUDY-A", "--format", "json"]))
+    assert any(
+        item.get("studyKey") == "STUDY-A" and item.get("streamName") == "records"
+        for item in show_payload["items"]
+    )
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+
+    set_active_profile("sponsor_a")
+    _run(["workflows", "state", "reset", "STUDY-A", "--stream", "records", "--force"])
+    ledger_after_reset = json.loads(ledger_a.read_text(encoding="utf-8"))
+    assert ledger_after_reset["studies"]["STUDY-A"]["streams"] == {}
+    assert not unprofiled_ledger.exists()
+    set_active_profile("sponsor_b")
+
+    # 3. workflows triage list / counts / assign / annotate / resolve / history (6 commands)
+    from imednet.models.triage import TriageItem, TriageStatus
+
+    seeded_store = TriageStore(
+        profile="sponsor_a",
+        base_url="https://alpha.edc.example.test/api/v1/edc",
+    )
+    seeded_item_id = "STUDY-A:101"
+    seeded_store.upsert_item(
+        TriageItem(
+            itemId=seeded_item_id,
+            studyKey="STUDY-A",
+            queryId=101,
+            subjectKey="SUBJ-01",
+            severity="HIGH",
+            description="Verify labs",
+            status=TriageStatus.NEW,
+        )
+    )
+    triage_a_db = (
+        home_dir
+        / ".imednet"
+        / "profiles"
+        / "sponsor_a"
+        / "alpha.edc.example.test"
+        / "triage.sqlite3"
+    )
+    assert seeded_store.db_path == triage_a_db
+    unprofiled_triage_dir = home_dir / ".imednet" / "alpha.edc.example.test"
+
+    # list (--profile)
+    list_payload = json.loads(
+        _run(
+            [
+                "--profile",
+                "sponsor_a",
+                "workflows",
+                "triage",
+                "list",
+                "STUDY-A",
+                "--format",
+                "json",
+            ]
+        )
+    )
+    assert len(list_payload["items"]) == 1
+    item_id = list_payload["items"][0]["itemId"]
+    assert item_id == seeded_item_id
+
+    # counts (IMEDNET_PROFILE)
+    monkeypatch.setenv(PROFILE_ENV, "sponsor_a")
+    counts_payload = json.loads(
+        _run(["workflows", "triage", "counts", "STUDY-A", "--format", "json"])
+    )
+    assert counts_payload["items"][0]["NEW"] == 1
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+
+    # assign (active_profile)
+    set_active_profile("sponsor_a")
+    assign_payload = json.loads(
+        _run(
+            [
+                "workflows",
+                "triage",
+                "assign",
+                item_id,
+                "cra_lead",
+                "--format",
+                "json",
+            ]
+        )
+    )
+    assert assign_payload["items"][0]["assignee"] == "cra_lead"
+    set_active_profile("sponsor_b")
+
+    # annotate (--profile)
+    annotate_payload = json.loads(
+        _run(
+            [
+                "--profile",
+                "sponsor_a",
+                "workflows",
+                "triage",
+                "annotate",
+                item_id,
+                "--comment",
+                "Checked source",
+                "--user",
+                "dm_user",
+                "--format",
+                "json",
+            ]
+        )
+    )
+    assert any(
+        "Checked source" in ann["comment"] for ann in annotate_payload["items"][0]["annotations"]
+    )
+
+    # resolve (IMEDNET_PROFILE)
+    monkeypatch.setenv(PROFILE_ENV, "sponsor_a")
+    resolve_payload = json.loads(
+        _run(
+            [
+                "workflows",
+                "triage",
+                "resolve",
+                item_id,
+                "--user",
+                "dm_user",
+                "--comment",
+                "Confirmed",
+                "--format",
+                "json",
+            ]
+        )
+    )
+    assert resolve_payload["items"][0]["status"] == TriageStatus.RESOLVED.value
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+
+    # history (active_profile)
+    set_active_profile("sponsor_a")
+    history_payload = json.loads(
+        _run(["workflows", "triage", "history", item_id, "--format", "json"])
+    )
+    assert len(history_payload["items"]) >= 1
+    assert not unprofiled_triage_dir.exists()
+    set_active_profile("sponsor_b")
+
+    # 4. workflows config rotate-key (10th command) across --profile, IMEDNET_PROFILE, active_profile
+    rot_a1 = json.loads(
+        _run(["--profile", "sponsor_a", "workflows", "config", "rotate-key", "--format", "json"])
+    )
+    keyring_a = home_dir / ".imednet" / "profiles" / "sponsor_a" / ".config_keyring"
+    keyring_b = home_dir / ".imednet" / "profiles" / "sponsor_b" / ".config_keyring"
+    unprofiled_keyring = home_dir / ".imednet" / ".config_keyring"
+    assert rot_a1["items"][0]["keyringPath"] == str(keyring_a)
+    assert rot_a1["items"][0]["keyCount"] == 1
+    assert keyring_a.is_file()
+    assert not unprofiled_keyring.exists()
+
+    monkeypatch.setenv(PROFILE_ENV, "sponsor_a")
+    rot_a2 = json.loads(_run(["workflows", "config", "rotate-key", "--format", "json"]))
+    assert rot_a2["items"][0]["keyringPath"] == str(keyring_a)
+    assert rot_a2["items"][0]["keyCount"] == 2
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+
+    set_active_profile("sponsor_b")
+    rot_b1 = json.loads(_run(["workflows", "config", "rotate-key", "--format", "json"]))
+    assert rot_b1["items"][0]["keyringPath"] == str(keyring_b)
+    assert rot_b1["items"][0]["keyCount"] == 1
+    assert keyring_b.is_file()
+    assert not unprofiled_keyring.exists()
