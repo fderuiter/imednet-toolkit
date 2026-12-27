@@ -63,10 +63,11 @@ def test_readme_persona_anchor_links() -> None:
 
     content = readme_path.read_text(encoding="utf-8")
 
-    # Verify CI badge targets canonical main-assurance.yml workflow and preserves branch query
+    # Verify CI badge targets canonical main-assurance.yml workflow and preserves branch/event query
     ci_img, ci_target = _extract_readme_ci_badge(content)
-    assert "main-assurance.yml?branch=main" in ci_img, (
-        f"Expected CI badge image to target main-assurance.yml with branch=main, got {ci_img}"
+    assert "main-assurance.yml?branch=main&event=push" in ci_img, (
+        "Expected CI badge image to target main-assurance.yml with branch=main&event=push, "
+        f"got {ci_img}"
     )
     assert (
         ci_target
@@ -121,7 +122,7 @@ def test_readme_persona_anchor_links() -> None:
 
 
 def test_readme_ci_badge_target() -> None:
-    """Verify that README CI badge points to canonical main-assurance.yml workflow and preserves branch query."""
+    """Verify that README CI badge points to canonical main-assurance.yml workflow and preserves branch/event query."""
     repo_root = get_repo_root()
     readme_path = repo_root / "README.md"
     assert readme_path.exists(), "README.md must exist"
@@ -130,8 +131,9 @@ def test_readme_ci_badge_target() -> None:
     assert "main.yml" not in content, "README.md must not reference retired main.yml workflow"
 
     ci_img, ci_target = _extract_readme_ci_badge(content)
-    assert "main-assurance.yml?branch=main" in ci_img, (
-        f"Expected CI badge image to target main-assurance.yml with branch=main, got {ci_img}"
+    assert "main-assurance.yml?branch=main&event=push" in ci_img, (
+        "Expected CI badge image to target main-assurance.yml with branch=main&event=push, "
+        f"got {ci_img}"
     )
     assert (
         ci_target

@@ -55,6 +55,7 @@ EXPECTED_SETUP_WORKSPACE_JOBS: dict[str, tuple[str, ...]] = {
         "verify-consumption",
     ),
     "copilot-setup-steps.yml": ("copilot-setup-steps",),
+    "dependency-audit.yml": ("audit-dependencies",),
     "live-tests.yml": ("live-validation",),
 }
 EXPECTED_RUFF_SELECT = {
@@ -172,6 +173,9 @@ EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     },
     "branch-protection-drift.yml": {
         "verify-branch-protection": 5,
+    },
+    "dependency-audit.yml": {
+        "audit-dependencies": 10,
     },
 }
 
@@ -3228,12 +3232,70 @@ def test_branch_protection_drift_workflow_is_read_only_and_scheduled() -> None:
     assert verify_step["env"]["GITHUB_REPOSITORY"] == "${{ github.repository }}"
 
 
+def test_dependency_audit_workflow_and_main_assurance_schedule_split() -> None:
+    wf_path = ROOT / ".github/workflows/dependency-audit.yml"
+    assert wf_path.is_file()
+    wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+    _assert_workflow_security_and_timeouts("dependency-audit.yml", wf)
+
+    triggers = _workflow_triggers(wf)
+    assert set(triggers) == {"schedule", "workflow_dispatch"}
+    assert "pull_request" not in triggers
+    assert "pull_request_target" not in triggers
+    assert wf["permissions"] == {}
+    assert wf["concurrency"]["cancel-in-progress"] is False
+
+    jobs = wf["jobs"]
+    assert list(jobs) == ["audit-dependencies"]
+    job = jobs["audit-dependencies"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["timeout-minutes"] == 10
+    assert job["permissions"] == {"contents": "read"}
+
+    steps = job["steps"]
+    setup_step = next(s for s in steps if s.get("uses") == SETUP_WORKSPACE_USES)
+    assert setup_step.get("with", {}).get("python-version") == "3.12"
+    audit_step = next(s for s in steps if "scripts/audit_dependencies.py" in str(s.get("run", "")))
+    audit_run = str(audit_step["run"])
+    assert "--ignore-vuln" not in audit_run
+    assert "UV_NO_CONFIG" not in audit_run
+    assert "requirements-txt" not in audit_run
+
+    assurance_wf = yaml.safe_load(
+        (ROOT / ".github/workflows/main-assurance.yml").read_text(encoding="utf-8")
+    )
+    quality_step = next(
+        s
+        for s in assurance_wf["jobs"]["quality"]["steps"]
+        if s.get("name") == "Run Workspace Quality & Security Gates"
+    )
+    assert quality_step.get("env", {}).get("EVENT_NAME") == "${{ github.event_name }}"
+    quality_run = str(quality_step["run"])
+    assert 'if [ "$EVENT_NAME" = "schedule" ]; then' in quality_run
+    assert "python scripts/run_quality_gates.py --skip-dependency-audit" in quality_run
+    assert "\n  python scripts/run_quality_gates.py\n" in quality_run
+
+    ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    ci_quality_runs = "\n".join(
+        str(s.get("run", "")) for s in ci_wf["jobs"]["quality"]["steps"] if "run" in s
+    )
+    assert "--skip-dependency-audit" not in ci_quality_runs
+
+    release_wf = yaml.safe_load(
+        (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    )
+    release_quality_runs = "\n".join(
+        str(s.get("run", "")) for s in release_wf["jobs"]["verify-quality"]["steps"] if "run" in s
+    )
+    assert "--skip-dependency-audit" not in release_quality_runs
+
+
 def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_caching() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     expected_uv_version = project["tool"]["imednet"]["quality-pins"]["uv"]
 
     workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
-    assert len(workflow_paths) == 12
+    assert len(workflow_paths) == 13
     assert {p.name for p in workflow_paths} == set(EXPECTED_WORKFLOW_JOB_TIMEOUTS)
 
     total_jobs = 0
@@ -3270,7 +3332,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
         assert actual_timeouts == EXPECTED_WORKFLOW_JOB_TIMEOUTS[wf_name]
         total_jobs += len(actual_timeouts)
 
-    assert total_jobs == 54
+    assert total_jobs == 55
 
     ci_wf = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assurance_wf = yaml.safe_load(
@@ -3377,7 +3439,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
                 f"{wf_name}:{job_id} must not duplicate setup-python or setup-uv outside composite action"
             )
             setup_job_count += 1
-    assert setup_job_count == 33
+    assert setup_job_count == 34
 
     # Verify uvx-tools cache ordering: restored in setup-workspace, pruned & saved AFTER run_quality_gates.py
     ci_quality_steps = ci_wf["jobs"]["quality"]["steps"]

@@ -111,6 +111,33 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
     ]
     assert "--show-diff-on-failure" in with_pc[0][1]
 
+    without_audit = run_quality_gates.build_commands(
+        pins,
+        skip_dependency_audit=True,
+        python_executable="/usr/bin/python3",
+    )
+    assert [label for label, _ in without_audit] == [
+        "ruff-baseline-ratchet",
+        "semgrep",
+        "zizmor",
+        "vulture",
+        "pylint-duplicate-code",
+        "mypy",
+        "model-stubs-check",
+        "model-stubs-typecheck",
+    ]
+
+    executed_skip: list[list[str]] = []
+
+    def _record_skip(cmd, _cwd):
+        executed_skip.append(list(cmd))
+        return 0
+
+    assert run_quality_gates.main(["--skip-dependency-audit"], runner=_record_skip, cwd=ROOT) == 0
+    assert len(executed_skip) == 8
+    assert not any("scripts/audit_dependencies.py" in cmd for cmd in executed_skip)
+    assert any("scripts/check_ruff_baseline.py" in cmd for cmd in executed_skip)
+
 
 def test_quality_gates_fails_fast_on_command_failure_and_missing_pins(tmp_path: Path) -> None:
     executed: list[list[str]] = []
