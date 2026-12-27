@@ -51,6 +51,7 @@ Role-Based Pathways & Interactive Showcase
       * :doc:`tutorials/quick_start`
       * :doc:`how-to/cli`
       * :doc:`how-to/airflow`
+      * :doc:`how-to/veeva_vault`
       * :doc:`reference/rest_api_reference`
       * :doc:`reference/api/core`
 
@@ -400,6 +401,7 @@ This documentation is organized according to the Diátaxis framework into four m
    how-to/export_destinations
    how-to/duckdb_integration
    how-to/snowflake_export
+   how-to/veeva_vault
    how-to/orchestration
    how-to/record_mapping
    how-to/verification
@@ -415,6 +417,7 @@ This documentation is organized according to the Diátaxis framework into four m
    explanation/schema_validation
    explanation/plugins
    explanation/workflow_interactions
+   explanation/veeva_vault_scope
 
 .. toctree::
    :maxdepth: 2
@@ -424,6 +427,7 @@ This documentation is organized according to the Diátaxis framework into four m
    reference/cli_reference
    reference/rest_api_reference
    reference/configuration
+   reference/veeva_mapping
    reference/compatibility
    reference/changelogs/index
    reference/governance

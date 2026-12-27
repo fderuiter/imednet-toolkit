@@ -70,6 +70,7 @@ imednet tui
 
 ## Navigation & Controls
 
+- **v**: Preview the selected Study's Veeva Vault sync, then write it after confirmation (experimental, requires `imednet-workflows`).
 - **Arrow keys / Tab / Shift-Tab**: Move focus between panels, the Jobs batch input, and the Jobs table.
 - **Enter / Space**: Select study or site to inspect corresponding subjects and jobs (re-selecting the active site clears the site filter); press **Enter** in the Jobs batch input to track one or more batch IDs for the active study.
 - **Escape**: Clear draft text and move focus from the Jobs batch input to the Jobs table, or clear the active site filter and reload all study subjects.

@@ -13,6 +13,7 @@ Subpackages
    :maxdepth: 4
 
    imednet_workflows.uat
+   imednet_workflows.veeva
 
 Submodules
 ----------

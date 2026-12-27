@@ -408,6 +408,15 @@ class ImednetSearchProvider(Provider):
                     open_switcher,
                 )
             )
+        open_veeva = getattr(self.app, "action_open_veeva_sync", None)
+        if callable(open_veeva):
+            commands.append(
+                (
+                    "Sync Study to Veeva Vault (v)",
+                    "Preview the selected Study's Subject and Visit changes before writing to Vault",
+                    open_veeva,
+                )
+            )
         toggle_sim = getattr(self.app, "action_toggle_simulation", None)
         if callable(toggle_sim):
             commands.append(
@@ -890,6 +899,7 @@ DASHBOARD ACTIONS
   Enter/Spc  Select Study, toggle Site filter, or inspect Job detail
   a          Load all remaining rows for truncated or unloaded panes
   r          Refresh Studies and active Study/Site/Job data
+  v          Preview and sync the selected Study to Veeva Vault
   Esc        Exit batch input, close Job detail panel, or clear Site filter
   Delete/BS  Untrack selected Job (when Job table is focused)
 

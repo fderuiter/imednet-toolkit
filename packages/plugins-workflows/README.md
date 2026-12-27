@@ -24,7 +24,7 @@ pip install -e ./packages/plugins-workflows
 
 **Required Dependencies:**
 Requires Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`), `imednet`, `pandas`,
-`cryptography`, and `filelock>=4.2.1` for cross-platform file locking. Python
+`cryptography`, `httpx`, `pydantic`, and `filelock>=4.2.1` for cross-platform file locking. Python
 3.11 support has been dropped as a breaking change; recreate Python 3.11 or
 older virtual environments before upgrading. UAT commands are included; there
 is no separate `uat` extra.
@@ -75,10 +75,26 @@ imednet subject-data --study-key <STUDY_KEY> <SUBJECT_KEY>
 imednet subject-data <STUDY_KEY> --subject-key <SUBJECT_KEY>
 ```
 
+## Veeva Vault (experimental)
+
+Send Subjects and Visits to Veeva Vault Clinical Operations, compare both systems in an HTML
+dashboard, and export Vault records as CSV for BI tools. `sync` previews by default and writes
+only with `--apply`.
+
+```bash
+imednet veeva sync DEMO-STUDY --simulation
+imednet veeva dashboard DEMO-STUDY --simulation --open
+imednet veeva setup <STUDY_KEY>
+imednet veeva sync <STUDY_KEY> --apply
+```
+
+It has not yet run against a real Vault, so start with a sandbox. Read the
+[Veeva Vault guide](https://fderuiter.github.io/imednet-toolkit/how-to/veeva_vault.html).
+
 **Registered Entry Points:**
 The following components are exposed via Python entry points:
 - **Workflows (`imednet.workflows`)**: `data_extraction`, `duckdb_centralizer`, `query_management`, `record_mapper`, `record_update`, `register_subjects`, `subject_data`, `uat`, `uat_inspector`.
-- **CLI Plugins (`imednet.cli_plugins`)**: `workflows`, `subject_data`.
+- **CLI Plugins (`imednet.cli_plugins`)**: `workflows`, `subject_data`, `veeva`.
 - **Custom Pollers (`imednet.pollers`)**: `JobPoller`, `AsyncJobPoller`.
 - **Custom Mappers (`imednet.mappers`)**: `RecordMapper`.
 - **Data Loaders (`imednet.loaders`)**: `CachedRecordsLoader`.

@@ -48,3 +48,11 @@ imednet\_tui.terminal module
    :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
    :members:
    :show-inheritance:
+
+imednet\_tui.veeva\_modal module
+--------------------------------
+
+.. automodule:: imednet_tui.veeva_modal
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:

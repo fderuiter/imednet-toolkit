@@ -47,3 +47,7 @@ _Avoid_: Codebook, schema definition, CRF specification
 **Job**:
 An asynchronous background task executed by the iMednet EDC API, such as a bulk record import or export.
 _Avoid_: Task, process, worker
+
+**Veeva Vault**:
+Veeva's content and data platform. Here it means its Clinical Operations (CTMS) application, which receives Subjects and Visits.
+_Avoid_: Vault on its own, which means the encrypted local credential store

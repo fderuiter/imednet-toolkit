@@ -37,7 +37,9 @@ dependencies = [
     "imednet>=2.0.0,<3.0.0",
     "pandas>=2.2.3,<3.0.0",
     "filelock>=4.2.1,<5.0.0",
-    "cryptography>=44.0.0,<52.0.0"
+    "cryptography>=44.0.0,<52.0.0",
+    "httpx>=0.28.1,<0.29.0",
+    "pydantic>=2.11.3,<3.0.0",
 ]
 
 [project.entry-points."imednet.workflows"]
@@ -65,6 +67,7 @@ uat = "imednet_workflows.uat:AsyncUATWorkflow"
 [project.entry-points."imednet.cli_plugins"]
 workflows = "imednet_workflows.cli:setup_parser"
 subject_data = "imednet_workflows.cli:setup_subject_parser"
+veeva = "imednet_workflows.veeva.cli:setup_parser"
 
 [project.entry-points."imednet.pollers"]
 JobPoller = "imednet_workflows:JobPoller"

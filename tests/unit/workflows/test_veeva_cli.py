@@ -1,0 +1,333 @@
+"""Tests for ``imednet veeva``, offline against the simulated Vault."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from imednet import ImednetSDK, cli
+from imednet_workflows.veeva import (
+    VeevaApiError,
+    fetch_source,
+    load_config,
+    resolve_config_path,
+    save_config,
+)
+from imednet_workflows.veeva import cli as veeva_cli
+from imednet_workflows.veeva import session as veeva_session
+from imednet_workflows.veeva.simulation import (
+    SIMULATED_DNS,
+    SIMULATED_VAULT_ID,
+    SimulatedVault,
+    simulated_config,
+)
+
+STUDY = "DEMO-STUDY"
+Run = Callable[..., tuple[int, str, str]]
+
+
+@pytest.fixture
+def run(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Run:
+    """Run ``imednet veeva ... --simulation`` and return the exit code, stdout and stderr."""
+    for name in ("USERNAME", "PASSWORD", "ACCESS_TOKEN"):
+        monkeypatch.delenv(f"IMEDNET_VEEVA_{name}", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+
+    def _run(command: str, *args: str) -> tuple[int, str, str]:
+        capsys.readouterr()
+        code = 0
+        try:
+            cli.app(["veeva", command, STUDY, *args, "--simulation"])
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
+
+    return _run
+
+
+@pytest.fixture
+def real_vault(run: Run, monkeypatch: pytest.MonkeyPatch) -> SimulatedVault:
+    """Make the CLI take its real-Vault path, but answer from an in-memory Vault."""
+    with ImednetSDK(simulation_mode=True) as sdk:
+        vault = SimulatedVault.for_source(fetch_source(sdk, STUDY))
+    for module in (veeva_cli, veeva_session):
+        monkeypatch.setattr(module, "is_simulation_mode_active", lambda _sdk: False)
+        monkeypatch.setattr(module, "VeevaClient", lambda *_args, **_kwargs: vault.client())
+    monkeypatch.setenv("IMEDNET_VEEVA_ACCESS_TOKEN", "token")
+    return vault
+
+
+@pytest.fixture
+def mapping(tmp_path: Path) -> str:
+    path = tmp_path / "map.json"
+    save_config(simulated_config(STUDY), path)
+    return str(path)
+
+
+def answer(monkeypatch: pytest.MonkeyPatch, *answers: str) -> list[str]:
+    """Pretend a person is at the terminal, giving *answers* in order. Return the questions."""
+    remaining, questions = list(answers), []
+
+    def reply(question: str, **kwargs: Any) -> str:
+        questions.append(question)
+        return remaining.pop(0) or str(kwargs.get("default") or "")
+
+    monkeypatch.setattr(veeva_cli, "_can_prompt", lambda _options: True)
+    monkeypatch.setattr(veeva_cli, "prompt_input", reply)
+    monkeypatch.setattr(veeva_cli, "prompt_confirm", lambda _question: reply(_question) == "y")
+    return questions
+
+
+# --- simulation ------------------------------------------------------------------------------
+
+
+def test_preview_and_apply_in_simulation(run: Run) -> None:
+    code, out, err = run("sync")
+    assert code == 0
+    assert "Link existing" in out
+    assert "Preview only. Add --apply" in out
+    assert "in-memory Vault" in err
+
+    code, out, _ = run("sync", "--apply", "--yes")
+    assert code == 0
+    assert "Written: 3, failed: 0" in out
+
+
+def test_sync_json_is_one_clean_document(run: Run) -> None:
+    code, out, _ = run("sync", "--apply", "--yes", "--format", "json")
+
+    payload = json.loads(out)
+    assert (code, payload["resource"], payload["status"]) == (0, "veeva_sync", "complete")
+    assert all(item["applied"] for item in payload["items"])
+    preview = json.loads(run("sync", "--format", "json")[1])
+    assert not any(item["applied"] for item in preview["items"])
+    assert preview["items"][0]["changes"][0]["before"] == "in_screening__v"
+
+
+def test_apply_without_yes_never_writes_unattended(run: Run) -> None:
+    code, _, err = run("sync", "--apply")
+
+    assert code == 1
+    assert "Pass --yes" in err
+
+
+def test_other_simulated_commands(run: Run, tmp_path: Path) -> None:
+    assert "Ready to sync." in run("check")[1]
+    assert json.loads(run("check", "--format", "json")[1])["count"] == 0
+    assert "needs no setup" in run("setup")[1]
+    assert "has not been synced" in run("status")[1]
+
+    code, out, _ = run("dashboard")
+    page = tmp_path / f"{STUDY}-vault-dashboard.html"
+    assert code == 0
+    assert str(page) in out
+    assert "Simulated data" in page.read_text(encoding="utf-8")
+
+    code, out, _ = run("export", "--output-dir", "out")
+    assert code == 0
+    assert "Skipped" in out
+    assert (tmp_path / "out" / "manifest.json").exists()
+    assert json.loads(run("export", "--output-dir", "out", "--format", "json")[1])["count"] == 14
+
+
+def test_dashboard_json_and_open(run: Run, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert json.loads(run("dashboard", "--format", "json")[1])["items"][0]["study_key"] == STUDY
+    assert list(tmp_path.glob("*.html")) == []
+
+    opened: list[str] = []
+    monkeypatch.setattr(veeva_cli.webbrowser, "open", opened.append)
+    out = run("dashboard", "--output", "d.html", "--open", "--format", "json")[1]
+    assert json.loads(out)["resource"] == "veeva_dashboard"
+    assert opened == [(tmp_path / "d.html").resolve().as_uri()]
+
+
+# --- real Vault path -------------------------------------------------------------------------
+
+
+def test_sync_confirms_then_records_history(
+    run: Run, real_vault: SimulatedVault, mapping: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    questions = answer(monkeypatch, "n", "y")
+
+    assert "Nothing was written." in run("sync", "--apply", "--config", mapping)[1]
+    assert real_vault.writes == []
+    assert run("sync", "--apply", "--config", mapping)[0] == 0
+    assert questions[0] == f"Write 3 rows to {SIMULATED_DNS}?"
+
+    code, out, _ = run("sync", "--apply", "--all", "--config", mapping)
+    assert code == 0
+    assert "In sync: 3" in out
+    assert json.loads(run("status", "--config", mapping, "--format", "json")[1])["count"] == 1
+    assert "finished" in run("status", "--config", mapping)[1].lower()
+
+
+def test_blocked_rows_exit_with_1_only_when_applying(
+    run: Run, real_vault: SimulatedVault, mapping: str
+) -> None:
+    config = load_config(Path(mapping))
+    config.status_map = {}
+    save_config(config, Path(mapping))
+
+    code, out, _ = run("sync", "--config", mapping)
+    assert code == 0
+    assert "has no mapping" in out
+    assert run("sync", "--apply", "--yes", "--config", mapping)[0] == 1
+
+
+def test_failed_rows_are_listed_and_exit_with_1(
+    run: Run, real_vault: SimulatedVault, mapping: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(name: str, *_args: Any) -> dict[str, Any]:
+        return {"responseStatus": "FAILURE", "errors": [{"type": "X", "message": "No."}]}
+
+    monkeypatch.setattr(real_vault, "_write", refuse)
+
+    code, out, _ = run("sync", "--apply", "--yes", "--config", mapping)
+    assert code == 1
+    assert "Failed: SUBJ-001 / Baseline: X: No." in out
+    code, out, _ = run("sync", "--apply", "--yes", "--format", "json", "--config", mapping)
+    assert (code, json.loads(out)["status"]) == (1, "partial")
+
+
+def test_check_fails_when_the_mapping_is_wrong(
+    run: Run, real_vault: SimulatedVault, mapping: str
+) -> None:
+    config = load_config(Path(mapping))
+    config.subjects.fields["gone__c"] = "subject_key"
+    save_config(config, Path(mapping))
+
+    code, out, _ = run("check", "--config", mapping)
+    assert code == 1
+    assert "gone__c" in out
+
+
+def test_missing_mapping_and_credentials_explain_the_fix(
+    run: Run, real_vault: SimulatedVault, mapping: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    code, _, err = run("sync")
+    assert code == 1
+    assert "imednet veeva setup" in err
+
+    monkeypatch.delenv("IMEDNET_VEEVA_ACCESS_TOKEN")
+    code, _, err = run("sync", "--config", mapping)
+    assert code == 1
+    assert "IMEDNET_VEEVA_USERNAME" in err
+
+
+def test_credentials_are_asked_for_with_a_hidden_password(
+    run: Run, real_vault: SimulatedVault, mapping: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("IMEDNET_VEEVA_ACCESS_TOKEN")
+    questions = answer(monkeypatch, "me")
+    hidden: list[str] = []
+    monkeypatch.setattr(veeva_cli.getpass, "getpass", lambda prompt: hidden.append(prompt) or "pw")
+
+    assert run("check", "--config", mapping)[0] == 0
+    assert questions == ["Vault user name"]
+    assert len(hidden) == 1
+
+
+# --- setup -----------------------------------------------------------------------------------
+
+FLAGS = ("--vault-dns", SIMULATED_DNS, "--vault-id", str(SIMULATED_VAULT_ID))
+
+
+def test_setup_with_flags_saves_a_working_mapping(run: Run, real_vault: SimulatedVault) -> None:
+    code, out, _ = run("setup", *FLAGS, "--vault-study", "simulated study")
+
+    assert code == 0, out
+    assert f"imednet veeva sync {STUDY}" in out
+    with ImednetSDK(simulation_mode=True) as sdk:
+        config = load_config(resolve_config_path(STUDY, sdk=sdk))
+    assert config.status_map["Enrolled"] == "enrolled__v"
+    assert run("sync")[0] == 0
+
+    code, _, err = run("setup", *FLAGS, "--vault-study", "simulated study")
+    assert code == 1
+    assert "--replace" in err
+
+
+def test_setup_asks_for_what_is_missing(
+    run: Run, real_vault: SimulatedVault, mapping: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fields = real_vault.schema["subject__clin"]["fields"]
+    fields[:] = [f for f in fields if f["name"] != "enrolled_date__v"]
+    status = next(f for f in fields if f["name"] == "subject_status__clin")
+    status["name"] = "subject_status__v"
+    monkeypatch.setattr(veeva_cli.VeevaConnector, "suggest_status_map", _no_suggestions)
+    questions = answer(
+        monkeypatch, "y", SIMULATED_DNS, str(SIMULATED_VAULT_ID), "Nope", "Simulated Study",
+        "Wrong", "enrolled",
+    )  # fmt: skip
+
+    code, out, err = run("setup", "--config", mapping, "--no-visits")
+
+    assert code == 0, out + err
+    config = load_config(Path(mapping))
+    assert config.visits is None
+    assert config.status_map == {"Enrolled": "enrolled__v"}
+    assert config.subjects.fields == {
+        "name__v": "subject_key",
+        "subject_status__v": "subject_status",
+    }
+    assert "enrolled_date__v" in err
+    assert "No single Vault Study matches 'Nope'" in err
+    assert "'Wrong' is not one of" in err
+    assert questions[0].startswith("Replace the mapping")
+
+
+def _no_suggestions(_self: Any) -> tuple[dict[str, str], dict[str, str]]:
+    return {}, {"enrolled__v": "Enrolled", "withdrawn__v": "Withdrawn"}
+
+
+@pytest.mark.parametrize(
+    ("flags", "message"),
+    [
+        ((), "Pass --vault-dns"),
+        (("--vault-dns", SIMULATED_DNS, "--vault-id", "abc"), "must be a number"),
+        ((*FLAGS, "--vault-study", "Other"), "No single Vault Study matches"),
+    ],
+)
+def test_setup_problems_are_explained(
+    run: Run, real_vault: SimulatedVault, flags: tuple[str, ...], message: str
+) -> None:
+    code, _, err = run("setup", *flags)
+
+    assert code == 1
+    assert message in err
+
+
+def test_setup_with_no_visible_study_or_unmapped_status(
+    run: Run, real_vault: SimulatedVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(veeva_cli.VeevaConnector, "suggest_status_map", _no_suggestions)
+    code, _, err = run("setup", *FLAGS, "--vault-study", "Simulated Study")
+    assert code == 0
+    assert "'Enrolled' is not mapped" in err
+
+    real_vault.records["study__v"].clear()
+    code, _, err = run("setup", *FLAGS, "--replace")
+    assert code == 1
+    assert "cannot see any Study" in err
+
+
+def test_vault_errors_do_not_leak_the_token(
+    run: Run, real_vault: SimulatedVault, mapping: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("IMEDNET_VEEVA_ACCESS_TOKEN", "veeva-vault-abc123")
+
+    def fail(_self: Any) -> Any:
+        raise VeevaApiError("X", "Bad token veeva-vault-abc123")
+
+    monkeypatch.setattr(veeva_cli.VeevaConnector, "check", fail)
+    code, out, err = run("check", "--config", mapping)
+
+    assert code == 1
+    assert "Bad token" in err
+    assert "abc123" not in out + err
