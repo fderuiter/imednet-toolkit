@@ -1854,7 +1854,6 @@ def test_export_operator_default_study_key_runtime_openlineage_and_watermark(mon
         output_path=str(tmp_path / "inc.csv"),
         incremental=True,
         state_provider=provider,
-        imednet_conn_id="imednet_default_study",
     )
     op_inc.execute({})
     assert op_inc.study_key is None

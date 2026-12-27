@@ -1004,3 +1004,166 @@ def test_resolve_lineage_target_isolates_cached_provider_across_profiles(
     assert "2" not in staging_reloaded["sdtm_lineage"]
     assert "2" in prod_reloaded["sdtm_lineage"]
     assert "1" not in prod_reloaded["sdtm_lineage"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Explicit state_profile override & extract_sdk_profile fallback
+# ---------------------------------------------------------------------------
+
+
+def test_run_streaming_export_state_profile_override_and_sdk_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_streaming_export forwards explicit state_profile and falls back to SDK profile."""
+    home_dir = _configure_isolated_home(monkeypatch, tmp_path)
+
+    staging_sdk = ImednetSDK.from_profile(
+        "staging",
+        api_key="staging_api_key",  # pragma: allowlist secret
+        security_key="staging_sec_key",  # pragma: allowlist secret
+    )
+    unprofiled_sdk = ImednetSDK(
+        api_key="raw_api_key",  # pragma: allowlist secret
+        security_key="raw_sec_key",  # pragma: allowlist secret
+        base_url="https://raw.example.invalid/api/v1/edc",
+    )
+
+    def _source_for(ts: str, rec_id: int) -> Any:
+        def _src(_watermark: datetime | None, _exclude_deleted: bool) -> Iterator[Record]:
+            yield _make_record(rec_id, date_modified=ts)
+
+        return _src
+
+    cfg = SinkConfig(study_key="STUDY1", incremental=True, stream_name="override_stream")
+
+    # 1. Explicit state_profile overrides a profile-bound SDK
+    assert (
+        run_streaming_export(
+            staging_sdk,
+            "STUDY1",
+            _MemorySyncSink(cfg),
+            cfg,
+            state_profile="imednet_uat",
+            records_source=_source_for("2026-06-01T10:00:00Z", 501),
+        )
+        == 1
+    )
+    uat_ledger = home_dir / ".imednet" / "profiles" / "imednet_uat" / "pipeline_ledger.json"
+    staging_ledger = home_dir / ".imednet" / "profiles" / "staging" / "pipeline_ledger.json"
+    assert uat_ledger.exists()
+    assert not staging_ledger.exists()
+    assert FileStateProvider(uat_ledger).get_last_timestamp(
+        "STUDY1", "override_stream"
+    ) == datetime(2026, 6, 1, 10, 0, tzinfo=UTC)
+
+    # 2. state_profile=None falls back to extract_sdk_profile(gov_sdk)
+    assert (
+        run_streaming_export(
+            staging_sdk,
+            "STUDY1",
+            _MemorySyncSink(cfg),
+            cfg,
+            state_profile=None,
+            records_source=_source_for("2026-06-02T11:00:00Z", 502),
+        )
+        == 1
+    )
+    assert staging_ledger.exists()
+    assert FileStateProvider(staging_ledger).get_last_timestamp(
+        "STUDY1", "override_stream"
+    ) == datetime(2026, 6, 2, 11, 0, tzinfo=UTC)
+
+    # 3. Explicit state_profile forwards to airflow provider factory
+    captured_profiles: list[str | None] = []
+    real_get_state_provider = get_state_provider
+
+    def _spy_get_state_provider(
+        ledger_path: str | Path | None = None,
+        *,
+        provider_name: str | None = None,
+        profile: str | None = None,
+    ) -> Any:
+        captured_profiles.append(profile)
+        return real_get_state_provider(
+            ledger_path=tmp_path / f"airflow_spy_{len(captured_profiles)}.json",
+            provider_name="file",
+            profile=profile,
+        )
+
+    monkeypatch.setattr(
+        "imednet.integrations.sink_base.get_state_provider", _spy_get_state_provider
+    )
+    assert (
+        run_streaming_export(
+            unprofiled_sdk,
+            "STUDY1",
+            _MemorySyncSink(cfg),
+            cfg,
+            default_provider_name="airflow",
+            state_profile="imednet_uat",
+            records_source=_source_for("2026-06-03T12:00:00Z", 503),
+        )
+        == 1
+    )
+    assert captured_profiles == ["imednet_uat"]
+
+
+@pytest.mark.asyncio
+async def test_async_run_streaming_export_state_profile_override_and_sdk_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """async_run_streaming_export honors explicit state_profile and falls back to SDK profile."""
+    home_dir = _configure_isolated_home(monkeypatch, tmp_path)
+
+    staging_sdk = AsyncImednetSDK.from_profile(
+        "staging",
+        api_key="staging_api_key",  # pragma: allowlist secret
+        security_key="staging_sec_key",  # pragma: allowlist secret
+    )
+
+    def _async_source(ts: str, rec_id: int) -> Any:
+        async def _src(
+            _watermark: datetime | None, _exclude_deleted: bool
+        ) -> AsyncIterator[Record]:
+            yield _make_record(rec_id, date_modified=ts)
+
+        return _src
+
+    cfg = SinkConfig(study_key="STUDY1", incremental=True, stream_name="async_override_stream")
+
+    # Explicit state_profile takes precedence over SDK profile
+    assert (
+        await async_run_streaming_export(
+            staging_sdk,
+            "STUDY1",
+            _MemoryAsyncSink(cfg),
+            cfg,
+            state_profile="imednet_uat",
+            records_source=_async_source("2026-06-04T10:00:00Z", 601),
+        )
+        == 1
+    )
+    uat_ledger = home_dir / ".imednet" / "profiles" / "imednet_uat" / "pipeline_ledger.json"
+    staging_ledger = home_dir / ".imednet" / "profiles" / "staging" / "pipeline_ledger.json"
+    assert uat_ledger.exists()
+    assert not staging_ledger.exists()
+    assert FileStateProvider(uat_ledger).get_last_timestamp(
+        "STUDY1", "async_override_stream"
+    ) == datetime(2026, 6, 4, 10, 0, tzinfo=UTC)
+
+    # Omitting state_profile (or None) preserves extract_sdk_profile(gov_sdk) fallback
+    assert (
+        await async_run_streaming_export(
+            staging_sdk,
+            "STUDY1",
+            _MemoryAsyncSink(cfg),
+            cfg,
+            state_profile=None,
+            records_source=_async_source("2026-06-05T11:00:00Z", 602),
+        )
+        == 1
+    )
+    assert staging_ledger.exists()
+    assert FileStateProvider(staging_ledger).get_last_timestamp(
+        "STUDY1", "async_override_stream"
+    ) == datetime(2026, 6, 5, 11, 0, tzinfo=UTC)

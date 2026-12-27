@@ -688,6 +688,10 @@ class ImednetExportOperator(BaseOperator):
             conn_settings=conn_settings,
         )
 
+    def _connection_checkpoint_profile(self) -> str | None:
+        """Derive the effective checkpoint profile for this operator's iMednet connection."""
+        return _stream_naming.resolve_connection_profile(self)
+
     def _build_tabular_kwargs(
         self,
         runtime_kwargs: dict[str, Any],
@@ -716,7 +720,10 @@ class ImednetExportOperator(BaseOperator):
         use_checkpoint = bool(merged.get("incremental") or merged.get("state_provider") is not None)
         if use_checkpoint:
             if "state_provider" not in merged and "ledger_path" not in merged:
-                merged["state_provider"] = sink_base.get_state_provider(provider_name="airflow")
+                merged["state_provider"] = sink_base.get_state_provider(
+                    provider_name="airflow",
+                    profile=self._connection_checkpoint_profile(),
+                )
             if "stream_name" not in merged:
                 merged["stream_name"] = self._default_airflow_stream_name(
                     dest,
@@ -1135,6 +1142,7 @@ class ImednetExportOperator(BaseOperator):
                     raw_run_id = context.get("run_id") or context.get("ts_nodash")
                     if isinstance(raw_run_id, str) and raw_run_id.strip():
                         run_token = f"{raw_run_id.strip()}/{uuid.uuid4().hex[:8]}"
+                conn_profile = self._connection_checkpoint_profile()
                 default_sink_stream = self._default_airflow_stream_name(
                     dest,
                     sink_prefix=True,
@@ -1153,6 +1161,7 @@ class ImednetExportOperator(BaseOperator):
                         ledger_path=config.ledger_path,
                         default_provider_name=default_provider_name,
                         study_key=resolved_study_key,
+                        profile=conn_profile,
                     )
                     if seeded_sink_ts is not None and config.modified_since is None:
                         config.modified_since = seeded_sink_ts
@@ -1165,6 +1174,7 @@ class ImednetExportOperator(BaseOperator):
                     batch_id_prefix=f"{resolved_study_key}/batch/{run_token}",
                     quality_gate_fn=sink_base.apply_quality_gate,
                     default_provider_name=default_provider_name,
+                    state_profile=conn_profile,
                 )
             else:
                 # Execution path for tabular functions (dispatch via getattr so test mocks are preserved)
@@ -1203,6 +1213,7 @@ class ImednetExportOperator(BaseOperator):
                         ledger_path=built_tabular_kwargs.get("ledger_path"),
                         default_provider_name=default_tab_provider,
                         study_key=resolved_study_key,
+                        profile=self._connection_checkpoint_profile(),
                     )
                     if seeded_tab_ts is not None and "modified_since" not in built_tabular_kwargs:
                         built_tabular_kwargs["modified_since"] = seeded_tab_ts
