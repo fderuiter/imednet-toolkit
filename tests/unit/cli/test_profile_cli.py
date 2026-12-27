@@ -934,3 +934,85 @@ def test_profile_add_does_not_auto_read_ambient_credential_env_vars(
         ).get_credentials()
         is None
     )
+
+
+def test_profile_use_and_add_sync_session_state_and_isolate_cli_study_resolution(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile use/add --use sync SessionStateStore and CLI study fallback isolates empty profiles."""
+    import argparse
+
+    from imednet.cli.utils.args import add_study_key_args, resolve_study_key
+    from imednet.cli.utils.profiles import SESSION_FILE_ENV, SessionState, SessionStateStore
+    from imednet.config import dotenv_fallback_context
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    session_path = tmp_path / "session.json"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(SESSION_FILE_ENV, str(session_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.chdir(tmp_path)
+
+    # Seed local .env and stale UAT session state
+    (tmp_path / ".env").write_text("IMEDNET_STUDY_KEY=DEV-DOTENV-STUDY\n", encoding="utf-8")
+    store = SessionStateStore(session_path)
+    store.record_active_study("uat", "UAT-STUDY-99")
+
+    # Add uat (with study) and prod (without study)
+    res_uat = runner.invoke(
+        cli.app,
+        ["profile", "add", "uat", "--simulation-mode", "--study-key", "UAT-STUDY-99"],
+    )
+    assert res_uat.exit_code == 0, res_uat.stderr
+
+    res_prod = runner.invoke(
+        cli.app,
+        ["profile", "add", "prod", "--simulation-mode", "--use"],
+    )
+    assert res_prod.exit_code == 0, res_prod.stderr
+    assert store.load().active_profile == "prod"
+
+    # Explicit profile key required when allow_active_fallback=False
+    stale_state = SessionState(active_profile="uat", study_by_profile={"uat": "UAT-STUDY-99"})
+    assert stale_state.study_for(None, allow_active_fallback=False) is None
+    assert stale_state.study_for("prod", allow_active_fallback=False) is None
+    assert stale_state.study_for("uat", allow_active_fallback=False) == "UAT-STUDY-99"
+
+    # Switch back to uat then to prod via `profile use` -> syncs SessionStateStore
+    res_use_uat = runner.invoke(cli.app, ["profile", "use", "uat"])
+    assert res_use_uat.exit_code == 0, res_use_uat.stderr
+    assert store.load().active_profile == "uat"
+
+    # Simulate stale session pointing to uat, then switch to prod with `profile use`
+    res_use_prod = runner.invoke(cli.app, ["profile", "use", "prod"])
+    assert res_use_prod.exit_code == 0, res_use_prod.stderr
+    assert store.load().active_profile == "prod"
+
+    # Even if session.json still had active_profile="uat" (e.g. read-only FS), CLI ignores it and .env
+    store.record_active_study("uat", "UAT-STUDY-99")
+    parser = argparse.ArgumentParser()
+    add_study_key_args(parser)
+    parser.add_argument("--profile", dest="profile", default=None)
+
+    with dotenv_fallback_context({"IMEDNET_STUDY_KEY": "DEV-DOTENV-STUDY"}):
+        # 1. Active profile in config.toml ("prod") ignores stale UAT session and .env
+        assert resolve_study_key(parser, parser.parse_args([]), required=False) is None
+        # 2. Explicit --profile prod ignores stale UAT session and .env
+        assert (
+            resolve_study_key(parser, parser.parse_args(["--profile", "prod"]), required=False)
+            is None
+        )
+        # 3. IMEDNET_PROFILE=prod ignores stale UAT session and .env
+        monkeypatch.setenv(PROFILE_ENV, "prod")
+        assert resolve_study_key(parser, parser.parse_args([]), required=False) is None
+        monkeypatch.delenv(PROFILE_ENV, raising=False)
+
+    # Read-only SessionStateStore write error during `profile use` is handled gracefully
+    def _raise_readonly(self: SessionStateStore, _profile_name: str) -> SessionState:
+        raise PermissionError("read-only session file")
+
+    monkeypatch.setattr(SessionStateStore, "record_active_profile", _raise_readonly)
+    res_readonly = runner.invoke(cli.app, ["profile", "use", "prod"])
+    assert res_readonly.exit_code == 0, res_readonly.stderr
+    assert load_config_registry().active_profile == "prod"

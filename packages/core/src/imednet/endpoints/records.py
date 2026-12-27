@@ -117,6 +117,7 @@ class RecordsOperationDef:
             study_key,
             requires_study_key=True,
             default_study_key=getattr(self, "_default_study_key", None),
+            profile=getattr(self, "_profile", None),
         )
         self._validate_study_key(resolved_study_key)  # type: ignore
         sim_kw = (
@@ -308,6 +309,7 @@ class RecordsEndpoint(RecordsOperationDef, EdcSyncListGetEndpoint[Record]):  # t
                 allow_missing=True,
                 validate=False,
                 default_study_key=getattr(self, "_default_study_key", None),
+                profile=getattr(self, "_profile", None),
             )
             records = list(self.list(study_key=study_key, **filters))
             return records_to_dataframe(
@@ -486,6 +488,7 @@ class AsyncRecordsEndpoint(RecordsOperationDef, EdcAsyncListGetEndpoint[Record])
                 allow_missing=True,
                 validate=False,
                 default_study_key=getattr(self, "_default_study_key", None),
+                profile=getattr(self, "_profile", None),
             )
             records = [record async for record in self.list(study_key=study_key, **filters)]
             return records_to_dataframe(

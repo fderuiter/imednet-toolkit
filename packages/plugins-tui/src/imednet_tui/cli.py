@@ -22,12 +22,12 @@ from imednet.spi.cli import (
     load_profile_registry,
     print_error,
     redact_cli_secrets,
-    resolve_study_key,
     simulation_mode_context,
     validate_cli_path_segment,
     with_sdk,
 )
 from imednet.spi.facade import ImednetFacade
+from imednet.spi.utils import get_study_context, resolve_profile_aware_study_key
 
 from .terminal import is_interactive_terminal
 
@@ -180,17 +180,34 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
             if callable(close):
                 close()
 
+    def _extract_explicit_tui_study(args: argparse.Namespace | None) -> str | None:
+        if args is None:
+            return None
+        flag_val: str | None = getattr(args, "study_key_flag", None)
+        pos_val: str | None = getattr(args, "study_key", None)
+        flag_clean = (
+            str(flag_val).strip() if flag_val is not None and str(flag_val).strip() else None
+        )
+        pos_clean = str(pos_val).strip() if pos_val is not None and str(pos_val).strip() else None
+        if flag_clean is not None and pos_clean is not None:
+            if flag_val != pos_val:
+                tui_parser.error(
+                    f"conflicting values provided for study_key: '{flag_val}' (flag) and '{pos_val}' (positional)"
+                )
+            return flag_clean
+        if flag_clean is not None:
+            return flag_clean
+        if pos_clean is not None:
+            return pos_clean
+        legacy_study = getattr(args, "study", None)
+        if legacy_study is not None and str(legacy_study).strip():
+            return str(legacy_study).strip()
+        return None
+
     def run_tui_command(args: argparse.Namespace | None = None) -> None:
         old_high_contrast = os.environ.get("IMEDNET_HIGH_CONTRAST")
         try:
-            resolved_study: str | None = None
-            if args is not None:
-                resolved_study = resolve_study_key(tui_parser, args, required=False)
-                if resolved_study is None:
-                    legacy_study = getattr(args, "study", None)
-                    if legacy_study and str(legacy_study).strip():
-                        resolved_study = str(legacy_study).strip()
-                        args.study_key = resolved_study
+            explicit_study = _extract_explicit_tui_study(args)
 
             no_interactive = bool(args and getattr(args, "no_interactive", False))
             if no_interactive or is_non_interactive():
@@ -228,17 +245,38 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
             elif registry.default_profile is not None:
                 selected_profile = registry.get(registry.default_profile)
 
-            if selected_profile is not None and resolved_study is None:
-                if (
-                    getattr(selected_profile, "config_source_path", None) is not None
-                    and selected_profile.default_study
-                ):
-                    resolved_study = selected_profile.default_study
+            resolved_study = (
+                explicit_study
+                or get_study_context()
+                or (os.environ.get("IMEDNET_STUDY_KEY") or "").strip()
+                or None
+            )
+            if resolved_study is None:
+                session_store = SessionStateStore()
+                if selected_profile is not None:
+                    is_config_toml_profile = (
+                        getattr(selected_profile, "config_source_path", None) is not None
+                    )
+                    resolved_study = resolve_profile_aware_study_key(
+                        profile=selected_profile.name,
+                        include_registry=is_config_toml_profile,
+                        session_lookup=lambda active_profile: session_store.resolve_study_key(
+                            active_profile,
+                            allow_active_fallback=False,
+                        ),
+                    )
+                    if resolved_study is None and not is_config_toml_profile:
+                        resolved_study = selected_profile.default_study
                 else:
-                    session_study = SessionStateStore().resolve_study_key(selected_profile.name)
-                    resolved_study = session_study or selected_profile.default_study
-                if resolved_study is not None and args is not None:
-                    args.study_key = resolved_study
+                    resolved_study = resolve_profile_aware_study_key(
+                        profile=None,
+                        session_lookup=lambda active_profile: session_store.resolve_study_key(
+                            active_profile,
+                            allow_active_fallback=active_profile is None,
+                        ),
+                    )
+            if resolved_study is not None and args is not None:
+                args.study_key = resolved_study
 
             raw_batches = (
                 (getattr(args, "batch_ids", None) or getattr(args, "batch", None))

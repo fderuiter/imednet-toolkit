@@ -155,6 +155,7 @@ class UsersEndpoint(UsersOperationDef, EdcSyncListEndpoint[User]):  # type: igno
                 allow_missing=True,
                 validate=False,
                 default_study_key=getattr(self, "_default_study_key", None),
+                profile=getattr(self, "_profile", None),
             )
             users = list(self.list(study_key=study_key, **filters))
             return users_to_dataframe(users, mask_phi=mask_phi, study_key=resolved_study_key)
@@ -193,6 +194,7 @@ class AsyncUsersEndpoint(UsersOperationDef, EdcAsyncListEndpoint[User]):  # type
                 allow_missing=True,
                 validate=False,
                 default_study_key=getattr(self, "_default_study_key", None),
+                profile=getattr(self, "_profile", None),
             )
             users = [user async for user in self.list(study_key=study_key, **filters)]
             return users_to_dataframe(users, mask_phi=mask_phi, study_key=resolved_study_key)

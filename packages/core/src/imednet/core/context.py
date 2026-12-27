@@ -449,6 +449,7 @@ def resolve_study_key(
     allow_missing: Literal[False] = False,
     validate: bool = True,
     default_study_key: str | None = None,
+    profile: str | None = None,
 ) -> str: ...
 
 
@@ -460,16 +461,18 @@ def resolve_study_key(
     allow_missing: bool = False,
     validate: bool = True,
     default_study_key: str | None = None,
+    profile: str | None = None,
 ) -> str | None: ...
 
 
-def resolve_study_key(
+def resolve_study_key(  # noqa: PLR0913
     study_key: Any = None,
     *,
     requires_study_key: bool = True,
     allow_missing: bool = False,
     validate: bool = True,
     default_study_key: str | None = None,
+    profile: str | None = None,
 ) -> str | None:
     """Resolve and validate a study key from explicit arg, active context, SDK default, or env.
 
@@ -478,6 +481,7 @@ def resolve_study_key(
     2. Active ``_active_study`` ContextVar (:func:`get_study_context`)
     3. ``default_study_key`` (e.g. from SDK ``Config.default_study_key`` / profile)
     4. ``IMEDNET_STUDY_KEY`` environment variable
+    5. Scoped ``.env`` ``IMEDNET_STUDY_KEY`` (only in unprofiled mode)
 
     When ``requires_study_key`` is ``False``, ambient study context, SDK defaults,
     and environment variables are never consulted so study-independent endpoints remain exempt.
@@ -493,11 +497,12 @@ def resolve_study_key(
             if isinstance(env_study, str) and env_study.strip():
                 candidate = env_study.strip()
         if candidate is None:
-            from imednet.config import get_dotenv_context
+            from imednet.profiles import resolve_profile_aware_study_key
 
-            dotenv_study = get_dotenv_context().get("IMEDNET_STUDY_KEY")
-            if isinstance(dotenv_study, str) and dotenv_study.strip():
-                candidate = dotenv_study.strip()
+            candidate = resolve_profile_aware_study_key(
+                profile=profile,
+                include_registry=False,
+            )
         if candidate is None:
             if allow_missing:
                 return None

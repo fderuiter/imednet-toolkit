@@ -328,6 +328,8 @@ def _handle_add(args: argparse.Namespace) -> None:
                 vault_path=getattr(args, "vault_path", None),
             )
             updated = upsert_profile(profile, activate=bool(getattr(args, "use", False)))
+            if bool(getattr(args, "use", False)) and updated.active_profile == name:
+                _sync_session_active_profile(name)
         except ConfigurationError as exc:
             print_error(f"Error: {redact_cli_secrets(str(exc))}")
             sys.exit(1)
@@ -337,6 +339,16 @@ def _handle_add(args: argparse.Namespace) -> None:
     print(f"{action} profile '{name}'{suffix} in {updated.source_path}")
 
 
+def _sync_session_active_profile(profile_name: str) -> None:
+    """Best-effort synchronization of SessionStateStore active_profile on profile activation."""
+    import contextlib
+
+    from imednet.cli.utils.profiles import SessionStateStore
+
+    with contextlib.suppress(OSError):
+        SessionStateStore().record_active_profile(profile_name)
+
+
 def _handle_use(args: argparse.Namespace) -> None:
     """Switch the active profile in config.toml."""
     try:
@@ -344,6 +356,8 @@ def _handle_use(args: argparse.Namespace) -> None:
     except ConfigurationError as exc:
         print_error(f"Error: {redact_cli_secrets(str(exc))}")
         sys.exit(1)
+    if updated.active_profile:
+        _sync_session_active_profile(updated.active_profile)
     print(f"Active profile set to '{updated.active_profile}'.")
 
 

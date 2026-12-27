@@ -439,3 +439,73 @@ def test_load_config_seven_tier_precedence_and_profile_isolation(monkeypatch, tm
         shell_oidc = OIDCVerificationConfig.from_env()
         assert shell_oidc == OIDCVerificationConfig(issuer="https://shell.idp.example")
         assert shell_oidc.audience is None
+
+
+def test_load_config_empty_named_profile_ignores_dotenv_study_key_and_preserves_unprofiled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """Empty named profiles never inherit .env IMEDNET_STUDY_KEY; unprofiled loads still do."""
+    from imednet.config import dotenv_fallback_context
+    from imednet.profiles import (
+        CONFIG_FILE_ENV,
+        PROFILE_ENV,
+        ProfileConfig,
+        set_active_study,
+        upsert_profile,
+    )
+
+    for var in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_BASE_URL",
+        "IMEDNET_STUDY_KEY",
+        PROFILE_ENV,
+        CONFIG_FILE_ENV,
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            base_url="https://edc.prod.imednetapi.com",
+            simulation_mode=True,
+        ),
+        activate=False,
+        path=cfg_path,
+    )
+
+    dotenv_values = {
+        "IMEDNET_STUDY_KEY": "DEV-DOTENV-STUDY",
+        "IMEDNET_SIMULATION_MODE": "true",
+    }
+
+    with dotenv_fallback_context(dotenv_values):
+        # Named profile without study_key leaves default_study_key=None
+        prod_cfg = load_config(profile="prod")
+        assert prod_cfg.profile == "prod"
+        assert prod_cfg.default_study_key is None
+
+        # Explicit shell IMEDNET_STUDY_KEY still applies
+        monkeypatch.setenv("IMEDNET_STUDY_KEY", "SHELL-PROD-STUDY")
+        prod_shell_cfg = load_config(profile="prod")
+        assert prod_shell_cfg.default_study_key == "SHELL-PROD-STUDY"
+        monkeypatch.delenv("IMEDNET_STUDY_KEY", raising=False)
+
+        # Unprofiled mode preserves .env fallback
+        unprofiled_dotenv = load_config()
+        assert unprofiled_dotenv.profile is None
+        assert unprofiled_dotenv.default_study_key == "DEV-DOTENV-STUDY"
+
+        # Unprofiled mode preserves top-level active_study over .env
+        set_active_study("TOP-LEVEL-STUDY", path=cfg_path)
+        unprofiled_active = load_config()
+        assert unprofiled_active.default_study_key == "TOP-LEVEL-STUDY"
+
+        # Named profile still ignores both top-level active_study and .env
+        prod_isolated = load_config(profile="prod")
+        assert prod_isolated.default_study_key is None

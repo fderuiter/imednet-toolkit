@@ -630,6 +630,7 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
             endpoint._strict_mode = getattr(self, "_endpoint_strict_mode", None)
             endpoint._result_resolution_policy = self.config.result_resolution_policy
             endpoint._default_study_key = self.config.default_study_key
+            endpoint._profile = self.config.profile
             setattr(self, name, endpoint)
             return endpoint
 
@@ -813,6 +814,7 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
             endpoint._strict_mode = getattr(self, "_endpoint_strict_mode", None)
             endpoint._result_resolution_policy = self.config.result_resolution_policy
             endpoint._default_study_key = self.config.default_study_key
+            endpoint._profile = self.config.profile
             setattr(self, name, endpoint)
             return endpoint
 

@@ -736,3 +736,73 @@ default_study = "LEGACY-STUDY"
     _, err = capsys.readouterr()
     assert "deprecated" in err.lower()
     assert "imednet profile add" in err
+
+
+def test_tui_empty_named_profile_ignores_dotenv_and_stale_session_study(
+    tmp_path, monkeypatch, capsys
+):
+    """TUI launch under an empty named profile never inherits .env or stale session studies."""
+    from imednet import cli
+    from imednet.config import dotenv_fallback_context
+    from imednet.profiles import CONFIG_FILE_ENV, PROFILE_ENV
+    from imednet.spi.cli import PROFILES_FILE_ENV, SESSION_FILE_ENV, SessionStateStore
+    from imednet_tui.cli import setup_parser
+
+    class DummyEntryPoint:
+        name = "tui"
+
+        def load(self):
+            return setup_parser
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda **kwargs: (
+            [DummyEntryPoint()] if kwargs.get("group") == "imednet.cli_plugins" else []
+        ),
+    )
+
+    cfg_path = tmp_path / "config.toml"
+    session_path = tmp_path / "session.json"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    monkeypatch.setenv(SESSION_FILE_ENV, str(session_path))
+    monkeypatch.delenv(PROFILE_ENV, raising=False)
+    monkeypatch.delenv("IMEDNET_STUDY_KEY", raising=False)
+
+    cli.app(["profile", "add", "uat", "--simulation-mode", "--study-key", "UAT-STUDY-99"])
+    cli.app(["profile", "add", "prod", "--simulation-mode", "--use"])
+    capsys.readouterr()
+
+    # Seed stale UAT session entry after switching to prod
+    SessionStateStore(session_path).record_active_study("uat", "UAT-STUDY-99")
+
+    parser = get_parser()
+    with dotenv_fallback_context({"IMEDNET_STUDY_KEY": "DEV-DOTENV-STUDY"}):
+        # 1. Implicit active_profile = "prod" opens without preselecting UAT or .env study
+        args_active = parser.parse_args(["tui", "--force"])
+        with patch("imednet_tui.app.run_tui") as mock_run_tui:
+            args_active.func(args_active)
+            mock_run_tui.assert_called_once()
+            assert mock_run_tui.call_args.kwargs["profile_name"] == "prod"
+            assert "study_key" not in mock_run_tui.call_args.kwargs
+
+        # 2. Explicit --profile prod opens without preselecting UAT or .env study
+        args_explicit = parser.parse_args(["tui", "--profile", "prod", "--force"])
+        with patch("imednet_tui.app.run_tui") as mock_run_tui:
+            args_explicit.func(args_explicit)
+            mock_run_tui.assert_called_once()
+            assert mock_run_tui.call_args.kwargs["profile_name"] == "prod"
+            assert "study_key" not in mock_run_tui.call_args.kwargs
+
+        # 3. Unprofiled TUI launch preserves .env fallback
+        monkeypatch.setenv(CONFIG_FILE_ENV, str(tmp_path / "empty-config.toml"))
+        monkeypatch.setenv(SESSION_FILE_ENV, str(tmp_path / "empty-session.json"))
+        args_unprofiled = parser.parse_args(["tui", "--force"])
+        with (
+            patch("imednet_tui.app.run_tui") as mock_run_tui,
+            patch("imednet.cli.utils.context.get_sdk") as mock_get_sdk,
+        ):
+            mock_get_sdk.return_value = MagicMock()
+            args_unprofiled.func(args_unprofiled)
+            mock_run_tui.assert_called_once()
+            assert mock_run_tui.call_args.kwargs["study_key"] == "DEV-DOTENV-STUDY"
