@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import multiprocessing
 import os
 import stat
+import threading
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -933,3 +936,318 @@ def test_encrypted_file_store_secures_new_subdirs_and_default_vault_dir(
     )
     assert stat.S_IMODE(default_dir.stat().st_mode) == 0o700
     assert stat.S_IMODE(default_store.path.stat().st_mode) == 0o600
+
+
+def _mp_vault_set_worker(
+    vault_path_str: str,
+    fernet_key: str,
+    profiles: list[str],
+) -> None:
+    """Subprocess worker that writes distinct profiles to a shared encrypted vault."""
+    for profile in profiles:
+        store = EncryptedFileCredentialStore(
+            path=Path(vault_path_str),
+            key=fernet_key,
+            profile=profile,
+        )
+        store.set_credentials(
+            Credentials(
+                api_key=f"mp-api-{profile}",  # pragma: allowlist secret
+                security_key=f"mp-sec-{profile}",  # pragma: allowlist secret
+            )
+        )
+
+
+def _mp_vault_clear_worker(
+    vault_path_str: str,
+    fernet_key: str,
+    profile: str,
+) -> None:
+    """Subprocess worker that clears a single profile from a shared encrypted vault."""
+    EncryptedFileCredentialStore(
+        path=Path(vault_path_str),
+        key=fernet_key,
+        profile=profile,
+    ).clear()
+
+
+def test_encrypted_vault_concurrent_threads_set_and_clear(tmp_path: Path) -> None:
+    """Concurrent multi-thread set_credentials, clear, and clear_all serialize cleanly."""
+    vault_path = tmp_path / "threaded" / "credentials.enc"
+    lock_path = tmp_path / "threaded" / "credentials.enc.lock"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    profile_names = [f"prof-{idx}" for idx in range(12)]
+    barrier = threading.Barrier(len(profile_names))
+
+    def _write_profile(name: str) -> None:
+        barrier.wait()
+        EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile=name).set_credentials(
+            Credentials(
+                api_key=f"thread-api-{name}",  # pragma: allowlist secret
+                security_key=f"thread-sec-{name}",  # pragma: allowlist secret
+            )
+        )
+
+    with ThreadPoolExecutor(max_workers=len(profile_names)) as executor:
+        futures = [executor.submit(_write_profile, name) for name in profile_names]
+        for future in futures:
+            future.result()
+
+    for name in profile_names:
+        stored = EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile=name
+        ).get_credentials()
+        assert stored == Credentials(
+            api_key=f"thread-api-{name}",  # pragma: allowlist secret
+            security_key=f"thread-sec-{name}",  # pragma: allowlist secret
+        )
+
+    assert lock_path.exists()
+    if os.name == "posix":
+        assert stat.S_IMODE(vault_path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(vault_path.stat().st_mode) == 0o600
+
+    # Concurrent clears of half the profiles + writes of new profiles
+    to_clear = profile_names[:6]
+    to_keep = profile_names[6:]
+    to_add = [f"prof-extra-{idx}" for idx in range(4)]
+    mixed_barrier = threading.Barrier(len(to_clear) + len(to_add))
+
+    def _clear_profile(name: str) -> None:
+        mixed_barrier.wait()
+        EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile=name).clear()
+
+    def _add_profile(name: str) -> None:
+        mixed_barrier.wait()
+        EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile=name).set_credentials(
+            Credentials(oidc_token=f"thread-oidc-{name}")  # pragma: allowlist secret
+        )
+
+    with ThreadPoolExecutor(max_workers=len(to_clear) + len(to_add)) as executor:
+        futures = [executor.submit(_clear_profile, name) for name in to_clear] + [
+            executor.submit(_add_profile, name) for name in to_add
+        ]
+        for future in futures:
+            future.result()
+
+    for name in to_clear:
+        assert (
+            EncryptedFileCredentialStore(
+                path=vault_path, key=fernet_key, profile=name
+            ).get_credentials()
+            is None
+        )
+    for name in to_keep:
+        assert EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile=name
+        ).get_credentials() == Credentials(
+            api_key=f"thread-api-{name}",  # pragma: allowlist secret
+            security_key=f"thread-sec-{name}",  # pragma: allowlist secret
+        )
+    for name in to_add:
+        assert EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile=name
+        ).get_credentials() == Credentials(
+            oidc_token=f"thread-oidc-{name}",  # pragma: allowlist secret
+        )
+
+    # Concurrent final clears and clear_all never raise FileNotFoundError
+    remaining = to_keep + to_add
+    final_barrier = threading.Barrier(len(remaining) + 1)
+
+    def _final_clear(name: str) -> None:
+        final_barrier.wait()
+        EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile=name).clear()
+
+    def _final_clear_all() -> None:
+        final_barrier.wait()
+        EncryptedFileCredentialStore(path=vault_path).clear_all()
+
+    with ThreadPoolExecutor(max_workers=len(remaining) + 1) as executor:
+        futures = [executor.submit(_final_clear, name) for name in remaining]
+        futures.append(executor.submit(_final_clear_all))
+        for future in futures:
+            future.result()
+
+    assert not vault_path.exists()
+    assert lock_path.exists()
+
+
+def test_encrypted_vault_concurrent_processes_set_and_clear(tmp_path: Path) -> None:
+    """Concurrent multi-process set_credentials and clear do not drop profiles or race on unlink."""
+    vault_path = tmp_path / "multiproc" / "credentials.enc"
+    lock_path = tmp_path / "multiproc" / "credentials.enc.lock"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    batches = [[f"proc-{worker}-{slot}" for slot in range(2)] for worker in range(6)]
+    all_profiles = [name for batch in batches for name in batch]
+    mp_ctx = multiprocessing.get_context("spawn")
+
+    with ProcessPoolExecutor(max_workers=6, mp_context=mp_ctx) as executor:
+        futures = [
+            executor.submit(_mp_vault_set_worker, str(vault_path), fernet_key, batch)
+            for batch in batches
+        ]
+        for future in futures:
+            future.result()
+
+    for name in all_profiles:
+        assert EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile=name
+        ).get_credentials() == Credentials(
+            api_key=f"mp-api-{name}",  # pragma: allowlist secret
+            security_key=f"mp-sec-{name}",  # pragma: allowlist secret
+        )
+
+    # Concurrently clear half the profiles across processes
+    first_half = all_profiles[:6]
+    second_half = all_profiles[6:]
+    with ProcessPoolExecutor(max_workers=6, mp_context=mp_ctx) as executor:
+        futures = [
+            executor.submit(_mp_vault_clear_worker, str(vault_path), fernet_key, name)
+            for name in first_half
+        ]
+        for future in futures:
+            future.result()
+
+    for name in first_half:
+        assert (
+            EncryptedFileCredentialStore(
+                path=vault_path, key=fernet_key, profile=name
+            ).get_credentials()
+            is None
+        )
+    for name in second_half:
+        assert EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile=name
+        ).get_credentials() == Credentials(
+            api_key=f"mp-api-{name}",  # pragma: allowlist secret
+            security_key=f"mp-sec-{name}",  # pragma: allowlist secret
+        )
+
+    # Concurrently clear the remaining profiles across processes
+    with ProcessPoolExecutor(max_workers=6, mp_context=mp_ctx) as executor:
+        futures = [
+            executor.submit(_mp_vault_clear_worker, str(vault_path), fernet_key, name)
+            for name in second_half
+        ]
+        for future in futures:
+            future.result()
+
+    assert not vault_path.exists()
+    assert lock_path.exists()
+    if os.name == "posix":
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+
+
+def test_encrypted_vault_preserves_pbkdf2_kdf_when_both_env_vars_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Updating or clearing a pbkdf2-sha256 vault with both env vars set preserves KDF and rotates salt."""
+    vault_path = tmp_path / "pbkdf2_preserve.enc"
+    passphrase = "vault-pbkdf2-passphrase"  # pragma: allowlist secret
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    alpha_creds = Credentials(
+        api_key="pbkdf2-alpha-api",  # pragma: allowlist secret
+        security_key="pbkdf2-alpha-sec",  # pragma: allowlist secret
+    )
+    beta_creds = Credentials(
+        api_key="pbkdf2-beta-api",  # pragma: allowlist secret
+        security_key="pbkdf2-beta-sec",  # pragma: allowlist secret
+    )
+
+    monkeypatch.setenv("IMEDNET_VAULT_PASSPHRASE", passphrase)
+    EncryptedFileCredentialStore(path=vault_path, profile="alpha").set_credentials(alpha_creds)
+
+    env_after_create = json.loads(vault_path.read_text(encoding="utf-8"))
+    assert env_after_create["kdf"] == "pbkdf2-sha256"
+    salt_1 = env_after_create["salt"]
+
+    # Set both IMEDNET_VAULT_KEY and IMEDNET_VAULT_PASSPHRASE; write must keep pbkdf2-sha256
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    EncryptedFileCredentialStore(path=vault_path, profile="beta").set_credentials(beta_creds)
+
+    env_after_update = json.loads(vault_path.read_text(encoding="utf-8"))
+    assert env_after_update["kdf"] == "pbkdf2-sha256"
+    salt_2 = env_after_update["salt"]
+    assert salt_2 != salt_1
+
+    # Clearing one profile with both env vars set also keeps pbkdf2-sha256 with a fresh salt
+    EncryptedFileCredentialStore(path=vault_path, profile="alpha").clear()
+
+    env_after_clear = json.loads(vault_path.read_text(encoding="utf-8"))
+    assert env_after_clear["kdf"] == "pbkdf2-sha256"
+    salt_3 = env_after_clear["salt"]
+    assert salt_3 != salt_2
+
+    # Unset IMEDNET_VAULT_KEY to prove the vault is still unlockable with passphrase alone
+    monkeypatch.delenv("IMEDNET_VAULT_KEY")
+    assert EncryptedFileCredentialStore(path=vault_path, profile="alpha").get_credentials() is None
+    assert (
+        EncryptedFileCredentialStore(path=vault_path, profile="beta").get_credentials()
+        == beta_creds
+    )
+
+
+def test_encrypted_vault_preserves_fernet_kdf_and_new_vault_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """New vaults prefer IMEDNET_VAULT_KEY over passphrase, and fernet vaults keep fernet KDF."""
+    vault_path = tmp_path / "fernet_preserve.enc"
+    passphrase = "vault-secondary-passphrase"  # pragma: allowlist secret
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    alpha_creds = Credentials(
+        api_key="fernet-alpha-api",  # pragma: allowlist secret
+        security_key="fernet-alpha-sec",  # pragma: allowlist secret
+    )
+    beta_creds = Credentials(
+        api_key="fernet-beta-api",  # pragma: allowlist secret
+        security_key="fernet-beta-sec",  # pragma: allowlist secret
+    )
+
+    # Creating a brand-new vault with both env vars set prefers Fernet key
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    monkeypatch.setenv("IMEDNET_VAULT_PASSPHRASE", passphrase)
+    EncryptedFileCredentialStore(path=vault_path, profile="alpha").set_credentials(alpha_creds)
+
+    env_after_create = json.loads(vault_path.read_text(encoding="utf-8"))
+    assert env_after_create["kdf"] == "fernet"
+
+    # Subsequent update and partial clear keep fernet KDF
+    EncryptedFileCredentialStore(path=vault_path, profile="beta").set_credentials(beta_creds)
+    assert json.loads(vault_path.read_text(encoding="utf-8"))["kdf"] == "fernet"
+
+    EncryptedFileCredentialStore(path=vault_path, profile="alpha").clear()
+    assert json.loads(vault_path.read_text(encoding="utf-8"))["kdf"] == "fernet"
+
+    # Unset passphrase to verify vault remains unlockable with Fernet key alone
+    monkeypatch.delenv("IMEDNET_VAULT_PASSPHRASE")
+    assert EncryptedFileCredentialStore(path=vault_path, profile="alpha").get_credentials() is None
+    assert (
+        EncryptedFileCredentialStore(path=vault_path, profile="beta").get_credentials()
+        == beta_creds
+    )
+
+
+def test_encrypted_vault_resolve_write_material_validation(tmp_path: Path) -> None:
+    """_resolve_write_material fails closed when preferred_kdf material is missing or unsupported."""
+    vault_path = tmp_path / "validation.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+
+    key_only = EncryptedFileCredentialStore(path=vault_path, key=fernet_key)
+    with pytest.raises(ConfigurationError, match="IMEDNET_VAULT_PASSPHRASE"):
+        key_only._resolve_write_material(preferred_kdf="pbkdf2-sha256")
+
+    pass_only = EncryptedFileCredentialStore(
+        path=vault_path,
+        passphrase="only-passphrase",  # pragma: allowlist secret
+    )
+    with pytest.raises(ConfigurationError, match="IMEDNET_VAULT_KEY"):
+        pass_only._resolve_write_material(preferred_kdf="fernet")
+
+    with pytest.raises(ValueError, match="Unsupported vault KDF"):
+        key_only._resolve_write_material(preferred_kdf="argon2id")
