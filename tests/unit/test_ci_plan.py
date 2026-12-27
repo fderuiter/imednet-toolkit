@@ -747,7 +747,13 @@ def test_ci_plan_cli_select_tests_and_release_test_packages(capsys: pytest.Captu
         == 0
     )
     release_tests = json.loads(capsys.readouterr().out)
-    assert release_tests == ["core", "plugins-sinks", "plugins-workflows", "providers-airflow"]
+    assert release_tests == [
+        "core",
+        "plugins-sinks",
+        "plugins-tui",
+        "plugins-workflows",
+        "providers-airflow",
+    ]
 
     assert ci_plan_main(["--repo-root", str(REPO_ROOT), "--select-tests", "unknown"]) == 1
     assert ci_plan_main(["--repo-root", str(REPO_ROOT), "--release-test-packages", "not-json"]) == 1

@@ -79,7 +79,8 @@ diagnostics, scrollable via ``Tab`` and ``Up`` / ``Down`` / ``PageUp`` / ``PageD
 ``Esc`` on the Jobs tab to exit ``#batch_id_input`` or close ``#job_detail_panel`` (and
 ``Esc`` on the Logs tab or once ``#job_detail_panel`` is closed to clear an active site
 filter immediately), ``q`` to quit, ``d`` to toggle dark mode, ``h`` to toggle
-high-contrast mode, ``r`` to refresh active study data, and ``a`` to load all pages when a
+high-contrast mode, ``v`` to preview and sync the selected Study to Veeva Vault (see
+:doc:`/how-to/veeva_vault`), ``r`` to refresh active study data, and ``a`` to load all pages when a
 panel is truncated. Single-key shortcuts are suppressed automatically while typing batch
 IDs in ``#batch_id_input``, and ``LogViewer`` and ``#job_detail_panel`` mask default
 ``Subject`` PHI and committed ``StudyConfiguration`` ``phiFields`` across URL filters,
@@ -109,6 +110,19 @@ use ``imednet tui --no-interactive`` to block full-screen TUI launches with exit
 
    IMEDNET_NON_INTERACTIVE=1 imednet studies list
    imednet tui --no-interactive
+
+Veeva Vault sync, dashboard and export
+--------------------------------------
+
+``imednet veeva`` sends Subjects and Visits to Veeva Vault Clinical Operations. ``sync``
+previews by default and writes only with ``--apply``. It is experimental, see
+:doc:`/how-to/veeva_vault`:
+
+.. code-block:: bash
+
+   imednet veeva sync DEMO-STUDY --simulation
+   imednet veeva dashboard DEMO-STUDY --simulation --open
+   imednet veeva export DEMO-STUDY --simulation --output-dir vault-data
 
 Interactive workflow wizards
 ----------------------------

@@ -1330,12 +1330,14 @@ def test_workflow_dispatch_on_main_selects_all_packages_and_reverse_dep_tests(
     assert json.loads(wf_outputs["test_packages"]) == [
         "core",
         "plugins-sinks",
+        "plugins-tui",
         "plugins-workflows",
         "providers-airflow",
     ]
     assert wf_outputs["core_in_test_packages"] == "true"
     assert json.loads(wf_outputs["plugin_test_packages"]) == [
         "plugins-sinks",
+        "plugins-tui",
         "plugins-workflows",
         "providers-airflow",
     ]
@@ -1925,6 +1927,7 @@ def test_workflow_dispatch_scoped_packages_input_and_validation(
     assert json.loads(outputs["test_packages"]) == [
         "core",
         "plugins-sinks",
+        "plugins-tui",
         "plugins-workflows",
         "providers-airflow",
     ]

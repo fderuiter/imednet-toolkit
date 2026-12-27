@@ -23,6 +23,8 @@ _CLI_SECRET_ENV_VARS: tuple[str, ...] = (
     "IMEDNET_MONGODB_URI",
     "IMEDNET_NEO4J_PASSWORD",
     "IMEDNET_SNOWFLAKE_PASSWORD",
+    "IMEDNET_VEEVA_ACCESS_TOKEN",
+    "IMEDNET_VEEVA_PASSWORD",
 )
 _SIMULATION_PLACEHOLDER_SECRETS: frozenset[str] = frozenset(
     {"simulated_api_key", "simulated_security_key"}

@@ -99,6 +99,7 @@ from .palette import (
 )
 from .profiles_modal import ProfileSwitchAction, ProfileSwitcherModal
 from .terminal import is_interactive_terminal
+from .veeva_modal import VeevaSyncModal
 
 __all__ = [
     "DEFAULT_FETCH_LIMIT",
@@ -4956,6 +4957,7 @@ class ImednetTuiApp(App[None]):
         ("r", "refresh_data", "Refresh"),
         ("a", "load_all", "All"),
         ("escape", "handle_escape", "Clear"),
+        Binding("v", "open_veeva_sync", "Veeva Vault", show=False),
         Binding("1", "jump_pane(1)", "Studies", show=False),
         Binding("2", "jump_pane(2)", "Sites", show=False),
         Binding("3", "jump_pane(3)", "Subjects", show=False),
@@ -4968,6 +4970,7 @@ class ImednetTuiApp(App[None]):
             "quit",
             "open_scoped_search",
             "open_profile_switcher",
+            "open_veeva_sync",
             "toggle_help",
             "toggle_dark",
             "toggle_high_contrast",
@@ -5095,6 +5098,9 @@ class ImednetTuiApp(App[None]):
             return False
         if action == "toggle_dark" and self.high_contrast_enabled:
             return False
+        if action == "open_veeva_sync":
+            screen = self._get_dashboard()
+            return screen is not None and screen.selected_study_key is not None
         if action == "load_all":
             screen = self._get_dashboard()
             return screen is not None and screen.has_truncated_views()
@@ -5603,6 +5609,18 @@ class ImednetTuiApp(App[None]):
         if self.high_contrast_enabled:
             modal.add_class("high-contrast")
         self.push_screen(modal)
+
+    def action_open_veeva_sync(self) -> None:
+        """Preview the selected Study's Veeva Vault sync (``v``)."""
+        dashboard = self._get_dashboard()
+        if dashboard is None or self._is_modal_open():
+            return
+        study_key = dashboard.selected_study_key
+        if study_key is None:
+            self.notify("Select a Study first.", severity="warning")
+            return
+        registry = dashboard.active_phi_registry() if self.mask_phi else None
+        self.push_screen(VeevaSyncModal(self.sdk, study_key, registry=registry))
 
     def action_jump_pane(self, pane_number: int) -> None:
         """Jump focus directly to dashboard pane ``1`` through ``5``."""

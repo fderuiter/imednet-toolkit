@@ -107,6 +107,10 @@ _KNOWN_PLUGIN_SPECS: dict[str, tuple[str, str]] = {
         "Retrieve all data for a single subject.",
     ),
     "imednet_tui.cli:setup_parser": ("tui", "Launch interactive terminal interface."),
+    "imednet_workflows.veeva.cli:setup_parser": (
+        "veeva",
+        "Sync Subjects and Visits to Veeva Vault (experimental).",
+    ),
     "imednet_workflows.cli:setup_parser": ("workflows", "Execute common data workflows."),
 }
 

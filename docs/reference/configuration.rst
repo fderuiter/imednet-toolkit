@@ -126,6 +126,15 @@ Environment Variables
    * - IMEDNET_SNOWFLAKE_PASSWORD
      - Password for ``imednet export snowflake`` when ``--password-stdin`` is not used (preferred over passing the password as a positional CLI argument).
      - None
+   * - IMEDNET_VEEVA_ACCESS_TOKEN
+     - Veeva Vault access token for ``imednet veeva`` and the TUI Vault screen. Used before the user name and password. See :doc:`/how-to/veeva_vault`.
+     - None
+   * - IMEDNET_VEEVA_USERNAME
+     - Veeva Vault user name, used with ``IMEDNET_VEEVA_PASSWORD``.
+     - None
+   * - IMEDNET_VEEVA_PASSWORD
+     - Veeva Vault password. When unset, the CLI and TUI ask for it and do not save it.
+     - None
    * - IMEDNET_OPENAPI_PATH
      - Optional filesystem path to an OpenAPI contract JSON override loaded by ``ModelEngine``.
      - None
