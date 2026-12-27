@@ -173,6 +173,20 @@ class ProfileConfig:
                 result[key] = value
         return result
 
+    @property
+    def secret_env_vars(self) -> tuple[str, ...]:
+        """Return configured custom secret environment variable names for redaction."""
+        return tuple(
+            cleaned
+            for var_name in (
+                self.api_key_env,
+                self.security_key_env,
+                self.oidc_token_env,
+                self.oidc_public_key_env,
+            )
+            if isinstance(var_name, str) and (cleaned := var_name.strip())
+        )
+
 
 @dataclass
 class ConfigRegistry:

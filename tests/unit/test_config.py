@@ -509,3 +509,241 @@ def test_load_config_empty_named_profile_ignores_dotenv_study_key_and_preserves_
         # Named profile still ignores both top-level active_study and .env
         prod_isolated = load_config(profile="prod")
         assert prod_isolated.default_study_key is None
+
+
+def test_load_config_profile_env_file_custom_env_vars_and_auth_modes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """load_config resolves env_file, custom *_env, auth_mode, base_url, and OIDC without mutating os.environ."""
+    import os
+
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.config import OIDCVerificationConfig, dotenv_fallback_context
+    from imednet.errors import ConfigurationError
+    from imednet.profiles import CONFIG_FILE_ENV, PROFILE_ENV, ProfileConfig, upsert_profile
+
+    for var in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_BASE_URL",
+        "IMEDNET_SIMULATION_MODE",
+        "IMEDNET_CREDENTIAL_BACKEND",
+        "CUSTOM_UAT_API",
+        "CUSTOM_UAT_SEC",
+        "CUSTOM_OIDC_TOK",
+        "CUSTOM_OIDC_PUBKEY",
+        PROFILE_ENV,
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    uat_env = tmp_path / "uat.env"
+    uat_env.write_text(
+        "\n".join(
+            [
+                "CUSTOM_UAT_API=envfile-api-val",  # pragma: allowlist secret
+                "CUSTOM_UAT_SEC=envfile-sec-val",  # pragma: allowlist secret
+                "IMEDNET_OIDC_TOKEN=envfile-oidc-val",  # pragma: allowlist secret
+                "IMEDNET_BASE_URL=https://edc.uat-envfile.imednetapi.com",
+                "IMEDNET_OIDC_ISSUER=https://idp.uat.example",
+                "IMEDNET_OIDC_AUDIENCE=imednet-uat",
+                "IMEDNET_OIDC_ALGORITHMS=RS256,ES256",
+                "IMEDNET_OIDC_LEEWAY=15.5",
+                "IMEDNET_OIDC_PUBLIC_KEY=envfile-pubkey-pem",  # pragma: allowlist secret
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat-api-mode",
+            env_file=str(uat_env),
+            api_key_env="CUSTOM_UAT_API",  # pragma: allowlist secret
+            security_key_env="CUSTOM_UAT_SEC",  # pragma: allowlist secret
+            auth_mode="api-key",
+        ),
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="uat-oidc-mode",
+            env_file=str(uat_env),
+            auth_mode="oidc",
+        ),
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="sim-profile",
+            auth_mode="sim",
+            base_url="https://edc.sim.imednetapi.com",
+        ),
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="custom-shell-only",
+            api_key_env="CUSTOM_UAT_API",  # pragma: allowlist secret
+            security_key_env="CUSTOM_UAT_SEC",  # pragma: allowlist secret
+        ),
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="vault-filtered-oidc",
+            auth_mode="oidc",
+        ),
+        path=cfg_path,
+    )
+    EncryptedFileCredentialStore(
+        path=vault_path, key=fernet_key, profile="vault-filtered-oidc"
+    ).set_credentials(
+        Credentials(
+            api_key="vault-api-ignored",  # pragma: allowlist secret
+            security_key="vault-sec-ignored",  # pragma: allowlist secret
+        )
+    )
+
+    # 1. api-key mode: reads custom *_env and base_url from env_file, drops OIDC token and OIDC verification
+    with dotenv_fallback_context(
+        {
+            "IMEDNET_API_KEY": "cwd-dotenv-api",  # pragma: allowlist secret
+            "IMEDNET_SECURITY_KEY": "cwd-dotenv-sec",  # pragma: allowlist secret
+            "IMEDNET_BASE_URL": "https://cwd-dotenv.example",
+        }
+    ):
+        cfg_api = load_config(profile="uat-api-mode")
+        assert cfg_api.api_key == "envfile-api-val"  # pragma: allowlist secret
+        assert cfg_api.security_key == "envfile-sec-val"  # pragma: allowlist secret
+        assert cfg_api.oidc_token is None
+        assert cfg_api.base_url == "https://edc.uat-envfile.imednetapi.com"
+        assert cfg_api.oidc_verification is None
+        assert cfg_api.simulation_mode is False
+        assert "CUSTOM_UAT_API" not in os.environ
+        assert "IMEDNET_OIDC_TOKEN" not in os.environ
+
+    # 2. oidc mode: reads OIDC token, base_url, and OIDC verification (including leeway) from env_file
+    cfg_oidc = load_config(profile="uat-oidc-mode")
+    assert cfg_oidc.api_key is None
+    assert cfg_oidc.security_key is None
+    assert cfg_oidc.oidc_token == "envfile-oidc-val"  # pragma: allowlist secret
+    assert cfg_oidc.base_url == "https://edc.uat-envfile.imednetapi.com"
+    assert cfg_oidc.oidc_verification == OIDCVerificationConfig(
+        issuer="https://idp.uat.example",
+        audience="imednet-uat",
+        algorithms=("RS256", "ES256"),
+        public_key="envfile-pubkey-pem",  # pragma: allowlist secret
+        leeway=15.5,
+    )
+    assert "IMEDNET_OIDC_ISSUER" not in os.environ
+
+    # 3. auth_mode = "sim" maps to simulation_mode = True
+    cfg_sim = load_config(profile="sim-profile")
+    assert cfg_sim.simulation_mode is True
+    assert cfg_sim.api_key == "simulated_api_key"  # pragma: allowlist secret
+    assert cfg_sim.security_key == "simulated_security_key"  # pragma: allowlist secret
+    assert cfg_sim.base_url == "https://edc.sim.imednetapi.com"
+
+    # 4. auth_mode = "oidc" filters out API keys in persistent store and raises clear ConfigurationError
+    with pytest.raises(ConfigurationError, match="OIDC token is required"):
+        load_config(profile="vault-filtered-oidc")
+
+    # 5. Custom *_env resolved from os.environ when env_file is not set
+    monkeypatch.setenv("CUSTOM_UAT_API", "shell-custom-api")
+    monkeypatch.setenv("CUSTOM_UAT_SEC", "shell-custom-sec")
+    cfg_custom_shell = load_config(profile="custom-shell-only")
+    assert cfg_custom_shell.api_key == "shell-custom-api"  # pragma: allowlist secret
+    assert cfg_custom_shell.security_key == "shell-custom-sec"  # pragma: allowlist secret
+
+    # 6. Shell IMEDNET_OIDC_TOKEN is ignored when profile auth_mode="api-key", allowing env_file fallback
+    monkeypatch.setenv("IMEDNET_OIDC_TOKEN", "shell-oidc-filtered-out")
+    cfg_api_under_shell_oidc = load_config(profile="uat-api-mode")
+    assert cfg_api_under_shell_oidc.api_key == "envfile-api-val"  # pragma: allowlist secret
+    assert cfg_api_under_shell_oidc.security_key == "envfile-sec-val"  # pragma: allowlist secret
+    assert cfg_api_under_shell_oidc.oidc_token is None
+
+
+def test_load_config_profile_env_file_errors_and_no_partial_tier_mixing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """load_config raises ConfigurationError on missing/unreadable env_file and never mixes partial tiers."""
+    from unittest.mock import patch
+
+    from imednet.errors import ConfigurationError
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+
+    for var in (
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "PARTIAL_API_KEY",
+        "PARTIAL_SEC_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+
+    missing_env = tmp_path / "does-not-exist.env"
+    upsert_profile(
+        ProfileConfig(name="missing-env", env_file=str(missing_env)),
+        path=cfg_path,
+    )
+    with pytest.raises(ConfigurationError, match="env_file does not exist"):
+        load_config(profile="missing-env")
+
+    # Directory path passed as env_file raises ConfigurationError
+    env_dir = tmp_path / "dir-as-env"
+    env_dir.mkdir()
+    upsert_profile(
+        ProfileConfig(name="dir-env", env_file=str(env_dir)),
+        path=cfg_path,
+    )
+    with pytest.raises(ConfigurationError, match="not a regular file"):
+        load_config(profile="dir-env")
+
+    # Unreadable env_file raises ConfigurationError without leaking contents
+    unreadable_env = tmp_path / "secret.env"
+    secret_val = "never-leak-this-secret-value"  # pragma: allowlist secret
+    unreadable_env.write_text(f"IMEDNET_API_KEY={secret_val}\n", encoding="utf-8")
+    upsert_profile(
+        ProfileConfig(name="unreadable-env", env_file=str(unreadable_env)),
+        path=cfg_path,
+    )
+    with patch("dotenv.dotenv_values", side_effect=PermissionError(secret_val)):
+        with pytest.raises(ConfigurationError, match="Failed to read profile env_file") as exc_info:
+            load_config(profile="unreadable-env")
+        assert secret_val not in str(exc_info.value)
+
+    # Partial credentials in env_file NEVER mix with os.environ
+    partial_env = tmp_path / "partial.env"
+    partial_env.write_text(
+        "PARTIAL_API_KEY=only-api-in-file\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PARTIAL_SEC_KEY", "sec-in-shell-must-not-mix")
+    upsert_profile(
+        ProfileConfig(
+            name="partial-file",
+            env_file=str(partial_env),
+            api_key_env="PARTIAL_API_KEY",  # pragma: allowlist secret
+            security_key_env="PARTIAL_SEC_KEY",  # pragma: allowlist secret
+        ),
+        path=cfg_path,
+    )
+    with pytest.raises(ConfigurationError, match="Security key is required"):
+        load_config(profile="partial-file")

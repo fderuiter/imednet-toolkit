@@ -9,9 +9,15 @@ import sys
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
+from imednet._profile_resolution import (
+    NormalizedAuthMode,
+    ProfileResolutionOptions,
+    ProfileResolutionSpec,
+    filter_credentials_for_auth_mode,
+    resolve_profile_auth,
+)
 from imednet.auth.credentials import Credentials, CredentialStore
 from imednet.auth.stores import (
     CREDENTIAL_BACKEND_ENV,
@@ -22,7 +28,7 @@ from imednet.auth.stores import (
     default_vault_path,
     resolve_credential_store,
 )
-from imednet.config import get_dotenv_context
+from imednet.config import _read_credential_source, get_dotenv_context
 from imednet.errors.validation import ConfigurationError
 from imednet.profiles import (
     PROFILE_ENV,
@@ -32,7 +38,12 @@ from imednet.profiles import (
 )
 from imednet.utils.validators import parse_bool
 
-from ..decorators import cli_secret_context, redact_cli_secrets
+from ..decorators import (
+    cli_secret_context,
+    redact_cli_secrets,
+    register_cli_secret_env_vars,
+    set_active_profile_secrets,
+)
 from ..utils.args import add_output_format, resolve_output_format
 from ..utils.output import emit_json, print_error, write_stdout
 from ..utils.terminal import SIMULATION_MODE_ENV, supports_interactive_stdin
@@ -219,113 +230,49 @@ def _select_profile_auth_mode(
     api_key: str | None,
     security_key: str | None,
     oidc_token: str | None,
-    *,
-    allow_oidc: bool,
-    allow_api_key: bool,
 ) -> str | None:
-    """Return ``'oidc'``, ``'api-key'``, or ``None`` for a single credential tier."""
-    if allow_oidc and oidc_token:
+    """Return ``'oidc'``, ``'api-key'``, or ``None`` for a single filtered credential tier."""
+    if oidc_token:
         return "oidc"
-    if allow_api_key and api_key and security_key:
+    if api_key and security_key:
         return "api-key"
     return None
 
 
 def _resolve_profile_status_auth(
     selected_profile: ProfileConfig,
-) -> tuple[bool | None, str | None]:
-    """Resolve ``(simulation_mode, auth_mode)`` for *selected_profile* without mutating env."""
-    from ..utils.profiles import (
-        AUTH_MODE_API_KEY,
-        AUTH_MODE_OIDC,
-        AUTH_MODE_SIM,
-        _lookup_env_value,
-        _read_dotenv_file,
-        infer_auth_mode,
+) -> tuple[bool, str | None, str | None, bool, NormalizedAuthMode | None]:
+    """Resolve ``(simulation, active_source, auth_mode, has_partial, normalized_mode)``."""
+    register_cli_secret_env_vars(*selected_profile.secret_env_vars)
+    resolved = resolve_profile_auth(
+        ProfileResolutionSpec.from_profile_config(selected_profile),
+        ProfileResolutionOptions(
+            read_credential_source=_read_credential_source,
+            persistent_store_loader=None,
+            allow_cwd_dotenv=False,
+            env_precedence="shell_first",
+        ),
     )
+    set_active_profile_secrets(
+        resolved.api_key,
+        resolved.security_key,
+        resolved.oidc_token,
+        selected_profile.api_key,
+        selected_profile.security_key,
+        selected_profile.oidc_token,
+    )
+    if resolved.effective_simulation:
+        return True, "simulation", "simulation", False, resolved.normalized_auth_mode
 
-    profile_simulation = selected_profile.simulation_mode
-    explicit_mode = (
-        infer_auth_mode(explicit=selected_profile.auth_mode)
-        if selected_profile.auth_mode is not None
-        else None
+    mode = _select_profile_auth_mode(
+        resolved.api_key,
+        resolved.security_key,
+        resolved.oidc_token,
     )
-
-    env_file_values: dict[str, str] = {}
-    if selected_profile.env_file:
-        env_path = Path(selected_profile.env_file).expanduser()
-        if not env_path.exists():
-            raise ConfigurationError(
-                f"Profile {selected_profile.name!r} env_file does not exist: '{env_path}'"
-            )
-        env_file_values = _read_dotenv_file(env_path)
-
-    if explicit_mode == AUTH_MODE_SIM:
-        if profile_simulation is None:
-            profile_simulation = True
-        return profile_simulation, None
-
-    allow_oidc = explicit_mode in (None, AUTH_MODE_OIDC)
-    allow_api_key = explicit_mode in (None, AUTH_MODE_API_KEY)
-
-    def _resolve_field(env_var: str | None, default_env_var: str) -> str | None:
-        if env_var:
-            return _lookup_env_value(
-                env_var,
-                env_file_values=env_file_values,
-                fallback_dotenv={},
-            )
-        if selected_profile.env_file:
-            raw_value = env_file_values.get(default_env_var)
-            if raw_value is not None and raw_value.strip():
-                return raw_value.strip()
-        return None
-
-    env_api = (
-        _resolve_field(selected_profile.api_key_env, "IMEDNET_API_KEY") if allow_api_key else None
-    )
-    env_sec = (
-        _resolve_field(selected_profile.security_key_env, "IMEDNET_SECURITY_KEY")
-        if allow_api_key
-        else None
-    )
-    env_oidc = (
-        _resolve_field(selected_profile.oidc_token_env, "IMEDNET_OIDC_TOKEN")
-        if allow_oidc
-        else None
-    )
-
-    if any((env_api, env_sec, env_oidc)):
-        return profile_simulation, _select_profile_auth_mode(
-            env_api,
-            env_sec,
-            env_oidc,
-            allow_oidc=allow_oidc,
-            allow_api_key=allow_api_key,
-        )
-
-    plain_api = (
-        selected_profile.api_key.strip() or None
-        if allow_api_key and selected_profile.api_key
-        else None
-    )
-    plain_sec = (
-        selected_profile.security_key.strip() or None
-        if allow_api_key and selected_profile.security_key
-        else None
-    )
-    plain_oidc = (
-        selected_profile.oidc_token.strip() or None
-        if allow_oidc and selected_profile.oidc_token
-        else None
-    )
-    return profile_simulation, _select_profile_auth_mode(
-        plain_api,
-        plain_sec,
-        plain_oidc,
-        allow_oidc=allow_oidc,
-        allow_api_key=allow_api_key,
-    )
+    if mode is not None and resolved.source in {"environment", "profile"}:
+        return False, resolved.source, mode, False, resolved.normalized_auth_mode
+    has_partial = any((resolved.api_key, resolved.security_key, resolved.oidc_token))
+    return False, None, None, has_partial, resolved.normalized_auth_mode
 
 
 def _resolve_store_for_command(
@@ -626,14 +573,23 @@ def _cmd_status(args: argparse.Namespace) -> None:
     )
 
     profile_simulation: bool | None = None
+    profile_source: str | None = None
     profile_auth_mode: str | None = None
+    profile_has_partial = False
+    profile_normalized_mode: NormalizedAuthMode | None = None
     try:
         active_profile_name, selected_profile = _resolve_target_profile(
             args,
             strict_profile=True,
         )
         if selected_profile is not None:
-            profile_simulation, profile_auth_mode = _resolve_profile_status_auth(selected_profile)
+            (
+                profile_simulation,
+                profile_source,
+                profile_auth_mode,
+                profile_has_partial,
+                profile_normalized_mode,
+            ) = _resolve_profile_status_auth(selected_profile)
         store = _resolve_store_for_command(
             args,
             profile=active_profile_name,
@@ -665,10 +621,14 @@ def _cmd_status(args: argparse.Namespace) -> None:
                         store_state = "empty"
                     else:
                         store_state = "configured"
-                        if snapshot.oidc_token:
-                            store_auth_mode = "oidc"
-                        elif snapshot.api_key and snapshot.security_key:
-                            store_auth_mode = "api-key"
+                        store_auth_mode = _select_profile_auth_mode(
+                            *filter_credentials_for_auth_mode(
+                                snapshot.api_key,
+                                snapshot.security_key,
+                                snapshot.oidc_token,
+                                auth_mode=profile_normalized_mode,
+                            )
+                        )
     elif isinstance(store, KeyringCredentialStore):
         try:
             snapshot = store.get_credentials()
@@ -679,19 +639,23 @@ def _cmd_status(args: argparse.Namespace) -> None:
                 store_state = "empty"
             else:
                 store_state = "configured"
-                if snapshot.oidc_token:
-                    store_auth_mode = "oidc"
-                elif snapshot.api_key and snapshot.security_key:
-                    store_auth_mode = "api-key"
+                store_auth_mode = _select_profile_auth_mode(
+                    *filter_credentials_for_auth_mode(
+                        snapshot.api_key,
+                        snapshot.security_key,
+                        snapshot.oidc_token,
+                        auth_mode=profile_normalized_mode,
+                    )
+                )
 
     has_shell_credentials = has_env_oidc or (has_env_api and has_env_security)
     has_store_credentials = store_state == "configured" and store_auth_mode is not None
     allow_dotenv_fallback = active_profile_name is None
 
-    if env_simulation_raw is not None:
+    if selected_profile is not None:
+        effective_simulation = bool(profile_simulation)
+    elif env_simulation_raw is not None:
         effective_simulation = env_simulation
-    elif profile_simulation is not None:
-        effective_simulation = profile_simulation
     elif (
         allow_dotenv_fallback
         and not has_shell_credentials
@@ -705,15 +669,22 @@ def _cmd_status(args: argparse.Namespace) -> None:
     if effective_simulation:
         active_source = "simulation"
         active_auth_mode = "simulation"
+    elif selected_profile is not None:
+        if profile_source is not None and profile_auth_mode is not None:
+            active_source = profile_source
+            active_auth_mode = profile_auth_mode
+        elif not profile_has_partial and has_store_credentials and store_auth_mode is not None:
+            active_source = backend_name
+            active_auth_mode = store_auth_mode
+        else:
+            active_source = "none"
+            active_auth_mode = "unconfigured"
     elif has_env_oidc:
         active_source = "environment"
         active_auth_mode = "oidc"
     elif has_env_api and has_env_security:
         active_source = "environment"
         active_auth_mode = "api-key"
-    elif profile_auth_mode is not None:
-        active_source = "profile"
-        active_auth_mode = profile_auth_mode
     elif has_store_credentials and store_auth_mode is not None:
         active_source = backend_name
         active_auth_mode = store_auth_mode
