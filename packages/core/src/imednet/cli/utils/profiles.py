@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import stat
 import tempfile
@@ -19,7 +20,12 @@ from imednet.auth.credentials import CredentialSource
 from imednet.config import Config, OIDCVerificationConfig, merge_config_overrides
 from imednet.constants import DEFAULT_BASE_URL
 from imednet.errors.validation import ConfigurationError
-from imednet.profiles import ProfileConfig, default_config_path, load_config_registry
+from imednet.profiles import (
+    ProfileConfig,
+    _clean_optional_float,
+    default_config_path,
+    load_config_registry,
+)
 from imednet.utils.url import validate_path_segment
 from imednet.utils.validators import parse_bool
 
@@ -194,6 +200,13 @@ class ProfileSpec:
     oidc_algorithms: tuple[str, ...] | None = None
     oidc_public_key_env: str | None = None
     config_source_path: Path | None = None
+    oidc_leeway: float | None = None
+    _from_profiles_file: bool = field(default=False, init=False, repr=False, compare=False)
+
+    @property
+    def is_explicit_profile(self) -> bool:
+        """Return whether this profile was loaded from ``config.toml`` or ``profiles.toml``."""
+        return self.config_source_path is not None or self._from_profiles_file
 
     @property
     def resolved_tier(self) -> EnvironmentTier:
@@ -321,7 +334,7 @@ def _parse_profile_entry(name: str, entry: Any) -> ProfileSpec:
     if default_study is not None:
         validate_path_segment(default_study, name="default_study")
 
-    return ProfileSpec(
+    spec = ProfileSpec(
         name=cleaned_name,
         base_url=base_url,
         environment=environment,
@@ -337,7 +350,15 @@ def _parse_profile_entry(name: str, entry: Any) -> ProfileSpec:
         oidc_jwks_url=_optional_str(entry, "oidc_jwks_url", profile_name=cleaned_name),
         oidc_algorithms=_optional_algorithms(entry, "oidc_algorithms", profile_name=cleaned_name),
         oidc_public_key_env=_optional_str(entry, "oidc_public_key_env", profile_name=cleaned_name),
+        oidc_leeway=_clean_optional_float(
+            entry,
+            "oidc_leeway",
+            context=f"Profile {cleaned_name!r}",
+            allow_zero=True,
+        ),
     )
+    object.__setattr__(spec, "_from_profiles_file", True)
+    return spec
 
 
 def _adapt_profile_config(
@@ -381,6 +402,7 @@ def _adapt_profile_config(
         oidc_algorithms=cfg.oidc_algorithms,
         oidc_public_key_env=cfg.oidc_public_key_env,
         config_source_path=config_path,
+        oidc_leeway=cfg.oidc_leeway,
     )
 
 
@@ -500,7 +522,7 @@ def load_profile_registry(
 def _read_dotenv_file(env_file: Path | None) -> dict[str, str]:
     """Read key/value pairs from a ``.env`` file without mutating ``os.environ``."""
     try:
-        from dotenv import dotenv_values
+        from dotenv import dotenv_values, find_dotenv
     except Exception:
         if env_file is not None:
             raise ConfigurationError(
@@ -508,7 +530,11 @@ def _read_dotenv_file(env_file: Path | None) -> dict[str, str]:
             ) from None
         return {}
     try:
-        raw = dotenv_values(env_file) if env_file is not None else dotenv_values()
+        if env_file is not None:
+            raw = dotenv_values(env_file)
+        else:
+            dotenv_path = find_dotenv(usecwd=True)
+            raw = dotenv_values(dotenv_path) if dotenv_path else {}
     except Exception as exc:
         if env_file is not None:
             raise ConfigurationError(
@@ -560,6 +586,27 @@ def _lookup_profile_raw_value(
     return None
 
 
+def _parse_oidc_leeway_str(raw: str | None, *, profile_name: str) -> float | None:
+    """Parse and validate a non-negative finite float from ``IMEDNET_OIDC_LEEWAY``."""
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        raise ConfigurationError(
+            f"Profile {profile_name!r} env_file 'IMEDNET_OIDC_LEEWAY' must be a number"
+        ) from None
+    if not math.isfinite(value):
+        raise ConfigurationError(
+            f"Profile {profile_name!r} env_file 'IMEDNET_OIDC_LEEWAY' must be a finite number"
+        )
+    if value < 0:
+        raise ConfigurationError(
+            f"Profile {profile_name!r} env_file 'IMEDNET_OIDC_LEEWAY' must be non-negative"
+        )
+    return value
+
+
 def _resolve_oidc_verification(
     profile: ProfileSpec,
     *,
@@ -601,9 +648,30 @@ def _resolve_oidc_verification(
             allow_ambient_env=False,
         )
 
+    oidc_leeway: float | None = (
+        _clean_optional_float(
+            {"oidc_leeway": profile.oidc_leeway},
+            "oidc_leeway",
+            context=f"Profile {profile.name!r}",
+            allow_zero=True,
+        )
+        if profile.oidc_leeway is not None
+        else _parse_oidc_leeway_str(
+            env_file_values.get("IMEDNET_OIDC_LEEWAY"),
+            profile_name=profile.name,
+        )
+    )
+
     if any(
         value is not None
-        for value in (oidc_issuer, oidc_audience, oidc_jwks_url, oidc_public_key, oidc_algorithms)
+        for value in (
+            oidc_issuer,
+            oidc_audience,
+            oidc_jwks_url,
+            oidc_public_key,
+            oidc_algorithms,
+            oidc_leeway,
+        )
     ):
         return OIDCVerificationConfig(
             issuer=oidc_issuer,
@@ -611,6 +679,7 @@ def _resolve_oidc_verification(
             jwks_url=oidc_jwks_url,
             public_key=oidc_public_key,
             algorithms=oidc_algorithms,
+            leeway=oidc_leeway if oidc_leeway is not None else 0.0,
         )
     return None
 
@@ -667,12 +736,12 @@ def _resolve_persistent_store_profile(
 
     Named profiles always scope strictly to ``profile.name`` (never falling back
     to the unscoped ``default`` slot). Only the synthetic unscoped ``default``
-    profile without a ``config.toml`` entry maps to ``None``.
+    profile without a ``config.toml`` or ``profiles.toml`` entry maps to ``None``.
     """
     if (
         profile.name == DEFAULT_PROFILE_NAME
         and config_profile is None
-        and profile.config_source_path is None
+        and not profile.is_explicit_profile
     ):
         return None
     return profile.name
@@ -705,9 +774,9 @@ def _resolve_profile_credentials(
         if any(tier_creds):
             return tier_creds
 
-    # Tier 2: profile env_file -> os.environ -> CWD .env (strictly isolated per source)
+    # Tier 2: profile env_file -> os.environ (strictly isolated per source)
     env_tiers: tuple[Mapping[str, str], ...] = (
-        (env_file_values, os.environ) if profile.env_file else (os.environ, fallback_dotenv)
+        (env_file_values, os.environ) if profile.env_file else (os.environ,)
     )
     for mapping in env_tiers:
         tier_creds = _lookup_mapping_credentials(
@@ -736,12 +805,27 @@ def _resolve_profile_credentials(
     persistent_store = _resolve_persistent_store(profile=store_profile)
     if persistent_store is not None:
         stored = _read_credential_source(persistent_store)
-        return _filter_credentials_for_auth_mode(
+        tier_creds = _filter_credentials_for_auth_mode(
             stored.api_key,
             stored.security_key,
             stored.oidc_token,
             auth_mode=profile.auth_mode,
         )
+        if any(tier_creds):
+            return tier_creds
+
+    # Tier 5: CWD .env fallback (synthetic unscoped default profile only)
+    if store_profile is None and fallback_dotenv:
+        tier_creds = _lookup_mapping_credentials(
+            fallback_dotenv,
+            api_key_var=api_key_var,
+            security_key_var=security_key_var,
+            oidc_var=oidc_var,
+            auth_mode=profile.auth_mode,
+        )
+        if any(tier_creds):
+            return tier_creds
+
     return None, None, None
 
 
@@ -788,6 +872,7 @@ def resolve_profile_config(
         )
         return sim_config
 
+    store_profile = _resolve_persistent_store_profile(profile, config_profile=config_profile)
     env_file_values: dict[str, str] = {}
     fallback_dotenv: dict[str, str] = {}
     if profile.env_file:
@@ -797,7 +882,7 @@ def resolve_profile_config(
                 f"Profile {profile.name!r} env_file does not exist: '{env_path}'"
             )
         env_file_values = _read_dotenv_file(env_path)
-    else:
+    elif store_profile is None:
         fallback_dotenv = _read_dotenv_file(None)
 
     api_key, security_key, oidc_token = _resolve_profile_credentials(
