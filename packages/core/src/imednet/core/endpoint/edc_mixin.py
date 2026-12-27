@@ -27,6 +27,7 @@ def _inject_study_key(
     filters: dict[str, Any],
     *,
     default_study_key: str | None = None,
+    profile: str | None = None,
 ) -> dict[str, Any]:
     """Inject the default study key from context into filters if absent."""
     if "studyKey" not in filters:
@@ -36,6 +37,7 @@ def _inject_study_key(
             allow_missing=True,
             validate=False,
             default_study_key=default_study_key,
+            profile=profile,
         )
         if study_key:
             filters["studyKey"] = study_key
@@ -84,6 +86,7 @@ class _EdcEndpointBase:
         return _inject_study_key(
             filters,
             default_study_key=getattr(self, "_default_study_key", None),
+            profile=getattr(self, "_profile", None),
         )
 
 
@@ -123,6 +126,7 @@ class EdcSyncListEndpoint(_EdcEndpointBase, SyncListEndpoint[T]):
                 allow_missing=True,
                 validate=False,
                 default_study_key=getattr(self, "_default_study_key", None),
+                profile=getattr(self, "_profile", None),
             )
             items = list(self.list(study_key=study_key, **filters))
             return _models_to_dataframe(
@@ -169,6 +173,7 @@ class EdcAsyncListEndpoint(_EdcEndpointBase, AsyncListEndpoint[T]):
                 allow_missing=True,
                 validate=False,
                 default_study_key=getattr(self, "_default_study_key", None),
+                profile=getattr(self, "_profile", None),
             )
             items = [item async for item in self.list(study_key=study_key, **filters)]
             return _models_to_dataframe(

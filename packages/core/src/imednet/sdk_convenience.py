@@ -397,15 +397,20 @@ def _resolve_sdk_study_key(target: Any, study_key: str | None) -> str:
     """Resolve ``study_key`` using explicit arg, context, target default_study_key, or env."""
     from imednet.core.context import _safe_context_attr
 
+    cfg = _safe_context_attr(target, "config")
     default_sk = _safe_context_attr(target, "_default_study_key")
     if not isinstance(default_sk, str):
-        cfg = _safe_context_attr(target, "config")
         cfg_sk = _safe_context_attr(cfg, "default_study_key")
         default_sk = cfg_sk if isinstance(cfg_sk, str) else None
+    profile = _safe_context_attr(target, "_profile")
+    if not isinstance(profile, str):
+        cfg_profile = _safe_context_attr(cfg, "profile")
+        profile = cfg_profile if isinstance(cfg_profile, str) else None
     return resolve_study_key(
         study_key,
         requires_study_key=True,
         default_study_key=default_sk,
+        profile=profile,
     )
 
 

@@ -100,6 +100,7 @@ class JobsOperationDef:
             study_key,
             requires_study_key=True,
             default_study_key=getattr(self, "_default_study_key", None),
+            profile=getattr(self, "_profile", None),
         )
         self._validate_study_key(resolved_study_key)  # type: ignore
         validate_path_segment(bound_item_id, name="batch_id")
@@ -222,6 +223,7 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
             study_key,
             requires_study_key=True,
             default_study_key=getattr(self, "_default_study_key", None),
+            profile=getattr(self, "_profile", None),
         )
         self._validate_study_key(resolved_study_key)
         validate_path_segment(bound_batch_id, name="batch_id")
@@ -278,6 +280,7 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
             study_key,
             requires_study_key=True,
             default_study_key=getattr(self, "_default_study_key", None),
+            profile=getattr(self, "_profile", None),
         )
         self._validate_study_key(resolved_study_key)
         for batch_id in bound_batch_ids:
@@ -386,6 +389,7 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
             study_key,
             requires_study_key=True,
             default_study_key=getattr(self, "_default_study_key", None),
+            profile=getattr(self, "_profile", None),
         )
         self._validate_study_key(resolved_study_key)
         validate_path_segment(bound_batch_id, name="batch_id")
@@ -445,6 +449,7 @@ class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # ty
             study_key,
             requires_study_key=True,
             default_study_key=getattr(self, "_default_study_key", None),
+            profile=getattr(self, "_profile", None),
         )
         self._validate_study_key(resolved_study_key)
         for batch_id in bound_batch_ids:

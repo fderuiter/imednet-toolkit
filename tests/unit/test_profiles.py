@@ -834,3 +834,66 @@ async def test_nested_unprofiled_sdk_shadows_outer_profile_and_restores_on_exit(
         assert get_profile_context() == "prod"
 
     assert get_profile_context() is None
+
+
+@pytest.mark.asyncio
+async def test_sdk_named_profile_and_profile_context_ignore_dotenv_study_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """ImednetSDK/AsyncImednetSDK(profile=...) and profile_context never read .env IMEDNET_STUDY_KEY."""
+    from imednet.config import dotenv_fallback_context
+    from imednet.core.context import profile_context, resolve_study_key, study_context
+
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            base_url="https://edc.prod.imednetapi.com",
+            simulation_mode=True,
+        ),
+        activate=False,
+        path=cfg_path,
+    )
+
+    with dotenv_fallback_context({"IMEDNET_STUDY_KEY": "DEV-DOTENV-STUDY"}):
+        # 1. Direct sync SDK endpoint call with named profile raises ConfigurationError
+        sync_sdk = ImednetSDK(profile="prod")
+        try:
+            assert sync_sdk.config.profile == "prod"
+            assert sync_sdk.config.default_study_key is None
+            assert getattr(sync_sdk.subjects, "_profile", None) == "prod"
+            with pytest.raises(ConfigurationError, match="No study key provided"):
+                sync_sdk.subjects.list()
+
+            # Explicit study_key, study_context, and shell env still work
+            assert isinstance(list(sync_sdk.subjects.list(study_key="EXPLICIT-STUDY")), list)
+            with study_context("CTX-STUDY"):
+                assert isinstance(list(sync_sdk.subjects.list()), list)
+            monkeypatch.setenv("IMEDNET_STUDY_KEY", "SHELL-STUDY")
+            assert isinstance(list(sync_sdk.subjects.list()), list)
+            monkeypatch.delenv("IMEDNET_STUDY_KEY", raising=False)
+        finally:
+            sync_sdk.close()
+
+        # 2. Direct async SDK endpoint call with named profile raises ConfigurationError
+        async_sdk = AsyncImednetSDK(profile="prod")
+        try:
+            assert async_sdk.config.profile == "prod"
+            assert async_sdk.config.default_study_key is None
+            assert getattr(async_sdk.subjects, "_profile", None) == "prod"
+            with pytest.raises(ConfigurationError, match="No study key provided"):
+                await async_sdk.subjects.list()
+        finally:
+            await async_sdk.aclose()
+
+        # 3. Direct core.context.resolve_study_key inside profile_context raises ConfigurationError
+        with profile_context("prod"):
+            with pytest.raises(ConfigurationError, match="No study key provided"):
+                resolve_study_key(None, requires_study_key=True)
+            with study_context("CTX-STUDY"):
+                assert resolve_study_key(None, requires_study_key=True) == "CTX-STUDY"
+
+        # 4. Unprofiled mode preserves .env IMEDNET_STUDY_KEY fallback
+        assert resolve_study_key(None, requires_study_key=True) == "DEV-DOTENV-STUDY"

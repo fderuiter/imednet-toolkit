@@ -62,6 +62,7 @@ class EndpointABC(ABC, ClientProvider, Generic[T]):
             study_key,
             requires_study_key=self.requires_study_key,
             default_study_key=getattr(self, "_default_study_key", None),
+            profile=getattr(self, "_profile", None),
         )
 
     @staticmethod

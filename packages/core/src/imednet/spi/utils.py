@@ -43,7 +43,10 @@ if TYPE_CHECKING:
         normalize_phi_keys_snapshot,
         stamp_tabular_batch,
     )
-    from imednet.profiles import resolve_ambient_profile_config
+    from imednet.profiles import (
+        resolve_ambient_profile_config,
+        resolve_profile_aware_study_key,
+    )
     from imednet.utils.async_bridge import (
         SyncToAsyncFacadeAdapter,
         call_async_facade_method,
@@ -359,6 +362,10 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "imednet.profiles",
         "resolve_ambient_profile_config",
     ),
+    "resolve_profile_aware_study_key": (
+        "imednet.profiles",
+        "resolve_profile_aware_study_key",
+    ),
     "resolve_async_sdk_result_fetcher": (
         "imednet.utils.job_poller",
         "resolve_async_sdk_result_fetcher",
@@ -546,6 +553,7 @@ __all__ = [
     "resolve_cli_phi_fields",
     "resolve_endpoint_list_callable",
     "resolve_enrichment_pipeline",
+    "resolve_profile_aware_study_key",
     "resolve_sdk_base_url",
     "resolve_sdk_result_fetcher",
     "resolve_study_configuration",

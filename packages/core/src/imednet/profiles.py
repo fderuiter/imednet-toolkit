@@ -15,7 +15,7 @@ import stat
 import tempfile
 import tomllib
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,9 @@ __all__ = [
     "default_config_path",
     "load_config_registry",
     "remove_profile",
+    "resolve_active_profile_scope",
     "resolve_ambient_profile_config",
+    "resolve_profile_aware_study_key",
     "save_config_registry",
     "set_active_profile",
     "set_active_study",
@@ -442,6 +444,101 @@ def resolve_ambient_profile_config(
             return registry.active_profile, spec.base_url
 
     return None, None
+
+
+def _normalize_study_token(value: Any) -> str | None:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return None
+
+
+def resolve_active_profile_scope(
+    profile: str | None = None,
+    *,
+    registry: ConfigRegistry | None = None,
+    config_file: Path | str | None = None,
+    load_registry: bool = False,
+) -> tuple[str | None, ConfigRegistry | None]:
+    """Resolve the active profile scope and optional ``ConfigRegistry``.
+
+    Precedence:
+    1. Explicit *profile* argument.
+    2. Active ``profile_context`` (:func:`imednet.core.context.get_profile_context`).
+    3. Shell ``IMEDNET_PROFILE`` environment variable.
+    4. ``config.toml`` ``active_profile``.
+    """
+    from imednet.core.context import get_profile_context
+
+    active_profile = (
+        _normalize_study_token(profile)
+        or _normalize_study_token(get_profile_context())
+        or _normalize_study_token(os.environ.get(PROFILE_ENV))
+    )
+
+    resolved_registry = registry
+    if resolved_registry is None and (active_profile is None or load_registry):
+        target = (
+            Path(config_file).expanduser() if config_file is not None else default_config_path()
+        )
+        if target.exists():
+            try:
+                resolved_registry = load_config_registry(target)
+            except (ConfigurationError, OSError):
+                resolved_registry = None
+
+    if active_profile is None and resolved_registry is not None:
+        active_profile = _normalize_study_token(resolved_registry.active_profile)
+
+    return active_profile, resolved_registry
+
+
+def resolve_profile_aware_study_key(
+    *,
+    profile: str | None = None,
+    include_registry: bool = True,
+    registry: ConfigRegistry | None = None,
+    dotenv_values: Mapping[str, str] | None = None,
+    session_lookup: Callable[[str | None], str | None] | None = None,
+) -> str | None:
+    """Resolve fallback study key using explicit profiled vs. unprofiled rules.
+
+    Two explicit fallback modes are enforced:
+
+    - **Profiled mode** (explicit ``profile``, ``profile_context``, ``IMEDNET_PROFILE``,
+      or ``config.toml`` ``active_profile``): consults only the active profile's
+      ``config.toml`` ``study_key`` and profile-scoped ``session_lookup(active_profile)``.
+      Never reads ``.env`` values, top-level ``active_study``, or another profile's session.
+    - **Unprofiled mode** (none of the above set): consults top-level ``active_study``,
+      unprofiled ``session_lookup(None)``, and local ``.env`` ``IMEDNET_STUDY_KEY``.
+    """
+    active_profile, resolved_registry = resolve_active_profile_scope(
+        profile=profile,
+        registry=registry,
+        load_registry=include_registry,
+    )
+
+    toml_study = (
+        _normalize_study_token(resolved_registry.resolve_study_key(active_profile))
+        if include_registry and resolved_registry is not None
+        else None
+    )
+    if toml_study is not None:
+        return toml_study
+
+    if session_lookup is not None:
+        session_study = _normalize_study_token(session_lookup(active_profile))
+        if session_study is not None:
+            return session_study
+
+    if active_profile is not None:
+        return None
+
+    if dotenv_values is None:
+        from imednet.config import get_dotenv_context
+
+        dotenv_values = get_dotenv_context()
+    return _normalize_study_token(dotenv_values.get("IMEDNET_STUDY_KEY"))
 
 
 def _format_toml_key(key: str) -> str:

@@ -19,7 +19,12 @@ from imednet.auth.credentials import Credentials, CredentialSource
 from imednet.errors.base import DiagnosticContext
 from imednet.errors.hints import resolve_config_recovery_hint
 from imednet.errors.validation import ConfigurationError
-from imednet.profiles import PROFILE_ENV, ProfileConfig, load_config_registry
+from imednet.profiles import (
+    PROFILE_ENV,
+    ProfileConfig,
+    load_config_registry,
+    resolve_profile_aware_study_key,
+)
 from imednet.utils.validators import parse_bool
 
 __all__ = [
@@ -642,13 +647,15 @@ def load_config(
         raw_policy = dotenv_values.get("IMEDNET_RESULT_RESOLUTION_POLICY")
     resolved_result_policy = parse_result_resolution_policy(raw_policy)
 
-    resolved_study_key = _normalize_optional_str(default_study_key)
-    if resolved_study_key is None:
-        resolved_study_key = _normalize_optional_str(os.getenv("IMEDNET_STUDY_KEY"))
-    if resolved_study_key is None:
-        resolved_study_key = registry.resolve_study_key(resolved_profile_name)
-    if resolved_study_key is None:
-        resolved_study_key = _normalize_optional_str(dotenv_values.get("IMEDNET_STUDY_KEY"))
+    resolved_study_key = (
+        _normalize_optional_str(default_study_key)
+        or _normalize_optional_str(os.getenv("IMEDNET_STUDY_KEY"))
+        or resolve_profile_aware_study_key(
+            profile=resolved_profile_name,
+            registry=registry,
+            dotenv_values=dotenv_values,
+        )
+    )
 
     api_key, security_key, base_url, oidc_token = _finalize_credentials(
         api_key,

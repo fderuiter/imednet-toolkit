@@ -372,47 +372,31 @@ def _is_blank_arg(val: str | None) -> bool:
     return val is None or not str(val).strip()
 
 
-def _get_env_study_key() -> str | None:
-    raw = os.environ.get(STUDY_KEY_ENV)
-    if raw is None:
-        return None
-    stripped = raw.strip()
-    return stripped or None
-
-
 def _resolve_fallback_study_key(args: argparse.Namespace) -> str | None:
-    """Resolve fallback study key: _active_study -> shell IMEDNET_STUDY_KEY -> config.toml -> SessionStateStore -> .env."""
-    from imednet.config import get_dotenv_context
+    """Resolve fallback study key via the shared profile-aware resolver."""
     from imednet.core.context import get_study_context
-    from imednet.profiles import PROFILE_ENV as CORE_PROFILE_ENV
-    from imednet.profiles import load_config_registry
+    from imednet.profiles import resolve_profile_aware_study_key
+
+    from .profiles import SessionStateStore
 
     ctx_study = get_study_context()
     if ctx_study:
         return ctx_study
 
-    env_study = _get_env_study_key()
-    if env_study is not None:
+    env_study = (os.environ.get(STUDY_KEY_ENV) or "").strip()
+    if env_study:
         return env_study
 
-    raw_profile = getattr(args, "profile", None) or os.environ.get(CORE_PROFILE_ENV)
-    profile_name = str(raw_profile).strip() if raw_profile and str(raw_profile).strip() else None
-
-    try:
-        toml_study = load_config_registry().resolve_study_key(profile_name)
-    except Exception:
-        toml_study = None
-    if toml_study is not None:
-        return toml_study
-
-    from .profiles import SessionStateStore
-
-    session_study = SessionStateStore().resolve_study_key(profile_name)
-    if session_study is not None:
-        return session_study
-
-    dotenv_study = get_dotenv_context().get(STUDY_KEY_ENV, "").strip()
-    return dotenv_study or None
+    raw_profile = getattr(args, "profile", None)
+    profile_arg = str(raw_profile).strip() if raw_profile and str(raw_profile).strip() else None
+    session_store = SessionStateStore()
+    return resolve_profile_aware_study_key(
+        profile=profile_arg,
+        session_lookup=lambda active_profile: session_store.resolve_study_key(
+            active_profile,
+            allow_active_fallback=active_profile is None,
+        ),
+    )
 
 
 def add_study_key_args(

@@ -880,9 +880,19 @@ class SessionState:
     study_by_profile: dict[str, str] = field(default_factory=dict)
     batches_by_profile: dict[str, dict[str, list[str]]] = field(default_factory=dict)
 
-    def study_for(self, profile_name: str | None) -> str | None:
+    def study_for(
+        self,
+        profile_name: str | None,
+        *,
+        allow_active_fallback: bool = True,
+    ) -> str | None:
         """Return the persisted ``study_key`` for *profile_name*, or ``None``."""
-        key = (profile_name or self.active_profile or DEFAULT_PROFILE_NAME).strip()
+        if isinstance(profile_name, str) and profile_name.strip():
+            key = profile_name.strip()
+        elif allow_active_fallback:
+            key = (self.active_profile or DEFAULT_PROFILE_NAME).strip()
+        else:
+            return None
         val = self.study_by_profile.get(key)
         return val if isinstance(val, str) and val.strip() else None
 
@@ -1080,12 +1090,17 @@ class SessionStateStore:
         self.save(state)
         return state
 
-    def resolve_study_key(self, profile_name: str | None = None) -> str | None:
+    def resolve_study_key(
+        self,
+        profile_name: str | None = None,
+        *,
+        allow_active_fallback: bool = True,
+    ) -> str | None:
         """Return persisted ``study_key`` for *profile_name* (or active profile), if present."""
         if not self.path.exists():
             return None
         state = self.load()
-        return state.study_for(profile_name)
+        return state.study_for(profile_name, allow_active_fallback=allow_active_fallback)
 
 
 def load_session_state(path: Path | None = None) -> SessionState:
