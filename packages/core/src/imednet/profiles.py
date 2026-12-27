@@ -31,6 +31,7 @@ __all__ = [
     "default_config_path",
     "load_config_registry",
     "remove_profile",
+    "resolve_ambient_profile_config",
     "save_config_registry",
     "set_active_profile",
     "set_active_study",
@@ -406,6 +407,41 @@ def load_config_registry(path: Path | str | None = None) -> ConfigRegistry:
         profiles=profiles,
         source_path=target,
     )
+
+
+def resolve_ambient_profile_config(
+    profile: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Read-only lookup of ``(profile_name, base_url)`` from env and ``config.toml``.
+
+    Checks *profile*, then ``IMEDNET_PROFILE``, then ``config.toml`` ``active_profile``
+    without creating directories or requiring SDK credentials. Returns ``(None, None)``
+    when no profile is selected and ``config.toml`` does not exist.
+    """
+    requested = (
+        profile.strip()
+        if isinstance(profile, str) and profile.strip()
+        else (os.environ.get(PROFILE_ENV, "").strip() or None)
+    )
+    target = default_config_path()
+    if not target.exists():
+        return requested, None
+
+    try:
+        registry = load_config_registry(target)
+    except ConfigurationError:
+        return requested, None
+
+    if requested is not None:
+        spec = registry.get(requested)
+        return requested, (spec.base_url if spec is not None else None)
+
+    if registry.active_profile:
+        spec = registry.get(registry.active_profile)
+        if spec is not None:
+            return registry.active_profile, spec.base_url
+
+    return None, None
 
 
 def _format_toml_key(key: str) -> str:

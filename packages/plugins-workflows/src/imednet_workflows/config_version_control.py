@@ -38,6 +38,7 @@ from imednet.spi.utils import (
     get_profile_context,
     get_security_key_context,
     get_study_context,
+    resolve_ambient_profile_config,
     sdk_governance_context,
     sqlite_connection,
     validate_partition_key,
@@ -181,6 +182,22 @@ def _parse_legacy_encryption_keys(raw_value: str | None) -> list[str]:
     if not raw_value:
         return []
     return [part.strip() for part in re.split(r"[,\r\n]+", raw_value) if part.strip()]
+
+
+def _keyring_base_dir(raw_db_path: Path, profile: str | None = None) -> Path:
+    """Return the base directory holding the local key-ring file, scoped by *profile* when set."""
+    validated_profile = validate_profile_name(profile)
+    root_dir = raw_db_path.parent
+    if validated_profile is None:
+        return root_dir
+    resolved_root = root_dir.resolve()
+    profile_dir = root_dir / "profiles" / validated_profile
+    resolved_profile = profile_dir.resolve()
+    if resolved_profile == resolved_root or not resolved_profile.is_relative_to(resolved_root):
+        raise PathTraversalValidationError(
+            f"Resolved profile directory {resolved_profile} escapes base directory {resolved_root}"
+        )
+    return profile_dir
 
 
 def _keyring_path_for_base_dir(base_dir: Path) -> Path:
@@ -503,7 +520,11 @@ def _has_explicit_origin_context() -> bool:
     return bool(env_url is not None and env_url.strip())
 
 
-def _resolve_effective_base_url(pinned_base_url: str | None = None) -> tuple[str, bool]:
+def _resolve_effective_base_url(
+    pinned_base_url: str | None = None,
+    *,
+    profile: str | None = None,
+) -> tuple[str, bool]:
     """Return ``(effective_base_url, allow_localhost_fallback)`` for origin path resolution."""
     default_host = _sanitize_base_url_for_path(DEFAULT_BASE_URL)
     if pinned_base_url is not None:
@@ -518,6 +539,11 @@ def _resolve_effective_base_url(pinned_base_url: str | None = None) -> tuple[str
     env_url = os.environ.get("IMEDNET_BASE_URL")
     if env_url is not None and env_url.strip():
         return (env_url, _sanitize_base_url_for_path(env_url) == default_host)
+
+    _, configured_base_url = resolve_ambient_profile_config(profile)
+    if configured_base_url is not None and configured_base_url.strip():
+        cleaned = configured_base_url.strip()
+        return (cleaned, _sanitize_base_url_for_path(cleaned) == default_host)
 
     return (DEFAULT_BASE_URL, True)
 
@@ -535,7 +561,9 @@ def _get_origin_layout(
 
     validated_profile = validate_profile_name(profile)
     base_url = (
-        base_url_override if base_url_override is not None else _resolve_effective_base_url()[0]
+        base_url_override
+        if base_url_override is not None
+        else _resolve_effective_base_url(profile=validated_profile)[0]
     )
     cache_key = (os.fspath(base_db_path), base_url, validated_profile)
     cached = _bounded_cache_get(_ORIGIN_LAYOUT_CACHE, cache_key)
@@ -709,7 +737,12 @@ class ConfigVersionStore:
             elif env_url is not None and env_url.strip():
                 self._pinned_base_url = env_url
             else:
-                self._pinned_base_url = None
+                _, configured_base_url = resolve_ambient_profile_config(self._profile)
+                self._pinned_base_url = (
+                    configured_base_url.strip()
+                    if configured_base_url is not None and configured_base_url.strip()
+                    else None
+                )
         self._ensure_schema_initialized(self.db_path)
 
     @property
@@ -730,7 +763,9 @@ class ConfigVersionStore:
     @property
     def keyring_path(self) -> Path:
         """Return the dedicated local key-ring file path stored alongside the store base directory."""
-        return _keyring_path_for_base_dir(self._original_db_path.parent)
+        return _keyring_path_for_base_dir(
+            _keyring_base_dir(self._original_db_path, getattr(self, "_profile", None))
+        )
 
     def rotate_encryption_key(self) -> int:
         """Generate a new Fernet key and prepend it to the local key-ring file.
@@ -741,8 +776,12 @@ class ConfigVersionStore:
         Returns:
             Total number of keys present in the local key-ring file after rotation.
         """
+        profile = getattr(self, "_profile", None)
+        base_dir = _keyring_base_dir(self._original_db_path, profile)
+        if profile is not None:
+            ensure_secure_directory(base_dir, harden_existing_leaf=True)
         with self._lock:
-            _path, key_count = _rotate_keyring_file(self._original_db_path.parent)
+            _path, key_count = _rotate_keyring_file(base_dir)
         return key_count
 
     @staticmethod
@@ -753,7 +792,7 @@ class ConfigVersionStore:
         profile: str | None = None,
     ) -> Path:
         """Compute host- and profile-scoped dynamic DB path without creating dirs."""
-        effective_url, _ = _resolve_effective_base_url(pinned_base_url)
+        effective_url, _ = _resolve_effective_base_url(pinned_base_url, profile=profile)
         return _get_origin_layout(
             base_db_path,
             base_url_override=effective_url,
@@ -875,6 +914,7 @@ class ConfigVersionStore:
         study_key: str,
         *,
         raw_db_path: Path | None = None,
+        profile: str | None = None,
     ) -> StudyConfiguration | None:
         """Read and verify the latest committed StudyConfiguration for *study_key* from *candidate_path*."""
         validate_partition_key(study_key)
@@ -897,7 +937,7 @@ class ConfigVersionStore:
             return None
 
         resolved_raw_db_path = raw_db_path if raw_db_path is not None else _get_raw_db_path()
-        base_dir = resolved_raw_db_path.parent
+        base_dir = _keyring_base_dir(resolved_raw_db_path, profile)
         try:
             decryption_keys = _resolve_decryption_keys(base_dir)
             keyring_digest = _keyring_digest(decryption_keys)
@@ -939,7 +979,7 @@ class ConfigVersionStore:
                 ).fetchone()
         if row is None:
             return None
-        if raw_db_path is None or resolved_raw_db_path == _get_raw_db_path():
+        if profile is None and (raw_db_path is None or resolved_raw_db_path == _get_raw_db_path()):
             decrypted_data = _decrypt_payload(row["config_data"])
         else:
             decrypted_data = _decrypt_payload(row["config_data"], base_dir=base_dir)
@@ -1050,7 +1090,10 @@ class ConfigVersionStore:
             return cfg if isinstance(cfg, StudyConfiguration) else None
 
         raw_db_path = _get_raw_db_path()
-        effective_url, allow_localhost_fallback = _resolve_effective_base_url(base_url)
+        effective_url, allow_localhost_fallback = _resolve_effective_base_url(
+            base_url,
+            profile=effective_profile,
+        )
         if effective_profile is not None:
             allow_localhost_fallback = False
         layout = _get_origin_layout(
@@ -1071,6 +1114,7 @@ class ConfigVersionStore:
                     layout.canonical_db_path,
                     study_key,
                     raw_db_path=raw_db_path,
+                    profile=effective_profile,
                 )
                 if resolved is not None:
                     return resolved
@@ -1112,6 +1156,7 @@ class ConfigVersionStore:
                         cand_layout.canonical_db_path,
                         study_key,
                         raw_db_path=raw_db_path,
+                        profile=effective_profile,
                     )
                     if resolved is not None:
                         matched_candidates.append((cand_layout.canonical_db_path, resolved))
@@ -1184,6 +1229,8 @@ class ConfigVersionStore:
             _get_write_generation(),
             os.environ.get("IMEDNET_CONFIG_DB_PATH") or "",
             os.environ.get("IMEDNET_BASE_URL") or "",
+            os.environ.get("IMEDNET_PROFILE") or "",
+            os.environ.get("IMEDNET_CONFIG_FILE") or "",
             get_base_url_context(),
             get_study_context(),
             get_profile_context(),
@@ -1215,7 +1262,9 @@ class ConfigVersionStore:
         try:
             effective_profile = resolve_effective_profile(profile)
             raw_db_path = _get_raw_db_path()
-            effective_url, allow_localhost_fallback = _resolve_effective_base_url()
+            effective_url, allow_localhost_fallback = _resolve_effective_base_url(
+                profile=effective_profile,
+            )
             if effective_profile is not None:
                 allow_localhost_fallback = False
             layout = _get_origin_layout(
@@ -1508,9 +1557,13 @@ class ConfigVersionStore:
 
         with sdk_governance_context(sdk):
             # Secure the payload using the active key ring before writing to SQLite
+            profile = getattr(self, "_profile", None)
+            keyring_dir = _keyring_base_dir(self._original_db_path, profile)
+            if profile is not None:
+                ensure_secure_directory(keyring_dir, harden_existing_leaf=True)
             encrypted_config_json = _encrypt_payload(
                 config_json,
-                base_dir=self._original_db_path.parent,
+                base_dir=keyring_dir,
             )
 
             with self._lock, self._connection() as conn:
@@ -1775,8 +1828,9 @@ class ConfigVersionStore:
         fallback_key: str | None = None,
     ) -> str:
         """Decrypt a stored payload using this store's base directory for local key-ring lookup."""
-        base_dir = self._original_db_path.parent
-        if base_dir == _get_raw_db_path().parent:
+        profile = getattr(self, "_profile", None)
+        base_dir = _keyring_base_dir(self._original_db_path, profile)
+        if profile is None and base_dir == _get_raw_db_path().parent:
             return _decrypt_payload(encrypted_payload, fallback_key=fallback_key)
         return _decrypt_payload(encrypted_payload, fallback_key=fallback_key, base_dir=base_dir)
 
