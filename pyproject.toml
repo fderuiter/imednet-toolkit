@@ -16,7 +16,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "ruff==0.15.22",
+    "ruff==0.17.8",
     "typos==1.53.0",
     "pyyaml>=6.0.3,<7.0.0",
     "types-PyYAML>=6.0.12,<7.0.0",
