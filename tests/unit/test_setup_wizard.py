@@ -591,3 +591,595 @@ exit 0
     assert "hatch run docs" in output
     assert "hatch run lint:audit" in output
     assert "uv run --with pip-audit pip-audit -s osv" not in output
+
+
+def _clean_wizard_env(tmp_path: Path, fake_bin: Path, env_file: Path) -> dict[str, str]:
+    """Return an isolated environment for PTY runs of setup-imednet-env.sh."""
+    env = dict(os.environ)
+    for var in (
+        "IMEDNET_NON_INTERACTIVE",
+        "IMEDNET_BASE_URL",
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+        "IMEDNET_STUDY_KEY",
+        "IMEDNET_SIMULATION_MODE",
+        "IMEDNET_VAULT_PASSPHRASE",
+        "IMEDNET_VAULT_KEY",
+    ):
+        env.pop(var, None)
+    env["TERM"] = "xterm-256color"
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '/usr/bin:/bin')}"
+    env["ENV_FILE"] = str(env_file)
+    return env
+
+
+def _advance_wizard_stages_1_to_3(master_fd: int) -> str:
+    """Advance setup-imednet-env.sh through Banner and Stages 1-3 (skipping uv sync)."""
+    output = _read_pty_until(master_fd, "Ready to start?", timeout=15.0)
+    os.write(master_fd, b"\n")
+
+    output = _read_pty_until(
+        master_fd,
+        "Press Enter to proceed to encoding configuration...",
+        timeout=15.0,
+        buf=output,
+    )
+    os.write(master_fd, b"\n")
+
+    output = _read_pty_until(
+        master_fd,
+        "Press Enter to proceed to workspace dependency sync...",
+        timeout=15.0,
+        buf=output,
+    )
+    os.write(master_fd, b"\n")
+
+    output = _read_pty_until(
+        master_fd,
+        "Run 'uv sync --locked --all-packages --all-extras' now?",
+        timeout=15.0,
+        buf=output,
+    )
+    os.write(master_fd, b"n\n")
+
+    output = _read_pty_until(
+        master_fd,
+        "Press Enter to proceed to EDC credentials configuration...",
+        timeout=15.0,
+        buf=output,
+    )
+    os.write(master_fd, b"\n")
+    return output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pty is not available on Windows")
+def test_setup_wizard_secure_auth_login_and_named_profile_in_pty(tmp_path: Path) -> None:
+    """Live mode defaults to imednet auth login + named profile and cleans stale .env keys."""
+    wizard_path = _get_setup_wizard_path()
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                "IMEDNET_API_KEY=stale-api-val",  # pragma: allowlist secret
+                "IMEDNET_SECURITY_KEY=stale-sec-val",  # pragma: allowlist secret
+                "IMEDNET_OIDC_TOKEN=stale-oidc-val",  # pragma: allowlist secret
+                "IMEDNET_BASE_URL=https://stale.example.com",
+                "IMEDNET_STUDY_KEY=STALE-STUDY",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    call_log = tmp_path / "imednet_calls.log"
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "python3").symlink_to(sys.executable)
+    _make_executable_shim(
+        fake_bin,
+        "uv",
+        f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "--version" ]]; then
+  echo "uv 0.0.0-test"
+  exit 0
+fi
+if [[ "${{1:-}}" == "run" && "${{2:-}}" == "imednet" ]]; then
+  shift 2
+  printf '%s\\n' "$*" >> "{call_log}"
+  if [[ "${{1:-}}" == "auth" && "${{2:-}}" == "status" ]]; then
+    echo "Active credential source: keyring (api-key)"
+    echo "Active profile:           uat"
+    echo "Persistent backend:       keyring (configured)"
+  fi
+  exit 0
+fi
+if [[ "${{1:-}}" == "run" && "${{2:-}}" == "python" ]]; then
+  echo "  ✓ Config loaded successfully. Mode: live (https://edc.uat.imednetapi.com) | Simulation: False | Default study: STUDY-UAT"
+  exit 0
+fi
+exit 0
+""",
+    )
+
+    env = _clean_wizard_env(tmp_path, fake_bin, env_file)
+    proc, master_fd = _spawn_wizard_in_pty(wizard_path, env=env, cwd=tmp_path)
+    try:
+        output = _advance_wizard_stages_1_to_3(master_fd)
+
+        output = _read_pty_until(
+            master_fd,
+            "Select authentication mode [1/2/3, default 1]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"1\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enter IMEDNET_BASE_URL [press Enter for default]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"https://edc.uat.imednetapi.com\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Select credential storage [1/2, default 1]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enter default IMEDNET_STUDY_KEY (or press Enter to discover dynamically):",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"STUDY-UAT\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Save these settings as a named profile with 'imednet profile add'?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"y\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enter profile name [press Enter for default]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"uat\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Allow write/mutation operations during tests (IMEDNET_ALLOW_MUTATION=1)?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enable strict schema validation (IMEDNET_STRICT_MODE=1)?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Press Enter to finish setup...",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _drain_pty(master_fd, timeout=10.0, buf=output)
+        assert proc.wait(timeout=10) == 0
+    finally:
+        _cleanup_pty_proc(proc, master_fd)
+
+    calls = call_log.read_text(encoding="utf-8").splitlines()
+    assert "auth login --auth-mode api-key" in calls
+    assert (
+        "profile add uat --base-url https://edc.uat.imednetapi.com --use --study-key STUDY-UAT"
+        in calls
+    )
+    assert "auth status" in calls
+    for call in calls:
+        assert "--api-key" not in call
+        assert "--security-key" not in call
+        assert "--oidc-token" not in call
+
+    env_contents = env_file.read_text(encoding="utf-8")
+    assert "IMEDNET_SIMULATION_MODE=false" in env_contents
+    assert "IMEDNET_API_KEY=" not in env_contents
+    assert "IMEDNET_SECURITY_KEY=" not in env_contents
+    assert "IMEDNET_OIDC_TOKEN=" not in env_contents
+    assert "IMEDNET_BASE_URL=" not in env_contents
+    assert "IMEDNET_STUDY_KEY=" not in env_contents
+
+    assert "Active credential source: keyring (api-key)" in output
+    assert "Active profile:           uat" in output
+    assert "uv run imednet auth status" in output
+    assert "uv run imednet auth login" in output
+    assert "uv run imednet profile list" in output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pty is not available on Windows")
+def test_setup_wizard_auth_login_failure_offers_dotenv_fallback_in_pty(tmp_path: Path) -> None:
+    """When imednet auth login fails, the wizard warns and offers the .env (0600) fallback."""
+    wizard_path = _get_setup_wizard_path()
+    env_file = tmp_path / ".env"
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "python3").symlink_to(sys.executable)
+    _make_executable_shim(
+        fake_bin,
+        "uv",
+        """#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  echo "uv 0.0.0-test"
+  exit 0
+fi
+if [[ "${1:-}" == "run" && "${2:-}" == "imednet" && "${3:-}" == "auth" && "${4:-}" == "login" ]]; then
+  echo "Configuration Error: No persistent credential backend is available." >&2
+  exit 1
+fi
+if [[ "${1:-}" == "run" && "${2:-}" == "python" ]]; then
+  echo "  ✓ Config loaded successfully. Mode: live (https://edc.prod.imednetapi.com) | Simulation: False | Default study: STUDY-FALLBACK"
+  exit 0
+fi
+exit 0
+""",
+    )
+
+    env = _clean_wizard_env(tmp_path, fake_bin, env_file)
+    proc, master_fd = _spawn_wizard_in_pty(wizard_path, env=env, cwd=tmp_path)
+    try:
+        output = _advance_wizard_stages_1_to_3(master_fd)
+
+        output = _read_pty_until(
+            master_fd,
+            "Select authentication mode [1/2/3, default 1]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"1\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enter IMEDNET_BASE_URL [press Enter for default]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Select credential storage [1/2, default 1]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"1\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Fall back to storing credentials in",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"y\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Paste your IMEDNET_API_KEY:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"fallback-api-val\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Paste your IMEDNET_SECURITY_KEY:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"fallback-sec-val\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enter default IMEDNET_STUDY_KEY (or press Enter to discover dynamically):",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"STUDY-FALLBACK\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Save these settings as a named profile with 'imednet profile add'?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Allow write/mutation operations during tests (IMEDNET_ALLOW_MUTATION=1)?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enable strict schema validation (IMEDNET_STRICT_MODE=1)?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Press Enter to finish setup...",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _drain_pty(master_fd, timeout=10.0, buf=output)
+        assert proc.wait(timeout=10) == 0
+    finally:
+        _cleanup_pty_proc(proc, master_fd)
+
+    assert "Could not store credentials via 'imednet auth login'" in output
+    env_contents = env_file.read_text(encoding="utf-8")
+    assert "IMEDNET_BASE_URL=https://edc.prod.imednetapi.com" in env_contents
+    assert "IMEDNET_API_KEY=fallback-api-val" in env_contents  # pragma: allowlist secret
+    assert "IMEDNET_SECURITY_KEY=fallback-sec-val" in env_contents  # pragma: allowlist secret
+    assert "IMEDNET_STUDY_KEY=STUDY-FALLBACK" in env_contents
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pty is not available on Windows")
+def test_setup_wizard_explicit_dotenv_fallback_oidc_in_pty(tmp_path: Path) -> None:
+    """Explicit option 2 stores OIDC token in .env (0600) and skips imednet auth login."""
+    wizard_path = _get_setup_wizard_path()
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "IMEDNET_API_KEY=old-api\nIMEDNET_SECURITY_KEY=old-sec\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    call_log = tmp_path / "imednet_calls.log"
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "python3").symlink_to(sys.executable)
+    _make_executable_shim(
+        fake_bin,
+        "uv",
+        f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "--version" ]]; then
+  echo "uv 0.0.0-test"
+  exit 0
+fi
+if [[ "${{1:-}}" == "run" && "${{2:-}}" == "imednet" ]]; then
+  shift 2
+  printf '%s\\n' "$*" >> "{call_log}"
+  exit 0
+fi
+if [[ "${{1:-}}" == "run" && "${{2:-}}" == "python" ]]; then
+  echo "  ✓ Config loaded successfully. Mode: live (https://edc.prod.imednetapi.com) | Simulation: False | Default study: STUDY-OIDC"
+  exit 0
+fi
+exit 0
+""",
+    )
+
+    env = _clean_wizard_env(tmp_path, fake_bin, env_file)
+    proc, master_fd = _spawn_wizard_in_pty(wizard_path, env=env, cwd=tmp_path)
+    try:
+        output = _advance_wizard_stages_1_to_3(master_fd)
+
+        output = _read_pty_until(
+            master_fd,
+            "Select authentication mode [1/2/3, default 1]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"2\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enter IMEDNET_BASE_URL [press Enter for default]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Select credential storage [1/2, default 1]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"2\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Paste your IMEDNET_OIDC_TOKEN:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"oidc-bearer-val\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enter default IMEDNET_STUDY_KEY (or press Enter to discover dynamically):",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"STUDY-OIDC\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Save these settings as a named profile with 'imednet profile add'?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Allow write/mutation operations during tests (IMEDNET_ALLOW_MUTATION=1)?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enable strict schema validation (IMEDNET_STRICT_MODE=1)?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Press Enter to finish setup...",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _drain_pty(master_fd, timeout=10.0, buf=output)
+        assert proc.wait(timeout=10) == 0
+    finally:
+        _cleanup_pty_proc(proc, master_fd)
+
+    calls = call_log.read_text(encoding="utf-8").splitlines() if call_log.exists() else []
+    assert not any(call.startswith("auth login") for call in calls)
+
+    env_contents = env_file.read_text(encoding="utf-8")
+    assert "IMEDNET_OIDC_TOKEN=oidc-bearer-val" in env_contents  # pragma: allowlist secret
+    assert "IMEDNET_API_KEY=" not in env_contents
+    assert "IMEDNET_SECURITY_KEY=" not in env_contents
+    assert "IMEDNET_STUDY_KEY=STUDY-OIDC" in env_contents
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pty is not available on Windows")
+def test_setup_wizard_stage6_handles_locked_vault_gracefully_in_pty(tmp_path: Path) -> None:
+    """Stage 6 treats a locked encrypted vault reported by auth status as valid verification."""
+    wizard_path = _get_setup_wizard_path()
+    env_file = tmp_path / ".env"
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    (fake_bin / "python3").symlink_to(sys.executable)
+    _make_executable_shim(
+        fake_bin,
+        "uv",
+        """#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  echo "uv 0.0.0-test"
+  exit 0
+fi
+if [[ "${1:-}" == "run" && "${2:-}" == "imednet" && "${3:-}" == "auth" && "${4:-}" == "status" ]]; then
+  echo "Active credential source: none (unconfigured)"
+  echo "Persistent backend:       vault (locked)"
+  echo "Encrypted vault ready:    yes (/tmp/credentials.enc)"
+  exit 0
+fi
+if [[ "${1:-}" == "run" && "${2:-}" == "python" ]]; then
+  echo "ConfigurationError: Encrypted vault is locked" >&2
+  exit 1
+fi
+exit 0
+""",
+    )
+
+    env = _clean_wizard_env(tmp_path, fake_bin, env_file)
+    proc, master_fd = _spawn_wizard_in_pty(wizard_path, env=env, cwd=tmp_path)
+    try:
+        output = _advance_wizard_stages_1_to_3(master_fd)
+
+        output = _read_pty_until(
+            master_fd,
+            "Select authentication mode [1/2/3, default 1]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"2\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enter IMEDNET_BASE_URL [press Enter for default]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Select credential storage [1/2, default 1]:",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"1\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enter default IMEDNET_STUDY_KEY (or press Enter to discover dynamically):",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Save these settings as a named profile with 'imednet profile add'?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Allow write/mutation operations during tests (IMEDNET_ALLOW_MUTATION=1)?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Enable strict schema validation (IMEDNET_STRICT_MODE=1)?",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"n\n")
+
+        output = _read_pty_until(
+            master_fd,
+            "Press Enter to finish setup...",
+            timeout=15.0,
+            buf=output,
+        )
+        os.write(master_fd, b"\n")
+
+        output = _drain_pty(master_fd, timeout=10.0, buf=output)
+        assert proc.wait(timeout=10) == 0
+    finally:
+        _cleanup_pty_proc(proc, master_fd)
+
+    assert "Persistent backend:       vault (locked)" in output
+    assert "Encrypted credential vault is configured (locked)" in output
+    assert "Could not verify SDK config via uv" not in output

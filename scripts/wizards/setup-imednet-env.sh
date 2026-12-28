@@ -411,6 +411,16 @@ say "  3) Offline Simulation Mode (IMEDNET_SIMULATION_MODE=true)"
 ask IMEDNET_AUTH_MODE "Select authentication mode [1/2/3, default 1]:"
 IMEDNET_AUTH_MODE="${IMEDNET_AUTH_MODE:-1}"
 
+_run_imednet() {
+  if command -v uv >/dev/null 2>&1; then
+    uv run imednet "$@"
+  elif command -v imednet >/dev/null 2>&1; then
+    imednet "$@"
+  else
+    return 127
+  fi
+}
+
 _prompt_base_url() {
   say "Specify the base API URL for your iMedNet EDC instance."
   say "Default is production: https://edc.prod.imednetapi.com"
@@ -418,21 +428,17 @@ _prompt_base_url() {
   if [[ -z "$IMEDNET_BASE_URL" ]]; then
     IMEDNET_BASE_URL="https://edc.prod.imednetapi.com"
   fi
-  write_env IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
 }
 
-SIMULATION_MODE="false"
-case "$IMEDNET_AUTH_MODE" in
-  3|[Ss][Ii][Mm]|[Ss][Ii][Mm][Uu][Ll][Aa][Tt][Ii][Oo][Nn])
-    SIMULATION_MODE="true"
-    say "Configuring offline simulation mode (no live API URL or credentials required)."
-    write_env IMEDNET_SIMULATION_MODE "true"
-    ;;
-  2|[Oo][Ii][Dd][Cc])
-    _prompt_base_url
-    write_env IMEDNET_SIMULATION_MODE "false"
+_store_credentials_dotenv() {
+  local mode="$1"
+  USED_DOTENV_FALLBACK="true"
+  write_env IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
+  if [[ "$mode" == "oidc" ]]; then
+    delete_env IMEDNET_API_KEY
+    delete_env IMEDNET_SECURITY_KEY
     say "Provide your OIDC bearer token for iMedNet API authentication."
-    note "Per repository rules, tokens are entered masked and stored only in git-ignored .env."
+    note "Tokens are entered masked and stored in git-ignored $ENV_FILE (0600 permissions)."
     ask_secret IMEDNET_OIDC_TOKEN "Paste your IMEDNET_OIDC_TOKEN:"
     write_env IMEDNET_OIDC_TOKEN "$IMEDNET_OIDC_TOKEN"
     if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
@@ -441,20 +447,16 @@ case "$IMEDNET_AUTH_MODE" in
         set_var IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
       fi
     fi
-    ;;
-  *)
-    _prompt_base_url
-    write_env IMEDNET_SIMULATION_MODE "false"
+  else
     delete_env IMEDNET_OIDC_TOKEN
     say "Retrieve your API credentials from your iMedNet EDC account."
     step "In the EDC portal, navigate to User Profile / Settings → API Access."
     step "Copy the API Key and Security Key."
-    note "Per repository rules, keys are entered masked and stored only in git-ignored .env."
+    note "Keys are entered masked and stored in git-ignored $ENV_FILE (0600 permissions)."
     ask_secret IMEDNET_API_KEY "Paste your IMEDNET_API_KEY:"
     write_env IMEDNET_API_KEY "$IMEDNET_API_KEY"
     ask_secret IMEDNET_SECURITY_KEY "Paste your IMEDNET_SECURITY_KEY:"
     write_env IMEDNET_SECURITY_KEY "$IMEDNET_SECURITY_KEY"
-
     if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
       if confirm "Sync these credentials to GitHub Actions secrets via gh?"; then
         set_secret IMEDNET_API_KEY "$IMEDNET_API_KEY"
@@ -462,6 +464,57 @@ case "$IMEDNET_AUTH_MODE" in
         set_var IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
       fi
     fi
+  fi
+}
+
+_configure_live_credentials() {
+  local auth_mode_cli="$1"
+  _prompt_base_url
+  write_env IMEDNET_SIMULATION_MODE "false"
+  say "Choose where to store your credentials:"
+  say "  1) Persistent CredentialStore via 'imednet auth login' (OS keyring or encrypted vault, default)"
+  say "  2) Plaintext $ENV_FILE file (0600 permissions, fallback)"
+  ask IMEDNET_CREDENTIAL_STORAGE "Select credential storage [1/2, default 1]:"
+  IMEDNET_CREDENTIAL_STORAGE="${IMEDNET_CREDENTIAL_STORAGE:-1}"
+
+  case "$IMEDNET_CREDENTIAL_STORAGE" in
+    2|[Ee][Nn][Vv]|[Dd][Oo][Tt][Ee][Nn][Vv])
+      _store_credentials_dotenv "$auth_mode_cli"
+      ;;
+    *)
+      say "Launching 'imednet auth login --auth-mode $auth_mode_cli'..."
+      if _run_imednet auth login --auth-mode "$auth_mode_cli"; then
+        USED_DOTENV_FALLBACK="false"
+        delete_env IMEDNET_API_KEY
+        delete_env IMEDNET_SECURITY_KEY
+        delete_env IMEDNET_OIDC_TOKEN
+        say "✓ Credentials stored via 'imednet auth login'."
+      else
+        warn "Could not store credentials via 'imednet auth login' (CLI unavailable, unsynced .venv, or missing keyring/crypto extras)."
+        if confirm "Fall back to storing credentials in $ENV_FILE (0600 permissions)?"; then
+          _store_credentials_dotenv "$auth_mode_cli"
+        else
+          SKIPPED+=("Credentials (run 'uv run imednet auth login --auth-mode $auth_mode_cli' once ready)")
+          warn "Skipping credential storage. Run 'uv run imednet auth login --auth-mode $auth_mode_cli' when ready."
+        fi
+      fi
+      ;;
+  esac
+}
+
+SIMULATION_MODE="false"
+USED_DOTENV_FALLBACK="false"
+case "$IMEDNET_AUTH_MODE" in
+  3|[Ss][Ii][Mm]|[Ss][Ii][Mm][Uu][Ll][Aa][Tt][Ii][Oo][Nn])
+    SIMULATION_MODE="true"
+    say "Configuring offline simulation mode (no live API URL or credentials required)."
+    write_env IMEDNET_SIMULATION_MODE "true"
+    ;;
+  2|[Oo][Ii][Dd][Cc])
+    _configure_live_credentials "oidc"
+    ;;
+  *)
+    _configure_live_credentials "api-key"
     ;;
 esac
 
@@ -479,10 +532,36 @@ else
   say "Configure a default study key for local queries, CLI operations, and opt-in live tests."
   step "In the EDC portal, look at the Study list for your trial identifier."
   ask IMEDNET_STUDY_KEY "Enter default IMEDNET_STUDY_KEY (or press Enter to discover dynamically):"
-  if [[ -n "$IMEDNET_STUDY_KEY" ]]; then
-    write_env IMEDNET_STUDY_KEY "$IMEDNET_STUDY_KEY"
+
+  CREATED_PROFILE="false"
+  if confirm "Save these settings as a named profile with 'imednet profile add'?"; then
+    ask IMEDNET_PROFILE_NAME "Enter profile name [press Enter for default]:"
+    PROFILE_NAME="${IMEDNET_PROFILE_NAME:-default}"
+    PROFILE_ARGS=(profile add "$PROFILE_NAME" --base-url "$IMEDNET_BASE_URL" --use)
+    if [[ -n "$IMEDNET_STUDY_KEY" ]]; then
+      PROFILE_ARGS+=(--study-key "$IMEDNET_STUDY_KEY")
+    fi
+    if _run_imednet "${PROFILE_ARGS[@]}"; then
+      CREATED_PROFILE="true"
+      say "✓ Saved and activated profile '$PROFILE_NAME'."
+    else
+      warn "Could not create profile '$PROFILE_NAME' via 'imednet profile add'."
+      SKIPPED+=("Named profile '$PROFILE_NAME' (run 'uv run imednet profile add $PROFILE_NAME --base-url $IMEDNET_BASE_URL --use')")
+    fi
+  fi
+
+  if [[ "$CREATED_PROFILE" == "true" && "$USED_DOTENV_FALLBACK" == "false" ]]; then
+    delete_env IMEDNET_BASE_URL
+    delete_env IMEDNET_STUDY_KEY
   else
-    say "No static study key set; SDK and scripts will discover study keys dynamically."
+    if [[ "$USED_DOTENV_FALLBACK" != "true" ]]; then
+      write_env IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
+    fi
+    if [[ -n "$IMEDNET_STUDY_KEY" ]]; then
+      write_env IMEDNET_STUDY_KEY "$IMEDNET_STUDY_KEY"
+    else
+      say "No static study key set; SDK and scripts will discover study keys dynamically."
+    fi
   fi
 fi
 
@@ -500,18 +579,47 @@ fi
 
 # ── Stage 6: SDK Self-Test & Verification ─────────────────────────────────
 stage "SDK Self-Test & Verification"
-say "Verifying that your .env file can be loaded by the SDK..."
+say "Verifying your credentials, active profile, and SDK configuration..."
 
 if [[ -f "$ENV_FILE" ]]; then
   load_env_file "$ENV_FILE"
 fi
 
+AUTH_STATUS_OUTPUT=""
+AUTH_VAULT_LOCKED="false"
+if AUTH_STATUS_OUTPUT=$(_run_imednet auth status 2>&1); then
+  if [[ -n "$AUTH_STATUS_OUTPUT" ]]; then
+    while IFS= read -r status_line; do
+      say "  $status_line"
+    done <<< "$AUTH_STATUS_OUTPUT"
+  fi
+  if [[ "$AUTH_STATUS_OUTPUT" == *"(locked)"* ]]; then
+    AUTH_VAULT_LOCKED="true"
+  fi
+fi
+
 _SDK_SELFTEST="from imednet.config import load_config; cfg = load_config(); mode = 'offline simulation' if cfg.simulation_mode else f'live ({cfg.base_url})'; study = cfg.default_study_key or 'dynamic'; print(f'  ✓ Config loaded successfully. Mode: {mode} | Simulation: {cfg.simulation_mode} | Default study: {study}')"
+_SELFTEST_OUT=""
 if command -v uv >/dev/null 2>&1; then
-  uv run python -c "$_SDK_SELFTEST" || warn "Could not verify SDK config via uv. Check your credentials in $ENV_FILE or run 'uv sync --locked --all-packages --all-extras'."
+  if _SELFTEST_OUT=$(uv run python -c "$_SDK_SELFTEST" 2>&1); then
+    printf '%s\n' "$_SELFTEST_OUT"
+  elif [[ "$AUTH_VAULT_LOCKED" == "true" ]]; then
+    say "  ✓ Encrypted credential vault is configured (locked). Set IMEDNET_VAULT_PASSPHRASE or IMEDNET_VAULT_KEY to unlock it for SDK calls."
+  else
+    [[ -n "$_SELFTEST_OUT" ]] && printf '%s\n' "$_SELFTEST_OUT"
+    warn "Could not verify SDK config via uv. Check your credentials in $ENV_FILE or run 'uv sync --locked --all-packages --all-extras'."
+  fi
   uv run imednet --help >/dev/null 2>&1 && say "  ✓ imednet CLI is installed and accessible." || true
 elif [[ -n "${PYTHON_BIN:-}" ]] && command -v "$PYTHON_BIN" >/dev/null 2>&1; then
-  "$PYTHON_BIN" -c "$_SDK_SELFTEST" || warn "Could not verify SDK config. Check your credentials in $ENV_FILE or ensure your virtual environment is activated."
+  if _SELFTEST_OUT=$("$PYTHON_BIN" -c "$_SDK_SELFTEST" 2>&1); then
+    printf '%s\n' "$_SELFTEST_OUT"
+  elif [[ "$AUTH_VAULT_LOCKED" == "true" ]]; then
+    say "  ✓ Encrypted credential vault is configured (locked). Set IMEDNET_VAULT_PASSPHRASE or IMEDNET_VAULT_KEY to unlock it for SDK calls."
+  else
+    [[ -n "$_SELFTEST_OUT" ]] && printf '%s\n' "$_SELFTEST_OUT"
+    warn "Could not verify SDK config. Check your credentials in $ENV_FILE or ensure your virtual environment is activated."
+  fi
+  command -v imednet >/dev/null 2>&1 && imednet --help >/dev/null 2>&1 && say "  ✓ imednet CLI is installed and accessible." || true
 fi
 
 say ""
@@ -521,6 +629,9 @@ say "  • Run test suite:             uv run pytest -q"
 say "  • Build documentation:        hatch run docs"
 say "  • Run security audit:         hatch run lint:audit"
 say "  • Launch CLI:                 uv run imednet --help"
+say "  • Check credential status:    uv run imednet auth status"
+say "  • Update stored credentials:  uv run imednet auth login"
+say "  • List configured profiles:   uv run imednet profile list"
 pause "Press Enter to finish setup..."
 
 finish
