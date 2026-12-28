@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
@@ -13,6 +15,7 @@ from tests.unit.docs_accessibility._chromium_harness import (
     ChromiumA11yHarness,
     resolve_built_html_dir,
 )
+from tests.unit.docs_accessibility._helpers import REPO_ROOT
 
 # What people type, and the page that must come first.
 SEARCHES = {
@@ -135,6 +138,33 @@ def test_guides_are_easy_to_read(built_html_dir: Path, page: str) -> None:
     assert grade <= MAX_GRADE, (
         f"{page} reads at grade {grade:.1f}. Use shorter sentences and words."
     )
+
+
+@pytest.mark.unit
+def test_pages_say_which_version_they_describe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Written pages name their version, and mention PyPI only when it has a different one."""
+    pytest.importorskip("sphinx")
+    from docs import conf as docs_conf
+
+    app = SimpleNamespace(env=SimpleNamespace(found_docs={"how-to/install"}))
+
+    def _note(release: str, page: str = "how-to/cli", doctree: object | None = object()) -> str:
+        monkeypatch.setattr(docs_conf, "release", release)
+        context = {"body": "", "pathto": lambda target: f"../{target}.html"}
+        docs_conf._add_version_note(app, page, "page.html", context, doctree)
+        return str(context["body"])
+
+    status = json.loads((REPO_ROOT / "docs/pypi_status.json").read_text(encoding="utf-8"))
+    on_pypi = status["imednet"]["version"]
+
+    assert "PyPI" not in _note(on_pypi)
+    assert f"imednet {on_pypi}." in _note(on_pypi)
+    newer = _note("99.0.0")
+    assert "imednet 99.0.0." in newer
+    assert f"PyPI has {on_pypi}" in newer
+    assert 'href="../how-to/install.html"' in newer
+    assert _note("99.0.0", page="404") == ""
+    assert _note("99.0.0", doctree=None) == ""
 
 
 @pytest.mark.unit

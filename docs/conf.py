@@ -100,6 +100,7 @@ from imednet import __version__ as imednet_version
 
 project = "imednet"
 author = "Frederick de Ruiter"
+copyright = f"2025, {author}"
 release = imednet_version
 version = imednet_version
 
@@ -1287,6 +1288,30 @@ def _label_viewcode_backlinks(
     context["body"] = _VIEWCODE_BACKLINK_RE.sub(_inject_label, body)
 
 
+def _add_version_note(
+    app: Any,
+    pagename: str,
+    templatename: str,  # noqa: ARG001
+    context: dict[str, Any],
+    doctree: Any,
+) -> None:
+    """End each written page with the version it describes and the version on PyPI."""
+    body = context.get("body")
+    if doctree is None or pagename == "404" or not isinstance(body, str):
+        return
+    note = f"These pages describe imednet {html.escape(release)}."
+    if "how-to/install" in app.env.found_docs:
+        status = json.loads((_DOCS_PATH / "pypi_status.json").read_text(encoding="utf-8"))
+        on_pypi = (status.get("imednet") or {}).get("version")
+        if on_pypi and on_pypi != release:
+            install_url = html.escape(context["pathto"]("how-to/install"), quote=True)
+            note += (
+                f" PyPI has {html.escape(on_pypi)}, which does less. "
+                f'<a class="reference internal" href="{install_url}">Compare the installs</a>.'
+            )
+    context["body"] = f'{body}<p class="docs-version">{note}</p>'
+
+
 _DEFAULT_SITE_DESCRIPTION = (
     "Unofficial Python SDK, CLI, workflow plugins, TUI, and Apache Airflow provider "
     "for the iMednet clinical trials EDC API."
@@ -1772,6 +1797,7 @@ def setup(app: Any) -> dict[str, Any]:  # pragma: no cover
     app.connect("missing-reference", _resolve_reexported_py_reference)
     app.connect("html-collect-pages", _sanitize_viewcode_modules, priority=100)
     app.connect("html-page-context", _label_viewcode_backlinks)
+    app.connect("html-page-context", _add_version_note)
 
     app.connect("html-page-context", _inject_seo_metadata)
     app.connect("build-finished", _on_build_finished)

@@ -15,6 +15,7 @@ import httpx
 import pandas as pd
 import pytest
 import respx
+from tests.utils.import_specs import fake_spec
 
 from imednet import cli
 from imednet.errors import ExportBatchError
@@ -1295,7 +1296,7 @@ def test_cli_export_passes_streaming_flags_and_validates_inputs(
 
     monkeypatch.setenv("IMEDNET_API_KEY", "k")
     monkeypatch.setenv("IMEDNET_SECURITY_KEY", "s")
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
 
     mock_sdk = MagicMock()
     mock_sdk.sinks.MongoDbSinkConfig = MongoDbSinkConfig
