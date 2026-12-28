@@ -195,7 +195,7 @@ imednet auth status
 
 ## Interactive Explorer
 
-Explore live offline fixtures in the browser with the [Simulation Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#interactive-showcase), or jump directly to a role view: [Integration Engineer Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-integration), [Clinical Data Manager Schema Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-datamanager), or [Regulatory Compliance Auditor Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-auditor). You can also run editable Python cells in the browser with [Live Pyodide Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/quick_start.html).
+Explore live offline fixtures in the browser with the [Simulation Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#interactive-showcase), or jump directly to a role view: [Integration Engineer Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-integration), [Clinical Data Manager Schema Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-datamanager), or [Regulatory Compliance Auditor Explorer](https://fderuiter.github.io/imednet-toolkit/#panel-auditor). You can also run editable Python cells in the browser with [Python Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/python_quick_start.html).
 
 <div align="center">
 <a href="https://fderuiter.github.io/imednet-toolkit/#interactive-showcase">

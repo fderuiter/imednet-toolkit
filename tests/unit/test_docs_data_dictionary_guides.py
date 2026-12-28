@@ -93,23 +93,9 @@ def test_cli_guide_documents_all_datadict_subcommands_and_keeps_required_tokens(
 
 
 def test_clinical_data_manager_routing_targets_data_dictionary_and_uat() -> None:
-    """Clinical Data Manager card and showcase panel link to Data Dictionary and UAT guides."""
+    """The home page and its Clinical Data Manager panel link to Data Dictionary and UAT guides."""
     index_content = (DOCS_DIR / "index.rst").read_text(encoding="utf-8")
-
-    cdm_card_match = re.search(
-        r"\.\.\s+rubric::\s+Clinical Data Managers\b.*?(?=\n\s*\.\.\s+container::\s+role-card)",
-        index_content,
-        flags=re.DOTALL,
-    )
-    assert cdm_card_match is not None
-    cdm_card = cdm_card_match.group(0)
-    assert "how-to/data_dictionary" in cdm_card
-    assert "how-to/workflows/uat_workflow" in cdm_card
-    assert "form_builder" not in cdm_card
-    assert (
-        'aria-label="Inspect Form Schemas - Open Clinical Data Manager Scenario Explorer"'
-        in cdm_card
-    )
+    assert "<how-to/data_dictionary>" in index_content
 
     panel_match = re.search(
         r'<div id="panel-datamanager"[^>]*>.*?(?=<!-- Panel 3: Regulatory Compliance Auditor -->)',

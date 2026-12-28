@@ -18,7 +18,7 @@ Where to Go Next
       .. rubric:: Documentation Home
          :class: role-card-title
 
-      Return to the main landing portal, interactive browser showcase, and role-based pathways.
+      Pick what you want to do, or look at example data and code.
 
       * :doc:`index`
       * :ref:`search`

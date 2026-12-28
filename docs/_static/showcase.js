@@ -1577,37 +1577,6 @@
             switchPersona(targetId);
         });
 
-        // External triggers (e.g. from role cards at top of portal)
-        document.querySelectorAll("[data-persona-target]").forEach(function (trigger) {
-            trigger.addEventListener("click", function (e) {
-                e.preventDefault();
-                const target = trigger.getAttribute("data-persona-target");
-                switchPersona(target);
-                const mql =
-                    typeof globalThis.matchMedia === "function"
-                        ? globalThis.matchMedia("(prefers-reduced-motion: reduce)")
-                        : null;
-                const prefersReducedMotion = Boolean(mql && mql.matches);
-                const el = document.getElementById("interactive-showcase-root");
-                if (el && typeof el.scrollIntoView === "function") {
-                    el.scrollIntoView({
-                        behavior: prefersReducedMotion ? "auto" : "smooth",
-                        block: "start"
-                    });
-                }
-                const activeId = isValidPanel(target) ? target : "panel-integration";
-                let activeTab = null;
-                personaTabs.forEach(function (tab) {
-                    if (tab.getAttribute("data-target") === activeId) {
-                        activeTab = tab;
-                    }
-                });
-                if (activeTab && typeof activeTab.focus === "function") {
-                    activeTab.focus({ preventScroll: true });
-                }
-            });
-        });
-
         // ---------------------------------------------------------------------
         // 1. Integration Engineer Panel (Read-Only Scenario Explorer)
         // ---------------------------------------------------------------------

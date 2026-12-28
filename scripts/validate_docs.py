@@ -10,6 +10,7 @@ import inspect
 import io
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -588,6 +589,10 @@ def check_packages_registered(repo_root: Path | None = None) -> bool:
 
     conf_py_content = conf_py_path.read_text(encoding="utf-8")
     index_rst_content = index_rst_path.read_text(encoding="utf-8")
+    python_api_path = root / "docs" / "reference" / "python_api.rst"
+    python_api_content = (
+        python_api_path.read_text(encoding="utf-8") if python_api_path.is_file() else ""
+    )
     plugins_rst_content = (
         plugins_rst_path.read_text(encoding="utf-8") if plugins_rst_path.exists() else ""
     )
@@ -613,9 +618,10 @@ def check_packages_registered(repo_root: Path | None = None) -> bool:
 
         # Check docs/index.rst
         index_pkg_path = f"reference/api/{pkg_name}"
-        if index_pkg_path not in index_rst_content:
+        if index_pkg_path not in index_rst_content + python_api_content:
             print(
-                f"Error: Package {pkg_name} ({index_pkg_path}) is missing from docs/index.rst API Reference."
+                f"Error: Package {pkg_name} ({index_pkg_path}) is missing from "
+                "docs/reference/python_api.rst."
             )
             has_errors = True
 
@@ -2354,52 +2360,43 @@ _INTERNAL_MAINTAINER_DOCS: frozenset[str] = frozenset(
 
 
 def check_diataxis_sidebar_isolation(repo_root: Path | None = None) -> bool:
-    """Verify internal maintainer/refactoring docs are isolated from user sidebars and deduplicated."""
-    print("Checking Diátaxis sidebar isolation and contributor toctree deduplication...")
+    """Verify that maintainer docs sit under Contributing and nowhere else in the sidebar."""
+    print("Checking that maintainer docs stay out of the user sidebar...")
     root = repo_root or REPO_ROOT
-    index_rst = root / "docs" / "index.rst"
-    contributing_rst = root / "docs" / "reference" / "contributing.rst"
+    docs = root / "docs"
+    index_rst = docs / "index.rst"
+    contributing_rst = docs / "reference" / "contributing.rst"
 
     if not index_rst.is_file() or not contributing_rst.is_file():
         print(f"Error: Required sidebar docs missing ({index_rst} or {contributing_rst}).")
         return True
 
+    def entries(page: Path) -> set[str]:
+        """Return the page's toctree entries as document names from the docs root."""
+        folder = page.parent.relative_to(docs).as_posix()
+        return {
+            entry.lstrip("/") if entry.startswith("/") else posixpath.normpath(f"{folder}/{entry}")
+            for _, names in _parse_rst_toctree_entries(page.read_text(encoding="utf-8"))
+            for entry in names
+        }
+
     has_errors = False
-    toctrees = _parse_rst_toctree_entries(index_rst.read_text(encoding="utf-8"))
-    by_caption: dict[str, set[str]] = {}
-    for caption, entries in toctrees:
-        key = (caption or "").strip()
-        by_caption.setdefault(key, set()).update(entries)
-
-    for user_caption in ("Tutorials:", "How-To Guides:", "Explanation:", "Reference:"):
-        leaked = sorted(by_caption.get(user_caption, set()) & _INTERNAL_MAINTAINER_DOCS)
-        for doc in leaked:
-            print(
-                f"Error: Internal maintainer/refactoring doc '{doc}' leaked into user '{user_caption}' sidebar."
-            )
+    top_level = entries(index_rst)
+    for page in [index_rst, *sorted((docs / "guides").glob("*.rst"))]:
+        for doc in sorted(entries(page) & _INTERNAL_MAINTAINER_DOCS - {"reference/contributing"}):
+            print(f"Error: Maintainer doc '{doc}' is listed in {page.relative_to(root)}.")
             has_errors = True
-
-    if "reference/changelogs/index" not in by_caption.get("Reference:", set()):
-        print("Error: 'reference/changelogs/index' is missing from user 'Reference:' toctree.")
-        has_errors = True
-
-    maintainer_entries = by_caption.get("Maintainer & Contributor:", set())
-    missing_maintainer = sorted(_INTERNAL_MAINTAINER_DOCS - maintainer_entries)
-    for doc in missing_maintainer:
-        print(
-            f"Error: Internal maintainer doc '{doc}' is missing from 'Maintainer & Contributor:' toctree."
-        )
-        has_errors = True
-
-    contrib_toctrees = _parse_rst_toctree_entries(contributing_rst.read_text(encoding="utf-8"))
-    if contrib_toctrees:
-        print(
-            "Error: docs/reference/contributing.rst still contains a duplicate nested '.. toctree::'."
-        )
+    for doc in ("reference/changelogs/index", "reference/contributing"):
+        if doc not in top_level:
+            print(f"Error: '{doc}' is missing from the docs/index.rst sidebar.")
+            has_errors = True
+    missing = _INTERNAL_MAINTAINER_DOCS - {"reference/contributing"} - entries(contributing_rst)
+    for doc in sorted(missing):
+        print(f"Error: Maintainer doc '{doc}' is missing from docs/reference/contributing.rst.")
         has_errors = True
 
     if not has_errors:
-        print("Diátaxis user and maintainer sidebars are cleanly separated.")
+        print("Maintainer docs are only listed under Contributing.")
     return has_errors
 
 

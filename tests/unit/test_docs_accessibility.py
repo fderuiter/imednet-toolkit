@@ -218,8 +218,8 @@ def test_built_html_heading_roles_and_h1_audit(built_html_dir: Path) -> None:
     idx_card_levels = [
         lvl for zone, lvl in page_headings.get("index.html", []) if zone == "card-rubric"
     ]
-    assert idx_card_levels == ["3"] * 7, (
-        f"Expected seven aria-level='3' card headings on index.html, got {idx_card_levels}"
+    assert idx_card_levels == ["3"] * 12, (
+        f"Expected twelve aria-level='3' card headings on index.html, got {idx_card_levels}"
     )
     not_found_card_levels = [
         lvl for zone, lvl in page_headings.get("404.html", []) if zone == "card-rubric"
@@ -231,13 +231,13 @@ def test_built_html_heading_roles_and_h1_audit(built_html_dir: Path) -> None:
         lvl for zone, lvl in page_headings.get("index.html", []) if zone == "toctree-wrapper"
     ]
     assert idx_wrapper_levels == [], (
-        f"Expected zero inline toctree captions on index.html (all five toctrees are :hidden:), got {idx_wrapper_levels}"
+        f"Expected zero inline toctree captions on index.html (all toctrees are :hidden:), got {idx_wrapper_levels}"
     )
     idx_sidebar_levels = [
         lvl for zone, lvl in page_headings.get("index.html", []) if zone == "sidebar-tree"
     ]
-    assert idx_sidebar_levels == ["2", "2", "2", "2", "2"], (
-        f"Expected five aria-level='2' sidebar toctree captions on index.html, got {idx_sidebar_levels}"
+    assert idx_sidebar_levels == ["2"] * 4, (
+        f"Expected four aria-level='2' sidebar toctree captions on index.html, got {idx_sidebar_levels}"
     )
     contrib_wrapper_levels = [
         lvl
@@ -252,8 +252,8 @@ def test_built_html_heading_roles_and_h1_audit(built_html_dir: Path) -> None:
         for zone, lvl in page_headings.get("reference/contributing.html", [])
         if zone == "sidebar-tree"
     ]
-    assert contrib_sidebar_levels == ["2", "2", "2", "2", "2"], (
-        f"Expected five aria-level='2' sidebar toctree captions on reference/contributing.html, got {contrib_sidebar_levels}"
+    assert contrib_sidebar_levels == ["2"] * 4, (
+        f"Expected four aria-level='2' sidebar toctree captions on reference/contributing.html, got {contrib_sidebar_levels}"
     )
 
     built_diagram_pages = sorted(
@@ -283,7 +283,7 @@ def test_pyodide_controls_wcag_in_chromium(chromium_a11y_harness: ChromiumA11yHa
         tut_page = chromium_a11y_harness.context.new_page()
         try:
             tut_page.goto(
-                f"http://127.0.0.1:{chromium_a11y_harness.port}/tutorials/quick_start.html",
+                f"http://127.0.0.1:{chromium_a11y_harness.port}/tutorials/python_quick_start.html",
                 wait_until="load",
             )
             tut_page.add_script_tag(content=chromium_a11y_harness.contrast_helper_js)
@@ -350,7 +350,7 @@ def test_pyodide_controls_wcag_in_chromium(chromium_a11y_harness: ChromiumA11yHa
                 tut_page.evaluate("() => document.documentElement.scrollHeight")
             )
             assert pre_transform_scroll_height - post_transform_scroll_height <= 150, (
-                f"quick_start.html scrollHeight collapsed on cell transform: "
+                f"python_quick_start.html scrollHeight collapsed on cell transform: "
                 f"{pre_transform_scroll_height} -> {post_transform_scroll_height}"
             )
 
@@ -866,8 +866,8 @@ def test_showcase_sc253_and_roving_tabindex_in_chromium(
         contrib_wrapper = [h for h in contrib_heading_audit if h["inToctreeWrapper"]]
         assert contrib_wrapper == []
         contrib_sidebar = [h for h in contrib_heading_audit if h["inSidebar"]]
-        assert len(contrib_sidebar) == 5
-        assert any("Maintainer & Contributor" in h["text"] for h in contrib_sidebar)
+        assert len(contrib_sidebar) == 4
+        assert any(h["text"] == "More" for h in contrib_sidebar)
         for h_item in contrib_heading_audit:
             assert h_item["ariaLevel"] in {"1", "2", "3", "4", "5", "6"}
             assert h_item["borderBottomWidth"] == 0.0
@@ -906,14 +906,13 @@ def test_showcase_sc253_and_roving_tabindex_in_chromium(
                     });
                 }"""
             )
-            assert len(idx_heading_audit) == 12
+            assert len(idx_heading_audit) == 16
             idx_wrapper_texts = [h["text"] for h in idx_heading_audit if h["inToctreeWrapper"]]
             assert idx_wrapper_texts == []
             idx_sidebar_texts = [h["text"] for h in idx_heading_audit if h["inSidebar"]]
-            assert len(idx_sidebar_texts) == 5
-            assert "Maintainer & Contributor:" in idx_sidebar_texts
+            assert idx_sidebar_texts == ["Get started", "Guides", "Reference", "More"]
             idx_card_rubrics = [h for h in idx_heading_audit if h["isCardRubric"]]
-            assert len(idx_card_rubrics) == 7
+            assert len(idx_card_rubrics) == 12
             for h_item in idx_heading_audit:
                 assert h_item["ariaLevel"] in {"1", "2", "3", "4", "5", "6"}, (
                     f"index.html [role='heading'] ({h_item['text']!r}) has invalid aria-level={h_item['ariaLevel']!r}"
@@ -1484,24 +1483,20 @@ def test_showcase_index_modes_mobile_clipboard_hashchange_in_chromium(
             idx_page.emulate_media(contrast="no-preference", color_scheme="light")
             idx_page.evaluate("document.body.setAttribute('data-theme', 'light')")
 
-            # 4c-2. Role card order parity, reduced-motion instant launch + focus into showcase,
+            # 4c-2. Persona tab order, reduced motion, task card click area,
             #       REST envelope + 4 queries + nested recordData, live button announcements, and VPAT tabs
             role_order_audit = idx_page.evaluate(
                 """() => ({
-                    cards: Array.from(document.querySelectorAll('.role-card-launch-btn')).map(
-                        (b) => b.getAttribute('data-persona-target')
-                    ),
                     tabs: Array.from(document.querySelectorAll('.showcase-persona-tab')).map(
                         (t) => t.getAttribute('data-target')
                     )
                 })"""
             )
-            assert role_order_audit["cards"] == [
+            assert role_order_audit["tabs"] == [
                 "panel-integration",
                 "panel-datamanager",
                 "panel-auditor",
             ]
-            assert role_order_audit["cards"] == role_order_audit["tabs"]
 
             idx_page.emulate_media(reduced_motion="reduce")
             rm_transitions = idx_page.evaluate(
@@ -1510,10 +1505,7 @@ def test_showcase_index_modes_mobile_clipboard_hashchange_in_chromium(
                     personaTab: getComputedStyle(document.getElementById('tab-integration')).transitionDuration,
                     modePillBtn: getComputedStyle(document.getElementById('cdm-mode-sdk')).transitionDuration,
                     copyBtn: getComputedStyle(document.getElementById('ie-copy-btn')).transitionDuration,
-                    heroCopyBtn: getComputedStyle(document.querySelector('.hero-copy-btn')).transitionDuration,
-                    diataxisCards: Array.from(document.querySelectorAll('.diataxis-card')).map(
-                        (card) => getComputedStyle(card).transitionDuration
-                    )
+                    heroCopyBtn: getComputedStyle(document.querySelector('.hero-copy-btn')).transitionDuration
                 })"""
             )
             assert rm_transitions["roleCard"] == "0s"
@@ -1521,42 +1513,29 @@ def test_showcase_index_modes_mobile_clipboard_hashchange_in_chromium(
             assert rm_transitions["modePillBtn"] == "0s"
             assert rm_transitions["copyBtn"] == "0s"
             assert rm_transitions["heroCopyBtn"] == "0s"
-            assert rm_transitions["diataxisCards"] == ["0s", "0s", "0s", "0s"]
-            idx_page.evaluate("globalThis.scrollTo({ top: 0, behavior: 'auto' })")
-            cdm_launch_btn = idx_page.locator(
-                '.role-card-launch-btn[data-persona-target="panel-datamanager"]'
-            )
-            cdm_launch_btn.focus()
-            idx_page.keyboard.press("Enter")
-            after_enter = idx_page.evaluate(
-                """() => ({
-                    activeId: document.activeElement && document.activeElement.id,
-                    inShowcase: !!(
-                        document.activeElement &&
-                        document.activeElement.closest('#interactive-showcase-root')
-                    ),
-                    scrollY: window.scrollY
+            # The title link covers its whole card and shows a focus ring around the card
+            card_audit = idx_page.evaluate(
+                """() => Array.from(document.querySelectorAll('.role-card')).map((card) => {
+                    card.scrollIntoView({ block: 'center', behavior: 'auto' });
+                    const box = card.getBoundingClientRect();
+                    const hit = document.elementFromPoint(box.right - 8, box.bottom - 8);
+                    return hit === card.querySelector('.role-card-title > a');
                 })"""
             )
-            assert after_enter["activeId"] == "tab-datamanager"
-            assert after_enter["inShowcase"] is True
-            assert after_enter["scrollY"] > 0
+            assert card_audit == [True] * 12
+            idx_page.locator(".role-card-title > a").first.focus()
             idx_page.keyboard.press("Tab")
-            after_tab = idx_page.evaluate(
-                """() => ({
-                    activeId: document.activeElement && document.activeElement.id,
-                    inShowcase: !!(
-                        document.activeElement &&
-                        document.activeElement.closest('#interactive-showcase-root')
-                    ),
-                    inRoleCard: !!(
-                        document.activeElement &&
-                        document.activeElement.closest('.role-card')
-                    )
-                })"""
+            focus_ring = idx_page.evaluate(
+                """() => {
+                    const style = getComputedStyle(document.activeElement, '::after');
+                    return {
+                        inCard: !!document.activeElement.closest('.role-card'),
+                        width: style.outlineWidth,
+                        style: style.outlineStyle
+                    };
+                }"""
             )
-            assert after_tab["inShowcase"] is True
-            assert after_tab["inRoleCard"] is False
+            assert focus_ring == {"inCard": True, "width": "2px", "style": "solid"}
             idx_page.emulate_media(reduced_motion="no-preference")
 
             # REST mode envelope, nested recordData, and 4 Queries verification
@@ -2317,40 +2296,38 @@ def test_keyboard_navigation_drawers_and_focus_outlines_in_chromium(
             assert index_tabbed_switches == [s["id"] for s in expected_index_switches]
 
             # Space and Enter toggle child <ul> and expose/hide nested switches in Tab order
-            nested_parent = nav_page.locator("#toctree-checkbox-5")
-            nested_parent.focus()
-            assert (
-                nav_page.evaluate("document.getElementById('toctree-checkbox-5').checked") is False
+            parent_id = nav_page.evaluate(
+                """() => Array.from(document.querySelectorAll('.toctree-l1 > .toctree-checkbox'))
+                    .find((el) => el.parentElement.querySelector(':scope > ul .toctree-checkbox')).id"""
             )
+            nested_parent = nav_page.locator(f"#{parent_id}")
+            nested_parent.focus()
+            assert nav_page.evaluate(f"document.getElementById('{parent_id}').checked") is False
             assert (
                 nav_page.evaluate(
-                    "getComputedStyle(document.querySelector('#toctree-checkbox-5 ~ ul')).display"
+                    f"getComputedStyle(document.querySelector('#{parent_id} ~ ul')).display"
                 )
                 == "none"
             )
             nav_page.keyboard.press("Enter")
-            assert (
-                nav_page.evaluate("document.getElementById('toctree-checkbox-5').checked") is True
-            )
+            assert nav_page.evaluate(f"document.getElementById('{parent_id}').checked") is True
             assert (
                 nav_page.evaluate(
-                    "getComputedStyle(document.querySelector('#toctree-checkbox-5 ~ ul')).display"
+                    f"getComputedStyle(document.querySelector('#{parent_id} ~ ul')).display"
                 )
                 == "block"
             )
             assert (
                 nav_page.evaluate(
-                    "document.querySelector('#toctree-checkbox-5 ~ ul .toctree-checkbox').getClientRects().length > 0"
+                    f"document.querySelector('#{parent_id} ~ ul .toctree-checkbox').getClientRects().length > 0"
                 )
                 is True
             )
             nav_page.keyboard.press("Space")
-            assert (
-                nav_page.evaluate("document.getElementById('toctree-checkbox-5').checked") is False
-            )
+            assert nav_page.evaluate(f"document.getElementById('{parent_id}').checked") is False
             assert (
                 nav_page.evaluate(
-                    "getComputedStyle(document.querySelector('#toctree-checkbox-5 ~ ul')).display"
+                    f"getComputedStyle(document.querySelector('#{parent_id} ~ ul')).display"
                 )
                 == "none"
             )
@@ -3529,7 +3506,7 @@ def test_scroll_padding_shift_tab_and_back_to_top_in_chromium(
             audit_pages = [
                 "index.html",
                 "how-to/cli.html",
-                "tutorials/quick_start.html",
+                "tutorials/python_quick_start.html",
                 "reference/VPAT.html",
             ]
             traversed_pre_regions = 0

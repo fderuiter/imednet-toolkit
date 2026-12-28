@@ -1,18 +1,19 @@
 .. meta::
-   :description: Unofficial Python SDK, CLI, workflow plugins, TUI, and Apache Airflow provider for the iMednet clinical study EDC API.
+   :description: Export, check and update iMednet clinical Study data from a terminal or Python. Unofficial toolkit with guides for exports, Subjects, Queries, Veeva Vault and Airflow.
 
-.. note::
-   This SDK is unofficial and not affiliated with the vendor. Use at your own risk.
-
-Welcome to imednet's documentation!
-===================================
+Work with your iMednet data
+===========================
 
 .. container:: landing-hero
 
    .. container:: landing-hero-summary
 
-      **Unofficial Python SDK, CLI, workflow plugins, TUI, and Apache Airflow provider for the iMednet clinical Study EDC API.**
-      Automate ``Study``, ``Subject``, ``Form``, ``Record``, and ``Query`` workflows using typed sync/async clients, schema validation, and offline ``SimulationTransport`` fixtures.
+      Export, check and update clinical Study data from a terminal or from Python. You can try
+      it with made-up data, without an iMednet account.
+
+      :doc:`Start the Quick Start → <tutorials/quick_start>`
+
+      :doc:`See all install options <how-to/install>`
 
    .. container:: landing-hero-install
 
@@ -22,81 +23,109 @@ Welcome to imednet's documentation!
             <span class="landing-hero-install-label">Install from PyPI</span>
             <button type="button" class="hero-copy-btn" data-copy-target="landing-hero-install-code" aria-label="Copy pip install commands">Copy</button>
          </div>
-         <pre id="landing-hero-install-code" class="landing-hero-install-pre"><code class="language-bash">pip install imednet
-         pip install "imednet[cli]"</code></pre>
+         <pre id="landing-hero-install-code" class="landing-hero-install-pre"><code class="language-bash">pip install "imednet[cli]&gt;=2"
+         imednet studies list --simulation</code></pre>
          <span class="hero-copy-status" role="status" aria-live="polite" aria-atomic="true"></span>
 
-.. _interactive-showcase:
+This is an unofficial toolkit. It is not made or supported by the company behind iMednet.
 
-Role-Based Pathways & Interactive Showcase
-------------------------------------------
+What do you want to do?
+-----------------------
+
+Some of these need the :ref:`source install <install-from-source>`. Each page tells you when.
 
 .. container:: role-cards-grid
 
-   .. container:: role-card role-pathway-section
+   .. container:: role-card
 
-      .. rubric:: Integration Engineers
+      .. rubric:: :doc:`Save Records to a file <guides/get_data>`
          :class: role-card-title
 
-      Quick-start tutorials, CLI tooling, Airflow orchestration, and core Python SDK and REST API references.
+      CSV, Excel, Parquet, CDISC ODM and more.
 
-      .. raw:: html
+   .. container:: role-card
 
-         <div class="role-card-action">
-            <button type="button" class="role-card-launch-btn" data-persona-target="panel-integration" aria-label="Explore SDK &amp; REST Scenarios - Open Integration Engineer Scenario Explorer">
-               <span>⚡ Explore SDK &amp; REST Scenarios</span>
-            </button>
-         </div>
-
-      * :doc:`tutorials/quick_start`
-      * :doc:`how-to/cli`
-      * :doc:`how-to/airflow`
-      * :doc:`how-to/veeva_vault`
-      * :doc:`reference/rest_api_reference`
-      * :doc:`reference/api/core`
-
-   .. container:: role-card role-pathway-section
-
-      .. rubric:: Clinical Data Managers
+      .. rubric:: :doc:`Look around a Study <how-to/cli>`
          :class: role-card-title
 
-      Curated workflows for Study Data Dictionary schemas, pre-live UAT validation, Subject registration, and bulk Record creation using ``imednet datadict`` (``from-csv``, ``from-odm``, ``to-odm``, ``from-redcap``, ``from-api``, ``validate``, ``diff``, and ``schema``).
+      Browse Studies, Subjects and Records in a terminal.
 
-      .. raw:: html
+   .. container:: role-card
 
-         <div class="role-card-action">
-            <button type="button" class="role-card-launch-btn" data-persona-target="panel-datamanager" aria-label="Inspect Form Schemas - Open Clinical Data Manager Scenario Explorer">
-               <span>📋 Inspect Form Schemas</span>
-            </button>
-         </div>
-
-      * :doc:`how-to/data_dictionary`
-      * :doc:`how-to/workflows/uat_workflow`
-      * :doc:`how-to/register_subjects`
-      * :doc:`how-to/workflows/bulk_submission`
-      * :doc:`how-to/workflows/query_management`
-      * :doc:`how-to/workflows/triage_store`
-
-   .. container:: role-card role-pathway-section
-
-      .. rubric:: Regulatory Compliance Auditors
+      .. rubric:: :doc:`Register Subjects <how-to/register_subjects>`
          :class: role-card-title
 
-      21 CFR Part 11 Record revision audit trails, analytical DuckDB lineage, PHI Variable masking, configuration governance, and VPAT / WCAG 2.1 AA conformance disclosures.
+      Add one Subject, or a whole list.
 
-      .. raw:: html
+   .. container:: role-card
 
-         <div class="role-card-action">
-            <button type="button" class="role-card-launch-btn" data-persona-target="panel-auditor" aria-label="Inspect Audit Trails - Open Regulatory Auditor Scenario Explorer">
-               <span>🛡️ Inspect Audit Trails</span>
-            </button>
-         </div>
+      .. rubric:: :doc:`Submit Records in bulk <how-to/workflows/bulk_submission>`
+         :class: role-card-title
 
-      * :doc:`how-to/audit_compliance`
-      * :doc:`how-to/duckdb_integration`
-      * :doc:`how-to/export_destinations`
-      * :doc:`reference/governance`
-      * :doc:`reference/VPAT`
+      Upload Records and see which ones failed.
+
+   .. container:: role-card
+
+      .. rubric:: :doc:`Follow up Queries <how-to/workflows/query_management>`
+         :class: role-card-title
+
+      See what is open, by Site or Subject.
+
+   .. container:: role-card
+
+      .. rubric:: :doc:`Check a Study's setup <how-to/data_dictionary>`
+         :class: role-card-title
+
+      Compare Forms and Variables between versions.
+
+   .. container:: role-card
+
+      .. rubric:: :doc:`Review the audit trail <how-to/audit_compliance>`
+         :class: role-card-title
+
+      See who changed a Record, when and why.
+
+   .. container:: role-card
+
+      .. rubric:: :doc:`Sync to Veeva Vault <how-to/veeva_vault>`
+         :class: role-card-title
+
+      Send Subjects and Visits to Vault Clinical Operations.
+
+   .. container:: role-card
+
+      .. rubric:: :doc:`Load a database <how-to/export_destinations>`
+         :class: role-card-title
+
+      DuckDB, SQL, Snowflake, MongoDB and Neo4j.
+
+   .. container:: role-card
+
+      .. rubric:: :doc:`Run on a schedule <how-to/airflow>`
+         :class: role-card-title
+
+      Automate exports with Apache Airflow.
+
+   .. container:: role-card
+
+      .. rubric:: :doc:`Write your own code <guides/python>`
+         :class: role-card-title
+
+      Use typed Python classes, sync or async.
+
+   .. container:: role-card
+
+      .. rubric:: :doc:`Fix a problem <how-to/troubleshooting>`
+         :class: role-card-title
+
+      What an error means and what to do.
+
+.. _interactive-showcase:
+
+See example data and code
+-------------------------
+
+Pick a role to see code next to the made-up data it returns. Nothing here connects to iMednet.
 
 .. raw:: html
 
@@ -176,7 +205,7 @@ Role-Based Pathways & Interactive Showcase
 
          <div class="quick-start-callout">
             <p>Want to edit and execute custom Python <code>ImednetSDK</code> calls interactively in your browser?</p>
-            <a href="tutorials/quick_start.html">Launch the Interactive Runtime in Quick Start &rarr;</a>
+            <a href="tutorials/python_quick_start.html">Run Python in your browser &rarr;</a>
          </div>
       </div>
 
@@ -302,166 +331,44 @@ Role-Based Pathways & Interactive Showcase
       </div>
    </div>
 
-
-Documentation Overview
-----------------------
-
-This documentation is organized according to the Diátaxis framework into four main sections.
-
-.. container:: diataxis-cards-grid
-
-   .. container:: diataxis-card
-
-      .. rubric:: Tutorials
-         :class: diataxis-card-title
-
-      Learning-oriented guides for getting started with synchronous and asynchronous ``ImednetSDK`` workflows.
-
-      * :doc:`tutorials/quick_start`
-      * :doc:`tutorials/async_quick_start`
-      * :doc:`tutorials/examples/index`
-
-   .. container:: diataxis-card
-
-      .. rubric:: How-to Guides
-         :class: diataxis-card-title
-
-      Problem-oriented recipes for CLI usage, Data Dictionaries, 21 CFR Part 11 audits, exports, and clinical workflows.
-
-      * :doc:`how-to/cli`
-      * :doc:`how-to/troubleshooting`
-      * :doc:`how-to/data_dictionary`
-      * :doc:`how-to/audit_compliance`
-      * :doc:`how-to/export_destinations`
-      * :doc:`how-to/workflows/uat_workflow`
-
-   .. container:: diataxis-card
-
-      .. rubric:: Explanation
-         :class: diataxis-card-title
-
-      Understanding-oriented deep dives into package architecture, API design, parsing, validation, and plugins.
-
-      * :doc:`explanation/architecture`
-      * :doc:`explanation/api_overview`
-      * :doc:`explanation/schema_validation`
-      * :doc:`explanation/plugins`
-
-   .. container:: diataxis-card
-
-      .. rubric:: Reference
-         :class: diataxis-card-title
-
-      Information-oriented specifications for CLI syntax, REST endpoints, configuration, and automated API docs.
-
-      * :doc:`reference/cli_reference`
-      * :doc:`reference/rest_api_reference`
-      * :doc:`reference/configuration`
-      * :doc:`reference/api/core`
-
 .. toctree::
-   :maxdepth: 2
    :hidden:
-   :caption: Tutorials:
-
-   tutorials/quick_start
-   tutorials/async_quick_start
-   tutorials/examples/index
-
-.. toctree::
-   :maxdepth: 2
-   :hidden:
-   :caption: How-to Guides:
+   :caption: Get started
 
    how-to/install
+   tutorials/quick_start
+   tutorials/python_quick_start
    how-to/cli
-   how-to/upgrading_to_v2
+   tutorials/examples/index
    how-to/troubleshooting
-   how-to/data_dictionary
-   how-to/audit_compliance
-   how-to/logging_and_tracing
-   how-to/pagination
-   how-to/form_builder
-   how-to/register_subjects
-   how-to/caching
-   how-to/retry_policy
-   how-to/job_polling
-   how-to/domain_lifecycles
-   how-to/simulation_testing
-   how-to/airflow
-   how-to/workflows/uat_workflow
-   how-to/workflows/uat_inspector
-   how-to/workflows/bulk_submission
-   how-to/workflows/data_extraction
-   how-to/workflows/record_update
-   how-to/workflows/subject_data
-   how-to/workflows/query_management
-   how-to/workflows/triage_store
-   how-to/workflows/schema_profiler
-   how-to/workflows/chunked_pipeline
-   how-to/export_destinations
-   how-to/duckdb_integration
-   how-to/snowflake_export
-   how-to/veeva_vault
-   how-to/orchestration
-   how-to/record_mapping
-   how-to/verification
 
 .. toctree::
-   :maxdepth: 2
    :hidden:
-   :caption: Explanation:
+   :caption: Guides
 
-   explanation/architecture
-   explanation/api_overview
-   explanation/parsing
-   explanation/schema_validation
-   explanation/plugins
-   explanation/workflow_interactions
-   explanation/veeva_vault_scope
+   guides/get_data
+   guides/submit_data
+   guides/check_data
+   guides/connect
+   guides/python
 
 .. toctree::
-   :maxdepth: 2
    :hidden:
-   :caption: Reference:
+   :caption: Reference
 
    reference/cli_reference
-   reference/rest_api_reference
    reference/configuration
-   reference/veeva_mapping
+   reference/rest_api_reference
+   reference/python_api
    reference/compatibility
+   how-to/upgrading_to_v2
    reference/changelogs/index
    reference/governance
    reference/VPAT
-   adr/index
-   reference/api/core
-   reference/api/plugins-sinks
-   reference/api/plugins-tui
-   reference/api/plugins-workflows
-   reference/api/providers-airflow
 
 .. toctree::
-   :maxdepth: 2
    :hidden:
-   :caption: Maintainer & Contributor:
+   :caption: More
 
+   explanation/index
    reference/contributing
-   reference/project_standards
-   reference/issue_management
-   reference/triage_playbook
-   reference/agent_rules
-   explanation/refactoring_patterns
-   reference/refactoring_roadmaps
-   reference/test_skip_conditions
-   reference/live_test_charter
-   reference/live_test_plan
-   reference/live_tests
-   reference/verification_reports
-   reference/security_exceptions
-
-Indices and tables
-------------------
-
-* :ref:`genindex`
-* :ref:`modindex`
-* :ref:`search`
