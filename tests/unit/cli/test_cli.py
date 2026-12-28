@@ -1524,7 +1524,7 @@ def test_workflows_stub_uninstalled_mocked(monkeypatch, capsys):
         args.func(args)
     assert e.value.code == 1
     _out, err = capsys.readouterr()
-    assert "(imednet-workflows) is not installed" in err
+    assert "The workflows plugin is not installed." in err
     assert "how-to/install.html" in err
     # These installs fail or downgrade imednet while the companion packages are not on PyPI
     assert "pip install" not in err

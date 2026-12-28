@@ -306,7 +306,7 @@ def _populate_subparsers(
 
         def workflows_stub(args: argparse.Namespace) -> None:
             print(
-                "The workflows plugin (imednet-workflows) is not installed. To install it, see\n"
+                "The workflows plugin is not installed. To install it, see\n"
                 "  https://fderuiter.github.io/imednet-toolkit/how-to/install.html",
                 file=sys.stderr,
             )
