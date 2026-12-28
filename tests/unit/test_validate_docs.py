@@ -1522,6 +1522,14 @@ def test_check_pypi_installs_match_what_pypi_offers(tmp_path: Path) -> None:
     install_page.write_text("PyPI has ``imednet`` 1.1.0.\n", encoding="utf-8")
     assert check_pypi_installs(repo) is False
 
+    # The validation page must pin the published version everywhere
+    validation_page = docs_howto / "validation.rst"
+    pins = "pip install 'imednet[cli]=={}'\n\npypi:imednet-1.1.0-py3-none-any.whl\n"
+    validation_page.write_text(pins.format("1.0.0"), encoding="utf-8")
+    assert check_pypi_installs(repo) is True
+    validation_page.write_text(pins.format("1.1.0"), encoding="utf-8")
+    assert check_pypi_installs(repo) is False
+
 
 def test_validate_docs_checks_pass_outside_repo_root_and_fail_fast_on_missing_dirs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

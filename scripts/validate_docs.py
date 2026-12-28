@@ -1515,6 +1515,14 @@ def _load_pypi_status(repo_root: Path) -> dict[str, dict[str, Any] | None] | Non
     if core and page is not None and f"``imednet`` {core['version']}" not in page:
         print(f"Error: {install_page} does not name imednet {core['version']}, now on PyPI.")
         return None
+    validation_page = install_page.with_name("validation.rst")
+    if core and validation_page.is_file():
+        pins = re.findall(
+            r"imednet(?:\[cli\]==|-)(\d+\.\d+\.\d+)", validation_page.read_text("utf-8")
+        )
+        if set(pins) != {core["version"]}:
+            print(f"Error: {validation_page} must pin imednet {core['version']}, now on PyPI.")
+            return None
     return status
 
 

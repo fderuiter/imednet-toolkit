@@ -97,7 +97,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if json.loads(STATUS_PATH.read_text(encoding="utf-8")) != current:
         print(
             "docs/pypi_status.json no longer matches PyPI. Run "
-            "'python scripts/pypi_status.py --write', then update docs/how-to/install.rst.\n"
+            "'python scripts/pypi_status.py --write', then update install.rst and validation.rst in "
+            "docs/how-to.\n"
             f"PyPI now offers:\n{text}"
         )
         return 1

@@ -30,6 +30,7 @@ SEARCHES = {
     "add subjects": "how-to/register_subjects.html",
     "query": "how-to/workflows/query_management.html",
     "audit": "how-to/audit_compliance.html",
+    "validation": "how-to/validation.html",
     "veeva": "how-to/veeva_vault.html",
     "airflow": "how-to/airflow.html",
     # Names from code still lead to the Python reference.
@@ -58,6 +59,7 @@ GUIDES = (
     "how-to/job_polling",
     "how-to/data_dictionary",
     "how-to/audit_compliance",
+    "how-to/validation",
     "how-to/airflow",
     "how-to/veeva_vault",
     "how-to/workflows/bulk_submission",

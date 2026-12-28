@@ -10,6 +10,7 @@ Follow up Queries, check Study setup and review the audit trail.
 * :doc:`/how-to/workflows/uat_inspector`: look up a Study's Forms, Variables, Intervals and Sites.
 * :doc:`/how-to/workflows/schema_profiler`: see how complete each Form is.
 * :doc:`/how-to/audit_compliance`: review Record changes, and features that support 21 CFR Part 11.
+* :doc:`/how-to/validation`: what the project gives a regulated team, and what you must do.
 
 .. toctree::
    :hidden:
@@ -21,3 +22,4 @@ Follow up Queries, check Study setup and review the audit trail.
    /how-to/workflows/uat_inspector
    /how-to/workflows/schema_profiler
    /how-to/audit_compliance
+   /how-to/validation
