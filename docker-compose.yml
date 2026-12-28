@@ -1,6 +1,6 @@
 services:
   mongodb:
-    image: mongo:8.2@sha256:e0ce8c35124d4a9f9785532d1f268f39e9728ffa1cb38f46fa482436424c4bd3
+    image: mongo:8.3@sha256:34be06c7f5c32c92e765027e9a06b6dd7765906e724a809e3e988155695bf236
     ports:
       - "27017:27017"
     environment:
@@ -14,7 +14,7 @@ services:
       start_period: 5s
 
   neo4j:
-    image: neo4j:5.26@sha256:11840c0d05d796e092205eea604aec64d447e3f259fb7bde105d0adc14c8dd4f
+    image: neo4j:5.26@sha256:1d8d184679210c332c1ce719bc6b4d17dbed03ee80c419d0c10296fe6ecf3fd5
     ports:
       - "7687:7687"
       - "7474:7474"
