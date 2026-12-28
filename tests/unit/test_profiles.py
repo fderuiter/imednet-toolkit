@@ -897,3 +897,130 @@ async def test_sdk_named_profile_and_profile_context_ignore_dotenv_study_key(
 
         # 4. Unprofiled mode preserves .env IMEDNET_STUDY_KEY fallback
         assert resolve_study_key(None, requires_study_key=True) == "DEV-DOTENV-STUDY"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("prod", "PROD"),
+        ("PROD", "PROD"),
+        ("  Production  ", "PROD"),
+        ("live", "PROD"),
+        ("uat", "UAT"),
+        ("validation", "UAT"),
+        ("VAL", "UAT"),
+        ("staging", "STAGING"),
+        ("stage", "STAGING"),
+        ("qa", "STAGING"),
+        ("dev", "STAGING"),
+        ("development", "STAGING"),
+        ("sandbox", "STAGING"),
+        ("test", "STAGING"),
+        ("sim", "SIM"),
+        ("simulation", "SIM"),
+        ("offline", "SIM"),
+    ],
+)
+def test_normalize_environment_tier_aliases(raw: str, expected: str) -> None:
+    """normalize_environment_tier maps all supported aliases to canonical uppercase tiers."""
+    from imednet.profiles import normalize_environment_tier
+
+    assert normalize_environment_tier(raw) == expected
+
+
+def test_normalize_environment_tier_none_blank_and_invalid() -> None:
+    """normalize_environment_tier returns None for empty input and rejects unrecognized tiers."""
+    from imednet.profiles import normalize_environment_tier
+
+    assert normalize_environment_tier(None) is None
+    assert normalize_environment_tier("") is None
+    assert normalize_environment_tier("   ") is None
+
+    for invalid in ("production-eu", "unknown", "canary", 123):
+        with pytest.raises(ConfigurationError) as exc_info:
+            normalize_environment_tier(invalid)  # type: ignore[arg-type]
+        message = str(exc_info.value)
+        for tier in ("PROD", "UAT", "STAGING", "SIM"):
+            assert tier in message
+
+
+def test_profile_registry_environment_validation_normalization_and_omission(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """load_config_registry and upsert_profile validate/normalize tiers and omit None in TOML."""
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    # 1. upsert_profile normalizes aliases and writes canonical uppercase to config.toml
+    upsert_profile(
+        ProfileConfig(
+            name="prod-custom",
+            base_url="https://test-gateway.internal",
+            environment="production",
+        ),
+        path=cfg_path,
+    )
+    assert 'environment = "PROD"' in cfg_path.read_text(encoding="utf-8")
+    loaded = load_config_registry(cfg_path).get("prod-custom")
+    assert loaded is not None
+    assert loaded.environment == "PROD"
+
+    # 2. Omitting environment keeps it None and omits the key in serialized config.toml
+    upsert_profile(
+        ProfileConfig(
+            name="legacy-none",
+            base_url="https://edc.uat.imednetapi.com",
+            environment=None,
+        ),
+        path=cfg_path,
+    )
+    loaded_none = load_config_registry(cfg_path).get("legacy-none")
+    assert loaded_none is not None
+    assert loaded_none.environment is None
+    raw_sections = cfg_path.read_text(encoding="utf-8").split("[profiles.legacy-none]")
+    assert len(raw_sections) == 2
+    assert "environment =" not in raw_sections[1].split("[profiles.")[0]
+
+    # 3. upsert_profile rejects invalid tier without modifying disk
+    before_bytes = cfg_path.read_bytes()
+    with pytest.raises(ConfigurationError) as exc_info:
+        upsert_profile(
+            ProfileConfig(name="bad-env", environment="production-eu"),
+            path=cfg_path,
+        )
+    for tier in ("PROD", "UAT", "STAGING", "SIM"):
+        assert tier in str(exc_info.value)
+    assert cfg_path.read_bytes() == before_bytes
+
+    # 4. TOML parsing normalizes both `environment` and legacy `tier` aliases
+    alias_toml = tmp_path / "aliases.toml"
+    alias_toml.write_text(
+        """
+[profiles.from-env]
+environment = "live"
+
+[profiles.from-tier]
+tier = "val"
+
+[profiles.legacy-omitted]
+base_url = "https://edc.prod.imednetapi.com"
+""",
+        encoding="utf-8",
+    )
+    alias_reg = load_config_registry(alias_toml)
+    assert alias_reg.profiles["from-env"].environment == "PROD"
+    assert alias_reg.profiles["from-tier"].environment == "UAT"
+    assert alias_reg.profiles["legacy-omitted"].environment is None
+
+    # 5. TOML parsing rejects invalid `environment` and `tier` keys with allowed tier list
+    for field_name in ("environment", "tier"):
+        bad_toml = tmp_path / f"bad_{field_name}.toml"
+        bad_toml.write_text(
+            f'[profiles.broken]\n{field_name} = "production-eu"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigurationError) as parse_exc:
+            load_config_registry(bad_toml)
+        for tier in ("PROD", "UAT", "STAGING", "SIM"):
+            assert tier in str(parse_exc.value)
