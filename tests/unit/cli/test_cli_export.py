@@ -1,5 +1,6 @@
 """Unit tests for cli export."""
 
+import importlib.machinery
 import importlib.util
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -67,6 +68,19 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     return mock_sdk
 
 
+def _mock_optional_find_spec(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mock importlib.util.find_spec without breaking coverage.py ModuleSpec inspection."""
+    original_find_spec = importlib.util.find_spec
+
+    def _fake_find_spec(name: str, package: str | None = None) -> object | None:
+        spec = original_find_spec(name, package)
+        if spec is not None:
+            return spec
+        return importlib.machinery.ModuleSpec(name, loader=None)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _fake_find_spec)
+
+
 def test_cli_export_duckdb_happy_path(
     runner: CliRunner, sdk: MagicMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -74,7 +88,7 @@ def test_cli_export_duckdb_happy_path(
     func = MagicMock()
     monkeypatch.setattr(export_mod, "export_to_duckdb", func)
     monkeypatch.setattr(cli, "export_to_duckdb", export_mod.export_to_duckdb)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     result = runner.invoke(
         cli.app,
@@ -124,7 +138,7 @@ def test_cli_export_duckdb_vars_forms_passthrough(
     func = MagicMock()
     monkeypatch.setattr(export_mod, "export_to_duckdb", func)
     monkeypatch.setattr(cli, "export_to_duckdb", export_mod.export_to_duckdb)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     result = runner.invoke(
         cli.app,
@@ -170,7 +184,7 @@ def test_cli_export_duckdb_rejects_invalid_table_name(
     func = MagicMock()
     monkeypatch.setattr(export_mod, "export_to_duckdb", func)
     monkeypatch.setattr(cli, "export_to_duckdb", export_mod.export_to_duckdb)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     result = runner.invoke(
         cli.app,
@@ -188,7 +202,7 @@ def test_cli_export_mongodb_happy_path(
 ) -> None:
     """Test that cli export mongodb happy path."""
     sdk.sinks.MongoDbSinkConfig = MongoDbSinkConfig
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     result = runner.invoke(
         cli.app,
@@ -247,7 +261,7 @@ def test_cli_export_neo4j_happy_path(
 ) -> None:
     """Test that cli export neo4j happy path."""
     sdk.sinks.Neo4jSinkConfig = Neo4jSinkConfig
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     result = runner.invoke(
         cli.app,
@@ -308,7 +322,7 @@ def test_cli_export_snowflake_happy_path(
 ) -> None:
     """Test that cli export snowflake happy path."""
     sdk.sinks.SnowflakeSinkConfig = SnowflakeSinkConfig
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     result = runner.invoke(
         cli.app,
@@ -394,7 +408,7 @@ def test_cli_export_parquet_with_use_labels(
     func = MagicMock()
     monkeypatch.setattr(export_mod, "export_to_parquet", func)
     monkeypatch.setattr(cli, "export_to_parquet", export_mod.export_to_parquet)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     result = runner.invoke(cli.app, ["export", "parquet", "STUDY", "out.parquet", "--use-labels"])
     assert result.exit_code == 0
@@ -408,7 +422,7 @@ def test_cli_export_csv_with_use_labels(
     func = MagicMock()
     monkeypatch.setattr(export_mod, "export_to_csv", func)
     monkeypatch.setattr(cli, "export_to_csv", export_mod.export_to_csv)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     result = runner.invoke(cli.app, ["export", "csv", "STUDY", "out.csv", "--use-labels"])
     assert result.exit_code == 0
@@ -422,7 +436,7 @@ def test_cli_export_excel_with_use_labels(
     func = MagicMock()
     monkeypatch.setattr(export_mod, "export_to_excel", func)
     monkeypatch.setattr(cli, "export_to_excel", export_mod.export_to_excel)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     result = runner.invoke(cli.app, ["export", "excel", "STUDY", "out.xlsx", "--use-labels"])
     assert result.exit_code == 0
@@ -513,7 +527,7 @@ def test_cli_export_no_mask_phi_and_quality_gate_passthrough(
     sdk.sinks.Neo4jSinkConfig = Neo4jSinkConfig
     sdk.sinks.MongoDbSinkConfig = MongoDbSinkConfig
     sdk.sinks.SnowflakeSinkConfig = SnowflakeSinkConfig
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     json_func = MagicMock()
     monkeypatch.setattr(export_mod, "export_to_json", json_func)
@@ -619,7 +633,7 @@ def test_cli_export_sdtm_passthrough_and_non_conforming_study_gate(
     csv_mock = MagicMock()
     monkeypatch.setattr(real_export, "export_to_csv", csv_mock)
     monkeypatch.setattr(cli, "export_to_csv", csv_mock)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     res_csv = runner.invoke(
         cli.app,
@@ -775,7 +789,7 @@ def test_cli_export_all_9_subcommands_accept_no_interactive_and_suppress_spinner
 
     monkeypatch.setenv("TERM", "xterm-256color")
     monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     sdk.sinks.MongoDbSinkConfig = MongoDbSinkConfig
     sdk.sinks.Neo4jSinkConfig = Neo4jSinkConfig
@@ -994,7 +1008,7 @@ def test_cli_export_neo4j_password_resolution_precedence_and_guards(
 
     from imednet.errors import ExportError
 
-    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    _mock_optional_find_spec(monkeypatch)
     sdk.sinks.Neo4jSinkConfig = Neo4jSinkConfig
     monkeypatch.delenv("IMEDNET_NEO4J_PASSWORD", raising=False)
     monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
@@ -1100,7 +1114,7 @@ def test_cli_export_snowflake_password_resolution_precedence_and_guards(
 
     from imednet.errors import ExportError
 
-    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    _mock_optional_find_spec(monkeypatch)
     sdk.sinks.SnowflakeSinkConfig = SnowflakeSinkConfig
     monkeypatch.delenv("IMEDNET_SNOWFLAKE_PASSWORD", raising=False)
     monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
@@ -1253,7 +1267,7 @@ def test_cli_export_sql_connection_string_resolution_precedence_and_guards(
 
     from imednet.errors import ExportError
 
-    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    _mock_optional_find_spec(monkeypatch)
     export_to_sql_mock = MagicMock(return_value=3)
     monkeypatch.setattr(cli, "export_to_sql", export_to_sql_mock)
     monkeypatch.delenv("IMEDNET_SQL_CONNECTION_STRING", raising=False)
@@ -1416,7 +1430,7 @@ def test_cli_export_mongodb_uri_resolution_precedence_and_guards(
 
     from imednet.errors import ExportError
 
-    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    _mock_optional_find_spec(monkeypatch)
     sdk.sinks.MongoDbSinkConfig = MongoDbSinkConfig
     monkeypatch.delenv("IMEDNET_MONGODB_URI", raising=False)
     monkeypatch.delenv("IMEDNET_NON_INTERACTIVE", raising=False)
@@ -1588,7 +1602,7 @@ def test_cli_export_allow_schema_errors_passthrough(
 ) -> None:
     """Verify --allow-schema-errors forwards allow_schema_errors=True to tabular and sink exports."""
     sdk.sinks.MongoDbSinkConfig = MongoDbSinkConfig
-    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    _mock_optional_find_spec(monkeypatch)
 
     csv_func = MagicMock()
     monkeypatch.setattr(export_mod, "export_to_csv", csv_func)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import io
 import json
 import logging
@@ -645,9 +647,17 @@ def test_cli_export_accepts_schema_flag_and_forwards_offline_datadict(
     sf_captured: dict[str, Any] = {}
     mock_sdk.sinks.SnowflakeSinkConfig.side_effect = lambda **kw: sf_captured.update(kw) or kw
     mock_sdk.sinks.export_to_snowflake.return_value = None
+    original_find_spec = importlib.util.find_spec
+
+    def _fake_find_spec(name: str, package: str | None = None) -> object | None:
+        spec = original_find_spec(name, package)
+        if spec is not None:
+            return spec
+        return importlib.machinery.ModuleSpec(name, loader=None)
+
     with (
         patch("imednet.cli.utils.context.get_sdk", return_value=mock_sdk),
-        patch("importlib.util.find_spec", return_value=object()),
+        patch("importlib.util.find_spec", side_effect=_fake_find_spec),
     ):
         sf_code, _sf_out, sf_err = _invoke_cli(
             [
