@@ -45,6 +45,7 @@ class CliRunner:
 
 from imednet import cli
 from imednet.integrations import export as export_mod
+from tests.utils.import_specs import fake_spec
 
 
 @pytest.fixture
@@ -52,7 +53,7 @@ def sqlite_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Helper function to sqlite env."""
     monkeypatch.setenv("IMEDNET_API_KEY", "k")
     monkeypatch.setenv("IMEDNET_SECURITY_KEY", "s")
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
     engine = MagicMock()
     engine.dialect.name = "sqlite"
     sa_module = ModuleType("sqlalchemy")

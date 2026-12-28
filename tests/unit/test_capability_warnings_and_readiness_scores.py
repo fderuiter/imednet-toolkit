@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from tests.utils.import_specs import fake_spec
 
 from imednet import cli
 from imednet.datadict import (
@@ -647,7 +648,7 @@ def test_cli_export_accepts_schema_flag_and_forwards_offline_datadict(
     mock_sdk.sinks.export_to_snowflake.return_value = None
     with (
         patch("imednet.cli.utils.context.get_sdk", return_value=mock_sdk),
-        patch("importlib.util.find_spec", return_value=object()),
+        patch("importlib.util.find_spec", fake_spec),
     ):
         sf_code, _sf_out, sf_err = _invoke_cli(
             [

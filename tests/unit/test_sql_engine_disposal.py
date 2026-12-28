@@ -14,6 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
+from tests.utils.import_specs import fake_spec
 
 from imednet import cli
 from imednet.integrations.export import (
@@ -334,7 +335,7 @@ def test_cli_export_sql_skips_dialect_probe_engine_when_unneeded(
     monkeypatch.setattr(cli, "export_to_long_sql", long_func)
     monkeypatch.setattr(cli, "export_to_sql", sql_func)
     monkeypatch.setattr(cli, "export_to_sql_by_form", form_func)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
 
     sa_module = ModuleType("sqlalchemy")
     create_engine_mock = MagicMock()
@@ -369,7 +370,7 @@ def test_cli_export_sql_disposes_dialect_probe_engine_on_success_and_error(
     assert disposed == [str(db_file)]
 
     # 2. Mocked sqlalchemy module still disposes even if dialect inspection raises.
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
 
     class _ExplodingDialectEngine:
         def __init__(self) -> None:
