@@ -3095,3 +3095,10 @@ body[data-theme="dark"] .diataxis-card {
         margin-top: 0.15rem;
     }
 }
+
+/* Version line at the end of each page */
+.docs-version {
+    margin-top: 3rem;
+    color: var(--color-foreground-secondary);
+    font-size: var(--font-size--small);
+}
