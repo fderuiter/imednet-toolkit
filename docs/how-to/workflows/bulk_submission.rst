@@ -1,12 +1,77 @@
-Bulk Submission Guide
-=====================
+Upload Records
+==============
 
-.. include:: /_includes/source_install.rst
+Add many Records to a Study from a spreadsheet. The Subjects must be in the Study already. If they
+are not, :doc:`add them first </how-to/register_subjects>`.
 
-The Bulk Record Submission Workflow manages the complexity of uploading large volumes of data by orchestrating a two-phase ingestion process. It ensures that required subject registrations complete before any subsequent data is uploaded.
+Try it with made-up data
+------------------------
+
+1. In a spreadsheet, make one row for each Record and save it as ``vitals.csv``:
+
+   .. code-block:: text
+      :caption: vitals.csv
+
+      formKey,siteName,subjectKey,intervalName,V_WEIGHT
+      F_VS,North Site,SUBJ-001,Baseline,71.0
+
+   The first four columns are fixed names. The others are the Variables of the Form.
+
+2. Check the file. ``--dry-run`` adds nothing to the Study:
+
+   .. code-block:: bash
+
+      imednet records import DEMO-STUDY vitals.csv --dry-run --simulation
+
+   You should see:
+
+   .. code-block:: text
+
+      Dry run succeeded for study 'DEMO-STUDY': 1 record(s) validated. No HTTP write requests were sent.
+
+3. Upload it, and wait for iMednet to finish:
+
+   .. code-block:: bash
+
+      imednet records import DEMO-STUDY vitals.csv --wait --simulation
+
+   It worked if **State** is ``COMPLETED`` and **Failed Records** is ``0``.
+
+For your own Study, set your keys as in :ref:`Use your own data <connect-your-account>` and leave
+out ``--simulation``. Always run ``--dry-run`` first. Without it, the command changes your Study.
+
+Add or change one Record
+------------------------
+
+.. code-block:: bash
+
+   imednet records create DEMO-STUDY --form-key F_VS --subject-key SUBJ-001 --interval-name Baseline -d V_WEIGHT=71.0 --dry-run --simulation
+
+To change a Record, see :doc:`record_update`.
+
+If something goes wrong
+-----------------------
+
+* **The upload stopped part way:** do not run it again yet, or you may add Records twice. Look at
+  what arrived with ``imednet records list``, then upload only the missing rows.
+* **Failed Records is more than 0:** some rows were not accepted. See
+  :doc:`/how-to/job_polling` to read the reasons.
+* **"Unknown form" or "Unknown variables":** use the keys from ``imednet forms list`` and
+  ``imednet variables list``, not the names on the screen.
+* **"unverified_schema_constraints":** this is a warning. iMednet does not share which answers are
+  required or allowed, so the check cannot cover them. To check those too, add ``--schema`` with a
+  :doc:`data dictionary </how-to/data_dictionary>`.
+
+Use it from Python
+------------------
+
+This part needs the :ref:`source install <install-from-source>`.
+
+To register Subjects and add their Records in one run, use
+``BulkRecordSubmissionWorkflow``. It waits for the Subjects before it sends the other Records.
 
 Two-Phase Process
------------------
+~~~~~~~~~~~~~~~~~
 
 When submitting records in bulk, the operations are automatically separated into two phases:
 
@@ -14,7 +79,7 @@ When submitting records in bulk, the operations are automatically separated into
 2. **Data Phase:** All other record types (e.g., ``CREATE_NEW_RECORD``, ``UPDATE_SCHEDULED_RECORD``) are subsequently submitted, preventing missing subject errors.
 
 Visual Workflow
----------------
+~~~~~~~~~~~~~~~
 
 The following diagram illustrates the internal two-phase orchestration:
 
@@ -40,7 +105,7 @@ The following diagram illustrates the internal two-phase orchestration:
         Orchestrator-->>User: SubmissionResult
 
 Usage Example
--------------
+~~~~~~~~~~~~~
 
 The following script sets up a bulk submission instance and illustrates the two-phase workflow:
 
@@ -48,12 +113,12 @@ The following script sets up a bulk submission instance and illustrates the two-
    :language: python
 
 Error Handling
---------------
+~~~~~~~~~~~~~~
 
 If the registration phase fails (i.e. one or more ``Job`` items return a ``FAILED`` state or record-level errors), the orchestrator raises a ``BulkSubmissionError`` immediately, avoiding cascading failures on the dependent ``Record`` data phase.
 
 Direct Chunked Writes with ``create_or_update_records_batch``
--------------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 When ``Subject`` enrollment is already complete and you want schema-validated, chunked ``Record`` writes without ``GeneratedRecordSet`` wrappers, use :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.create_or_update_records_batch` (or :meth:`~imednet_workflows.record_update.AsyncRecordUpdateWorkflow.create_or_update_records_batch` for ``AsyncImednetSDK``) via ``sdk.workflows.record_update``:
 
@@ -90,7 +155,7 @@ When ``Subject`` enrollment is already complete and you want schema-validated, c
 See :doc:`record_update` and :doc:`/how-to/job_polling` for ``BatchSubmissionSummary`` and partial ``JobStatus`` failure triage details.
 
 Pre-Submission Data Dictionary Validation
------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Before uploading large ``Record`` batches, pass ``schema=data_dictionary`` to
 :class:`~imednet_workflows.record_update.RecordUpdateWorkflow` (or per call on

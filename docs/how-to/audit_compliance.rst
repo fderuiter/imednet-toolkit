@@ -1,6 +1,57 @@
-===================================================
-Audit Trails, 21 CFR Part 11 & Compliance Workflows
-===================================================
+Review the audit trail
+======================
+
+See who changed each Record, when and why, and check that the history has no gaps.
+
+See the changes
+---------------
+
+.. code-block:: bash
+
+   imednet record-revisions list DEMO-STUDY --simulation
+
+Each row is one saved version of a Record, with the user, the reason and the date. The list does
+not show the answers themselves, because iMednet does not include them here.
+
+To see one Record, or a range of dates:
+
+.. code-block:: bash
+
+   imednet record-revisions list DEMO-STUDY -f recordId==601 --simulation
+   imednet record-revisions list DEMO-STUDY --start-date 2026-01-01 --end-date 2026-01-31 --simulation
+
+To save the list as a spreadsheet:
+
+.. code-block:: bash
+
+   imednet record-revisions list DEMO-STUDY --simulation --format csv --all > changes.csv
+
+On Windows PowerShell, end the command with ``| Out-File changes.csv -Encoding utf8`` instead of
+``> changes.csv``.
+
+For your own Study, set your keys as in :ref:`Use your own data <connect-your-account>` and leave
+out ``--simulation``.
+
+Check for gaps
+--------------
+
+This command needs the :ref:`source install <install-from-source>`.
+
+.. code-block:: bash
+
+   imednet workflows extract-audit-trail DEMO-STUDY --validate-chain -o audit.json --simulation
+
+It checks that every Record starts at version 1, that no version is missing and that the dates are
+in order. If a check fails, the command stops with an error that names the version it did not find. If you add dates
+or filters, versions can be missing on purpose, so that check is relaxed.
+
+.. important::
+
+   ``imednet`` can help with a 21 CFR Part 11 review. Passing this check does not make a system or
+   a process compliant. Your own validation decides that.
+
+Details and Python
+------------------
 
 Regulatory Compliance Auditors and Data Engineers use ``imednet`` and
 ``imednet-workflows`` to retrieve immutable ``RecordRevision`` histories,
@@ -16,7 +67,7 @@ WCAG 2.1 Level AA conformance disclosures. The sections that import
    * :doc:`/reference/VPAT` — Review Voluntary Product Accessibility Template (WCAG 2.1 Level AA) conformance statements.
 
 Inspecting ``RecordRevision`` History
--------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Every historical mutation or sign-off on a clinical ``Record`` is exposed via
 :class:`~imednet.endpoints.record_revisions.RecordRevisionsEndpoint`
@@ -36,7 +87,7 @@ clinical ``recordData`` ``Variable`` payloads (current clinical ``Variable``
 values are served on ``/records`` via ``sdk.records``).
 
 CLI Inspection
-~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^
 
 Query ``RecordRevision`` records from the terminal in concise summary tables,
 versioned JSON envelopes, or PHI-masked CSV/JSON file exports using
@@ -71,7 +122,7 @@ tuple lists, or ``filter="..."``), the SDK dispatches at most one upstream bound
 per timestamp attribute and evaluates secondary bounds locally.
 
 Verifying Monotonic 21 CFR Part 11 Chains
------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Under 21 CFR Part 11, full historical revisions for any ``Record`` (grouped by
 ``studyKey`` and ``recordId`` or ``recordOid``) must start at
@@ -156,7 +207,7 @@ slices that may start above revision ``1`` or omit intermediate revisions:
    print(f"Verified revisions: {len(verified_chain)}, Out-of-order valid: {reversed_ok}")
 
 Date-Bounded Audit Trail Extraction
------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 For regulatory inspection scopes spanning specific UTC date bounds, ``User``
 accounts, ``Site`` identifiers, or ``Form`` keys, use
@@ -215,7 +266,7 @@ or intermediate revisions authored outside the filter window:
 additional equality or operator filters in ``user_filter`` and ``**filters``.
 
 Analytical Lineage, PHI Controls & Governance
----------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Combine ``RecordRevision`` verification with downstream compliance controls
 across the toolkit:

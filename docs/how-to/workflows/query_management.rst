@@ -1,7 +1,65 @@
-Query Management Workflow
-=========================
+Follow up Queries
+=================
 
-.. include:: /_includes/source_install.rst
+See which Queries are open, count them, and save the list to a file.
+
+List open Queries
+-----------------
+
+.. code-block:: bash
+
+   imednet queries list DEMO-STUDY --status OPEN --simulation
+
+Each row shows the Subject, the Variable and the question. The status can also be ``ANSWERED``,
+``CLOSED`` or ``CANCELLED``.
+
+For one Subject, add a filter:
+
+.. code-block:: bash
+
+   imednet queries list DEMO-STUDY -f subjectKey==SUBJ-001 --status OPEN --simulation
+
+To save the list as a spreadsheet:
+
+.. code-block:: bash
+
+   imednet queries list DEMO-STUDY --status OPEN --simulation --format csv > queries.csv
+
+On Windows PowerShell, end the command with ``| Out-File queries.csv -Encoding utf8`` instead of
+``> queries.csv``.
+
+For your own Study, set your keys as in :ref:`Use your own data <connect-your-account>` and leave
+out ``--simulation``.
+
+Count and track Queries
+-----------------------
+
+These commands need the :ref:`source install <install-from-source>`.
+
+.. code-block:: bash
+
+   imednet workflows queries counts DEMO-STUDY --simulation
+   imednet workflows queries list DEMO-STUDY --unresolved --simulation
+   imednet workflows queries sync DEMO-STUDY --unresolved --simulation
+
+* ``counts`` shows how many Queries are in each status.
+* ``list --unresolved`` shows every Query that still needs work. Add ``--subject-key SUBJ-001`` for
+  one Subject.
+* ``sync`` copies them to a list on your computer, where you can assign and track them. See
+  :doc:`triage_store`.
+
+None of these commands answers or closes a Query. Do that in iMednet.
+
+If something goes wrong
+-----------------------
+
+* **"The workflows plugin is not installed":** follow :ref:`install-from-source`.
+* **Other errors:** see :doc:`/how-to/troubleshooting`.
+
+Use it from Python
+------------------
+
+This part needs the :ref:`source install <install-from-source>`.
 
 The :class:`~imednet_workflows.query_management.QueryManagementWorkflow` plugin
 (registered under ``imednet.workflows`` as ``query_management`` and accessible via
@@ -9,7 +67,7 @@ The :class:`~imednet_workflows.query_management.QueryManagementWorkflow` plugin
 ``Study``, ``Site``, or ``Subject``.
 
 Fetching Open Queries and State Counts
---------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 * :meth:`~imednet_workflows.query_management.QueryManagementWorkflow.get_open_queries`
   returns active ``Query`` items whose normalized ``QueryStatus`` is ``OPEN``
@@ -37,7 +95,7 @@ Fetching Open Queries and State Counts
    print(len(open_queries), counts["OPEN"], counts["CLOSED"])
 
 Filtering Queries by Subject or Site
-------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use :meth:`~imednet_workflows.query_management.QueryManagementWorkflow.get_queries_for_subject`
 to inspect all ``Query`` items attached to a single ``Subject``, or
@@ -60,37 +118,10 @@ to resolve enrolled ``Subject`` keys at a ``Site`` and retrieve every associated
    assert len(site_queries) == 2
    print(len(subject_queries), len(site_queries))
 
-CLI Query Filtering and Workflow Commands
------------------------------------------
+Status filters
+~~~~~~~~~~~~~~
 
-Clinical Data Managers can filter ``Query`` items directly from the terminal
-without writing Python scripts. Because the upstream iMednet Queries REST API
-does not accept top-level ``status`` filters, ``imednet queries list`` splits
-upstream attributes (such as ``subjectKey`` or ``variable``) from local
-:class:`~imednet.models.queries.QueryStatus` predicates while keeping
-``--mask-phi`` enabled by default:
-
-.. code-block:: bash
-
-   # Filter open queries for a study via --status or -f/--filter
-   imednet queries list DEMO-STUDY --status OPEN --simulation
-   imednet queries list DEMO-STUDY -f subjectKey==SUBJ-001 -f status==OPEN --simulation
-
-Use ``imednet workflows queries`` to inspect discrepancy counts grouped by
-``OPEN``, ``ANSWERED``, ``CLOSED``, and ``CANCELLED`` or synchronize unresolved
-queries into a local SQLite review queue:
-
-.. code-block:: bash
-
-   # List open or subject-scoped queries through QueryManagementWorkflow
-   imednet workflows queries list DEMO-STUDY --status OPEN --simulation
-   imednet workflows queries list DEMO-STUDY --subject-key SUBJ-001 --unresolved --simulation
-
-   # Emit QueryStatus state counts as JSON
-   imednet workflows queries counts DEMO-STUDY --simulation --format json
-
-   # Synchronize unresolved queries into the local SQLite TriageStore
-   imednet workflows queries sync DEMO-STUDY --unresolved --simulation
-
-For persistent local review queues, assignment tracking, and transition history,
-pair ``QueryManagementWorkflow`` with :doc:`triage_store`.
+The iMednet Queries API cannot filter by status. ``imednet queries list`` therefore sends the
+other filters, such as ``subjectKey`` or ``variable``, to iMednet and applies ``--status`` on your
+computer. For persistent review queues with assignment and history, pair
+``QueryManagementWorkflow`` with :doc:`triage_store`.
