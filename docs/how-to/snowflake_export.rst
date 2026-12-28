@@ -1,6 +1,9 @@
 Load Records into Snowflake
 ===========================
 
+.. index::
+   ! snowflake
+
 Copy the Records of a Study into a Snowflake table. Running it again updates the same rows.
 
 .. include:: /_includes/source_install.rst

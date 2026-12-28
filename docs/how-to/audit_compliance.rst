@@ -1,6 +1,12 @@
 Review the audit trail
 ======================
 
+.. index::
+   ! audit
+   ! audit trail
+   ! part 11
+   ! 21 cfr part 11
+
 See who changed each Record, when and why, and check that the history has no gaps.
 
 See the changes

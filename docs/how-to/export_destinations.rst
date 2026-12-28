@@ -1,6 +1,15 @@
 Export Records
 ==============
 
+.. index::
+   ! export
+   ! csv
+   ! excel
+   ! spreadsheet
+   ! json
+   ! parquet
+   ! download
+
 Save the Records of a Study to a file or load them into a database.
 
 .. include:: /_includes/source_install.rst
@@ -98,6 +107,11 @@ Not every format has every option. ``imednet export csv --help`` lists the optio
 
 Protect patient data
 --------------------
+
+.. index::
+   ! masked
+   ! phi
+   ! patient data
 
 Exports replace the fields that ``imednet`` recognizes as personal, such as birth dates, with
 ``***MASKED***``. Subject Keys stay, so that you can join files. A file can still hold patient

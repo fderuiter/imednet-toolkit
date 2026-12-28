@@ -1,6 +1,10 @@
 Browse Studies in the terminal app
 ==================================
 
+.. index::
+   ! tui
+   ! terminal
+
 The terminal app shows Studies, Sites, Subjects and Jobs in one screen.
 
 .. include:: /_includes/source_install.rst

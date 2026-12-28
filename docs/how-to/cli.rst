@@ -1,6 +1,11 @@
 Use the command line
 ====================
 
+.. index::
+   ! cli
+   ! command line
+   ! profile
+
 The ``imednet`` command shows your Studies, Subjects, Records and Queries, and saves them to
 files. If you have not installed it, start with the :doc:`/tutorials/quick_start`.
 

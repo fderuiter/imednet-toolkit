@@ -1,6 +1,10 @@
 Check an upload
 ===============
 
+.. index::
+   ! job
+   ! batch id
+
 iMednet handles uploads in the background. Each upload is a Job with a **batch ID**, which
 ``imednet`` shows when it sends your data.
 
