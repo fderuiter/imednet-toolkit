@@ -2199,7 +2199,7 @@ def _mutate_ci_quality_duplicated_tool_pin(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     pipeline["jobs"]["quality"]["steps"].append(
-        {"run": 'uvx --from "semgrep==1.185.0" semgrep scan packages'}
+        {"run": 'uvx --from "semgrep==1.190.0" semgrep scan packages'}
     )
 
 
@@ -2349,7 +2349,7 @@ def _mutate_symilar_check_fail_under(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["symilar-check"] = (
-        'uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code --fail-under=9.0 {args:packages}'
+        'uvx --from "pylint==4.2.1" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code --fail-under=9.0 {args:packages}'
     )
 
 
@@ -2367,7 +2367,7 @@ def _mutate_ci_quality_reintroduces_similarities(
     pipeline["jobs"]["quality"]["steps"].append(
         {
             "run": (
-                'uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml '
+                'uvx --from "pylint==4.2.1" pylint --rcfile=pyproject.toml '
                 "--disable=all --enable=similarities --min-similarity-lines=20 packages"
             )
         }
@@ -4712,10 +4712,23 @@ def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> No
 
 
 DEPENDABOT_MAX_OPEN_PRS: dict[str, int] = {
-    "uv": 5,
-    "github-actions": 2,
-    "docker-compose": 2,
-    "pip": 2,
+    "uv": 10,
+    "github-actions": 10,
+    "docker-compose": 10,
+    "pip": 10,
+}
+# These labels must already exist on GitHub, or Dependabot leaves them off.
+DEPENDABOT_LABELS: dict[str, list[str]] = {
+    "uv": ["dependencies", "python:uv"],
+    "github-actions": ["dependencies", "github_actions"],
+    "docker-compose": ["dependencies", "docker_compose"],
+    "pip": ["dependencies", "python"],
+}
+DEPENDABOT_COMMIT_PREFIXES: dict[str, str] = {
+    "uv": "chore",
+    "github-actions": "ci",
+    "docker-compose": "ci",
+    "pip": "chore",
 }
 DEPENDABOT_UV_QUALITY_TOOLS: frozenset[str] = frozenset(
     {
@@ -4883,6 +4896,16 @@ def _validate_dependabot_hardening_contract(config: dict[str, object]) -> None:
             f"got {open_pr_limit!r}"
         )
 
+        assert entry.get("labels") == DEPENDABOT_LABELS[ecosystem], (
+            f"{ecosystem!r} labels must be {DEPENDABOT_LABELS[ecosystem]!r}, "
+            f"got {entry.get('labels')!r}"
+        )
+        expected_commit = {"prefix": DEPENDABOT_COMMIT_PREFIXES[ecosystem], "include": "scope"}
+        assert entry.get("commit-message") == expected_commit, (
+            f"{ecosystem!r} commit-message must be {expected_commit!r}, "
+            f"got {entry.get('commit-message')!r}"
+        )
+
         slot = _validate_dependabot_schedule(ecosystem, entry.get("schedule"))
         assert slot not in seen_slots, (
             f"{ecosystem!r} schedule slot {slot!r} collides with {seen_slots[slot]!r}"
@@ -4949,9 +4972,21 @@ def test_dependabot_hardening_contract() -> None:
         _validate_dependabot_hardening_contract(bool_pr_limit)
 
     over_cap_pr_limit = copy.deepcopy(config)
-    over_cap_pr_limit["updates"][1]["open-pull-requests-limit"] = 3
+    over_cap_pr_limit["updates"][1]["open-pull-requests-limit"] = 11
     with pytest.raises(AssertionError, match="open-pull-requests-limit"):
         _validate_dependabot_hardening_contract(over_cap_pr_limit)
+
+    # Negative check: missing labels or a non-conventional commit prefix fails in any ecosystem
+    for index in range(len(config["updates"])):
+        missing_labels = copy.deepcopy(config)
+        missing_labels["updates"][index].pop("labels")
+        with pytest.raises(AssertionError, match="labels must be"):
+            _validate_dependabot_hardening_contract(missing_labels)
+
+        wrong_prefix = copy.deepcopy(config)
+        wrong_prefix["updates"][index]["commit-message"]["prefix"] = "bump"
+        with pytest.raises(AssertionError, match="commit-message must be"):
+            _validate_dependabot_hardening_contract(wrong_prefix)
 
     # Negative check: missing schedule day, time, or timezone fails
     missing_day = copy.deepcopy(config)

@@ -103,8 +103,8 @@ def test_workspace_filelock_constraint_and_lockfile_exclude_2026_advisories() ->
     assert all(Version(version) >= Version("4.3.0") for version in versions)
 
 
-def test_duckdb_dependencies_and_lockfile_exclude_unstable_v2_major() -> None:
-    """Unlocked Hatch/pip and locked uv resolutions must exclude duckdb 2.x crashes."""
+def test_duckdb_dependencies_and_lockfile_exclude_crashing_v2_release() -> None:
+    """Fresh and locked installs must skip duckdb 2.0.0, whose exit crashes 2.0.1 fixed."""
     root_pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text())
     core_project = tomllib.loads((ROOT / "packages/core/pyproject.toml").read_text())["project"]
 
@@ -116,11 +116,13 @@ def test_duckdb_dependencies_and_lockfile_exclude_unstable_v2_major() -> None:
         duckdb_req = next(r for r in reqs if r.name == "duckdb")
         assert "1.5.4" in duckdb_req.specifier
         assert "2.0.0" not in duckdb_req.specifier
+        assert "2.0.1" in duckdb_req.specifier
+        assert "3.0.0" not in duckdb_req.specifier
 
     locked = tomllib.loads((ROOT / "uv.lock").read_text())
     versions = [p["version"] for p in locked["package"] if p["name"] == "duckdb"]
     assert versions
-    assert all(Version("1.1.0") <= Version(v) < Version("2.0.0") for v in versions)
+    assert all(Version("2.0.1") <= Version(v) < Version("3.0.0") for v in versions)
 
 
 @pytest.mark.parametrize("proxy", ["socks5://127.0.0.1:1", "socks5h://127.0.0.1:1"])

@@ -1042,3 +1042,24 @@ def test_sdtm_dm_coalescing_fails_closed_when_any_contributing_form_marks_column
         assert rows[0]["Q_CUSTOM"] == "***MASKED***"
         assert rows[0]["SEX"] == "F"
         assert rows[0]["RACE"] == "WHITE"
+
+
+@pytest.mark.parametrize("missing", [None, float("nan"), pd.NA])
+def test_dm_rows_without_a_subject_are_not_merged(missing: Any) -> None:
+    """Missing Subject identifiers never form a shared key, whichever null marker pandas uses."""
+    rows = [
+        {"STUDYID": "S", "DOMAIN": "DM", "USUBJID": usubjid, "SEX": sex}
+        for usubjid, sex in (("A", "M"), (missing, "F"), (missing, "M"))
+    ]
+    assert [row["SEX"] for row in deduplicate_sdtm_rows(rows)] == ["M", "F", "M"]
+
+
+@pytest.mark.parametrize("missing", [None, float("nan"), pd.NA])
+def test_rows_without_a_record_id_are_not_merged(missing: Any) -> None:
+    """Rows with a missing RECORD_ID are kept instead of replacing each other."""
+    rows = [
+        {"STUDYID": "S", "DOMAIN": "AE", "USUBJID": "A", "RECORD_ID": missing, "AETERM": term}
+        for term in ("Headache", "Nausea")
+    ]
+    kept = deduplicate_sdtm_rows(rows, prefer_record_id=True)
+    assert [row["AETERM"] for row in kept] == ["Headache", "Nausea"]

@@ -35,6 +35,8 @@ out ``--simulation``.
 * To use question text as column names, add ``--use-labels``.
 * To add only new and changed Records next time, add ``--incremental``.
 * Personal data is hidden. See :doc:`export_destinations`.
+* DuckDB 1 cannot open a new file made with DuckDB 2. Use DuckDB 2.0.1 or later to open it. Files
+  you already have keep working with both.
 
 Details and Python
 ------------------
