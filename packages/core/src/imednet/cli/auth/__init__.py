@@ -15,7 +15,6 @@ from imednet._profile_resolution import (
     NormalizedAuthMode,
     ProfileResolutionOptions,
     ProfileResolutionSpec,
-    filter_credentials_for_auth_mode,
     resolve_profile_auth,
 )
 from imednet.auth.credentials import Credentials, CredentialStore
@@ -25,7 +24,10 @@ from imednet.auth.stores import (
     VAULT_PASSPHRASE_ENV,
     EncryptedFileCredentialStore,
     KeyringCredentialStore,
+    _describe_store_backend,
+    _select_credentials_auth_mode,
     default_vault_path,
+    inspect_credential_store,
     resolve_credential_store,
 )
 from imednet.config import _read_credential_source, get_dotenv_context
@@ -226,19 +228,6 @@ def _resolve_target_profile(
     return validated, registry.get(validated)
 
 
-def _select_profile_auth_mode(
-    api_key: str | None,
-    security_key: str | None,
-    oidc_token: str | None,
-) -> str | None:
-    """Return ``'oidc'``, ``'api-key'``, or ``None`` for a single filtered credential tier."""
-    if oidc_token:
-        return "oidc"
-    if api_key and security_key:
-        return "api-key"
-    return None
-
-
 def _resolve_profile_status_auth(
     selected_profile: ProfileConfig,
 ) -> tuple[bool, str | None, str | None, bool, NormalizedAuthMode | None]:
@@ -264,7 +253,7 @@ def _resolve_profile_status_auth(
     if resolved.effective_simulation:
         return True, "simulation", "simulation", False, resolved.normalized_auth_mode
 
-    mode = _select_profile_auth_mode(
+    mode = _select_credentials_auth_mode(
         resolved.api_key,
         resolved.security_key,
         resolved.oidc_token,
@@ -306,15 +295,6 @@ def _is_mapping_configured(mapping: Mapping[str, str], var_name: str) -> bool:
 def _is_env_configured(var_name: str) -> bool:
     """Return True when *var_name* is set to a non-empty value in the environment."""
     return _is_mapping_configured(os.environ, var_name)
-
-
-def _describe_store_backend(store: CredentialStore | None) -> str:
-    """Return a human-readable backend identifier without exposing secrets."""
-    if isinstance(store, KeyringCredentialStore):
-        return "keyring"
-    if isinstance(store, EncryptedFileCredentialStore):
-        return "vault"
-    return "none"
 
 
 def _clear_credential_store_entry(
@@ -633,63 +613,23 @@ def _cmd_status(args: argparse.Namespace) -> None:
                 profile_has_partial,
                 profile_normalized_mode,
             ) = _resolve_profile_status_auth(selected_profile)
-        store = _resolve_store_for_command(
-            args,
+        store_status = inspect_credential_store(
+            backend=backend_arg,
+            vault_path=vault_path_arg,
+            vault_key=getattr(args, "vault_key", None),
+            vault_passphrase=getattr(args, "vault_passphrase", None),
             profile=active_profile_name,
-            for_write=False,
+            auth_mode=profile_normalized_mode,
+            raise_on_config_error=True,
         )
     except ConfigurationError as exc:
         print_error(f"Configuration Error: {redact_cli_secrets(str(exc))}")
         sys.exit(1)
 
-    backend_name = _describe_store_backend(store)
-    store_state = "unconfigured"
-    store_auth_mode: str | None = None
-    vault_permissions: str | None = None
-
-    if isinstance(store, EncryptedFileCredentialStore):
-        if not store.path.exists():
-            store_state = "empty"
-        else:
-            vault_permissions = store.file_mode_octal()
-            if not store.has_unlock_material():
-                store_state = "locked"
-            else:
-                try:
-                    snapshot = store.get_credentials()
-                except Exception:
-                    store_state = "error"
-                else:
-                    if snapshot is None:
-                        store_state = "empty"
-                    else:
-                        store_state = "configured"
-                        store_auth_mode = _select_profile_auth_mode(
-                            *filter_credentials_for_auth_mode(
-                                snapshot.api_key,
-                                snapshot.security_key,
-                                snapshot.oidc_token,
-                                auth_mode=profile_normalized_mode,
-                            )
-                        )
-    elif isinstance(store, KeyringCredentialStore):
-        try:
-            snapshot = store.get_credentials()
-        except Exception:
-            store_state = "error"
-        else:
-            if snapshot is None:
-                store_state = "empty"
-            else:
-                store_state = "configured"
-                store_auth_mode = _select_profile_auth_mode(
-                    *filter_credentials_for_auth_mode(
-                        snapshot.api_key,
-                        snapshot.security_key,
-                        snapshot.oidc_token,
-                        auth_mode=profile_normalized_mode,
-                    )
-                )
+    backend_name = store_status.backend
+    store_state = store_status.state
+    store_auth_mode = store_status.auth_mode
+    vault_permissions = store_status.vault_permissions
 
     has_shell_credentials = has_env_oidc or (has_env_api and has_env_security)
     has_store_credentials = store_state == "configured" and store_auth_mode is not None

@@ -1251,3 +1251,157 @@ def test_encrypted_vault_resolve_write_material_validation(tmp_path: Path) -> No
 
     with pytest.raises(ValueError, match="Unsupported vault KDF"):
         key_only._resolve_write_material(preferred_kdf="argon2id")
+
+
+def test_inspect_credential_store_vault_states_and_auth_mode_filtering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """inspect_credential_store reports empty, configured, locked, unconfigured, and error states safely."""
+    from imednet.auth.stores import CredentialStoreStatus, inspect_credential_store
+
+    vault_path = tmp_path / "inspect_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    wrong_key = Fernet.generate_key().decode("ascii")
+
+    # 1. Disabled backend -> unconfigured
+    assert inspect_credential_store(backend="none", profile="uat") == CredentialStoreStatus(
+        backend="none",
+        state="unconfigured",
+        source="none",
+        auth_mode=None,
+        vault_permissions=None,
+    )
+
+    # 2. Missing vault file -> empty
+    assert inspect_credential_store(
+        backend="vault", vault_path=vault_path, profile="uat"
+    ) == CredentialStoreStatus(
+        backend="vault",
+        state="empty",
+        source="none",
+        auth_mode=None,
+        vault_permissions=None,
+    )
+
+    # Populate vault with api-key for uat and oidc for prod
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat").set_credentials(
+        Credentials(
+            api_key="inspect-uat-api-secret",  # pragma: allowlist secret
+            security_key="inspect-uat-sec-secret",  # pragma: allowlist secret
+        )
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod").set_credentials(
+        Credentials(
+            oidc_token="inspect-prod-oidc-secret",  # pragma: allowlist secret
+        )
+    )
+
+    # 3. Unlocked vault -> configured with resolved auth_mode
+    uat_status = inspect_credential_store(
+        backend="vault", vault_path=vault_path, vault_key=fernet_key, profile="uat"
+    )
+    assert uat_status.backend == "vault"
+    assert uat_status.state == "configured"
+    assert uat_status.source == "vault"
+    assert uat_status.auth_mode == "api-key"
+    assert "inspect-uat-api-secret" not in repr(uat_status)
+
+    prod_status = inspect_credential_store(
+        backend="vault", vault_path=vault_path, vault_key=fernet_key, profile="prod"
+    )
+    assert prod_status.backend == "vault"
+    assert prod_status.state == "configured"
+    assert prod_status.source == "vault"
+    assert prod_status.auth_mode == "oidc"
+    assert "inspect-prod-oidc-secret" not in repr(prod_status)
+
+    # 4. Profile absent from existing unlocked vault -> empty (preserving vault_permissions)
+    missing_prof = inspect_credential_store(
+        backend="vault", vault_path=vault_path, vault_key=fernet_key, profile="staging"
+    )
+    assert missing_prof.backend == "vault"
+    assert missing_prof.state == "empty"
+    assert missing_prof.source == "none"
+    assert missing_prof.auth_mode is None
+    assert missing_prof.vault_permissions is not None
+
+    # 5. Auth mode mismatch filters out stored credentials -> configured state, source none
+    filtered_status = inspect_credential_store(
+        backend="vault",
+        vault_path=vault_path,
+        vault_key=fernet_key,
+        profile="uat",
+        auth_mode="oidc",
+    )
+    assert filtered_status.state == "configured"
+    assert filtered_status.source == "none"
+    assert filtered_status.auth_mode is None
+
+    # 6. Locked vault (no key/passphrase) -> locked without prompting
+    locked_status = inspect_credential_store(backend="vault", vault_path=vault_path, profile="uat")
+    assert locked_status.backend == "vault"
+    assert locked_status.state == "locked"
+    assert locked_status.source == "none"
+    assert locked_status.auth_mode is None
+    assert locked_status.vault_permissions is not None
+
+    # 7. Wrong key -> error
+    error_status = inspect_credential_store(
+        backend="vault", vault_path=vault_path, vault_key=wrong_key, profile="uat"
+    )
+    assert error_status.backend == "vault"
+    assert error_status.state == "error"
+    assert error_status.source == "none"
+    assert error_status.auth_mode is None
+
+    # 8. Invalid backend ConfigurationError -> error when raise_on_config_error=False, raises when True
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "bogus-backend")
+    bad_cfg_status = inspect_credential_store(profile="uat")
+    assert bad_cfg_status == CredentialStoreStatus(
+        backend="none",
+        state="error",
+        source="none",
+        auth_mode=None,
+        vault_permissions=None,
+    )
+    with pytest.raises(ConfigurationError, match="Invalid credential backend"):
+        inspect_credential_store(profile="uat", raise_on_config_error=True)
+
+
+def test_inspect_credential_store_keyring_configured_empty_and_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """inspect_credential_store handles keyring configured, empty, and runtime read errors."""
+    from imednet.auth.stores import inspect_credential_store
+
+    fake_kr = FakeKeyringBackend()
+    monkeypatch.setattr(KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: True))
+    monkeypatch.setattr(KeyringCredentialStore, "_resolve_backend", lambda self: fake_kr)
+
+    empty = inspect_credential_store(backend="keyring", profile="uat")
+    assert empty.backend == "keyring"
+    assert empty.state == "empty"
+    assert empty.source == "none"
+    assert empty.auth_mode is None
+
+    KeyringCredentialStore(profile="uat", backend=fake_kr).set_credentials(
+        Credentials(
+            api_key="kr-inspect-api",  # pragma: allowlist secret
+            security_key="kr-inspect-sec",  # pragma: allowlist secret
+        )
+    )
+    configured = inspect_credential_store(backend="keyring", profile="uat")
+    assert configured.backend == "keyring"
+    assert configured.state == "configured"
+    assert configured.source == "keyring"
+    assert configured.auth_mode == "api-key"
+
+    def _boom(_self: KeyringCredentialStore) -> Credentials | None:
+        raise RuntimeError("keyring daemon locked")
+
+    monkeypatch.setattr(KeyringCredentialStore, "get_credentials", _boom)
+    errored = inspect_credential_store(backend="keyring", profile="uat")
+    assert errored.backend == "keyring"
+    assert errored.state == "error"
+    assert errored.source == "none"
+    assert errored.auth_mode is None
