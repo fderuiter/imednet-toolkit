@@ -66,7 +66,7 @@ duckdb = ["duckdb>=1.1.0,!=2.0.0,<3.0.0"]
 export = [
     "pandas>=2.2.3,<4.0.0",
     "sqlalchemy>=2.0,<3.0",
-    "pyarrow>=14.0.1,<27.0.0",
+    "pyarrow>=14.0.1,<28.0.0",
     "openpyxl>=3.1,<4.0",
     "duckdb>=1.1.0,!=2.0.0,<3.0.0",
     "imednet-workflows"
@@ -74,7 +74,7 @@ export = [
 keyring = ["keyring>=25.0.0,<26.0.0"]
 mongodb = ["imednet-plugins-sinks", "pymongo>=4.0,<5.0"]
 neo4j = ["imednet-plugins-sinks", "neo4j>=6.2.0,<7.0.0"]
-snowflake = ["imednet-plugins-sinks", "snowflake-connector-python>=3.0.0,<6.0.0", "pyarrow>=14.0.1,<27.0.0"]
+snowflake = ["imednet-plugins-sinks", "snowflake-connector-python>=3.0.0,<6.0.0", "pyarrow>=14.0.1,<28.0.0"]
 tui = ["imednet-tui"]
 
 [build-system]
