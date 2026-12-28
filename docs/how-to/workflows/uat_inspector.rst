@@ -1,6 +1,8 @@
 Study Schema Inspector
 ======================
 
+.. include:: /_includes/source_install.rst
+
 The :class:`~imednet_workflows.uat.StudySchemaInspector` plugin (registered under
 ``imednet.workflows`` as ``uat_inspector`` and accessible via
 ``sdk.workflows.uat_inspector``) fetches and indexes ``Form``, ``Variable``,

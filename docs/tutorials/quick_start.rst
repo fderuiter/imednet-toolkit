@@ -10,19 +10,10 @@ Installation
 
 .. code-block:: bash
 
-   # PyPI release
-   pip install imednet
+   pip install "imednet[cli]>=2"
 
-.. include:: /_includes/install_extensions.rst
-
-.. code-block:: bash
-
-   # Workflow plugin package
-   pip install imednet-workflows
-
-   # Airflow provider package (core hook/operator/sensor support)
-   pip install "apache-airflow>=3.2.0,<4.0.0" apache-airflow-providers-imednet
-
+:doc:`/how-to/install` covers virtual environments, and the source install that exports,
+workflows, sign-in and the terminal interface need.
 
 Basic Usage
 -----------
@@ -41,17 +32,15 @@ Export your credentials to your shell environment (or enable offline simulation 
 CLI Profiles, Authentication, and TUI
 -------------------------------------
 
-You can also manage named profiles in ``~/.imednet/config.toml``, store credentials
-securely with ``imednet auth`` (requires ``pip install "imednet[keyring]"`` or
-``pip install "imednet[crypto]"``), and set a default ``Study`` for both the CLI and TUI:
+With the :ref:`source install <install-from-source>`, you can also manage named profiles in
+``~/.imednet/config.toml``, store credentials securely with ``imednet auth``, and set a default ``Study`` for both the CLI and TUI:
 
 .. code-block:: bash
 
    # Create and activate an offline simulation profile with a default study
    imednet profile add demo --simulation-mode --study-key DEMO-STUDY --use
 
-   # Or install a credential backend and store live credentials
-   pip install "imednet[keyring]"  # or: pip install "imednet[crypto]"
+   # Or store live credentials
    imednet auth login
    imednet auth status
 
@@ -85,7 +74,7 @@ Offline Simulation Example
 --------------------------
 
 You can try the SDK without live API credentials by passing ``simulation_mode=True``.
-This example targets ``imednet`` |release|. Check the version in the same Python
+This example needs ``imednet`` 2.1.0 or later. Check the version in the same Python
 environment where you run the example:
 
 .. code-block:: bash

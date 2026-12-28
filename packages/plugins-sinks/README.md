@@ -6,27 +6,15 @@ Requires Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`). Python 3.11 support has be
 
 ## Install
 
-### Published PyPI Releases
-
-Install the package and optional destination drivers from PyPI:
-
-```bash
-pip install imednet-plugins-sinks
-pip install "imednet-plugins-sinks[mongodb]"
-pip install "imednet-plugins-sinks[neo4j]"
-pip install "imednet-plugins-sinks[snowflake]"
-pip install "imednet-plugins-sinks[all]"
-```
-
-### Source Checkout
-
-From a local repository checkout:
+This package is not on PyPI yet. Install it from source:
 
 ```bash
 git clone https://github.com/fderuiter/imednet-toolkit.git
 cd imednet-toolkit
-pip install -e ./packages/plugins-sinks
+pip install "./packages/core[mongodb,neo4j,snowflake]" ./packages/plugins-sinks ./packages/plugins-workflows
 ```
+
+Keep only the databases you use inside the brackets. See the [install guide](https://fderuiter.github.io/imednet-toolkit/how-to/install.html) for the other packages and for help.
 
 ## Programmatic Usage
 

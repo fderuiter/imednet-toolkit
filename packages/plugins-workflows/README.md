@@ -4,23 +4,15 @@ Workflow plugin package for the iMednet Python SDK.
 
 ## Install
 
-### Published PyPI Release
-
-Install the package via `pip` using the public package distribution name:
-
-```bash
-pip install imednet-workflows
-```
-
-### Source Checkout
-
-From a local repository checkout:
+This package is not on PyPI yet. Install it from source:
 
 ```bash
 git clone https://github.com/fderuiter/imednet-toolkit.git
 cd imednet-toolkit
-pip install -e ./packages/plugins-workflows
+pip install "./packages/core[export]" ./packages/plugins-workflows
 ```
+
+See the [install guide](https://fderuiter.github.io/imednet-toolkit/how-to/install.html) for the other packages and for help.
 
 **Required Dependencies:**
 Requires Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`), `imednet`, `pandas`,

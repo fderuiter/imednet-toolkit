@@ -1,6 +1,8 @@
 Data Extraction Workflow
 ========================
 
+.. include:: /_includes/source_install.rst
+
 The :class:`~imednet_workflows.data_extraction.DataExtractionWorkflow` plugin
 (registered under ``imednet.workflows`` as ``data_extraction`` and accessible via
 ``sdk.workflows.data_extraction``) combines filtering across ``Subject``, ``Visit``,

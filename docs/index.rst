@@ -373,6 +373,7 @@ This documentation is organized according to the Diátaxis framework into four m
    :hidden:
    :caption: How-to Guides:
 
+   how-to/install
    how-to/cli
    how-to/upgrading_to_v2
    how-to/troubleshooting

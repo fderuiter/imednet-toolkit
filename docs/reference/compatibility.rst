@@ -3,7 +3,7 @@ Package compatibility and release policy
 
 The five distributions ship independently. Release-please owns their versions,
 package tags and release notes. A workspace checkout is a development environment,
-not an installable substitute for any published extension. Current 2.x contracts
+not a published release. Current 2.x contracts
 use semantic versioning even while the core classifier remains Beta. When
 migrating from earlier major releases, follow :doc:`/how-to/upgrading_to_v2`.
 
@@ -38,7 +38,7 @@ verification before being advertised. Do not override vendor bounds to force a
 combination. Retire a Python line or raise required dependency floors in a major
 release, with a documented migration and security exception approved by the maintainer.
 
-**Breaking support change (CPython 3.11 removed):** All five published
+**Breaking support change (CPython 3.11 removed):** All five
 distributions and workspace development/documentation checkouts require
 Python ``>=3.12,<3.15`` (CPython 3.12, 3.13, and 3.14). CPython 3.11 support
 has been retired by maintainer decision. Recreate Python 3.11 or older virtual
@@ -47,13 +47,8 @@ environments with a supported interpreter, then run
 constraints and the independent lockfile audit are documented in
 :doc:`security_exceptions`.
 
-Install core with ``pip install imednet``. Use ``imednet[cli]`` for optional dotenv
-and logging helpers, ``imednet[export]`` for tabular workflows, or
-``imednet[mongodb]``, ``imednet[neo4j]``, ``imednet[snowflake]`` for sinks.
-``imednet-tui`` and the ``imednet[tui]`` extra are not yet tagged on PyPI; install them
-from a repository source checkout with
-``pip install -e ./packages/plugins-tui -e "./packages/core[tui]"``.
-Install the Airflow distribution separately. Extras are dependency bundles, not
+Only ``imednet`` is on PyPI today. :doc:`/how-to/install` has the install commands and shows
+which features need the source install. Extras are dependency bundles, not
 separate versions or guarantees that external services are configured.
 
 Public surfaces and deprecation

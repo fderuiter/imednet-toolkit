@@ -306,12 +306,8 @@ def _populate_subparsers(
 
         def workflows_stub(args: argparse.Namespace) -> None:
             print(
-                "The workflows plugin is not installed. Install it with:\n"
-                "  pip install imednet-workflows\n"
-                "Or install the export extra (which includes imednet-workflows):\n"
-                "  pip install 'imednet[export]'\n"
-                "From a repository source checkout:\n"
-                '  pip install -e ./packages/plugins-workflows -e "./packages/core[export]"',
+                "The workflows plugin (imednet-workflows) is not installed. To install it, see\n"
+                "  https://fderuiter.github.io/imednet-toolkit/how-to/install.html",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -326,9 +322,8 @@ def _populate_subparsers(
 
         def tui_stub(args: argparse.Namespace) -> None:
             print(
-                "The terminal interface plugin (imednet-tui) is not installed and is not yet "
-                "published on PyPI. Install it from a repository source checkout:\n"
-                '  pip install -e ./packages/plugins-tui -e "./packages/core[tui]"',
+                "The terminal interface plugin (imednet-tui) is not installed. To install it, see\n"
+                "  https://fderuiter.github.io/imednet-toolkit/how-to/install.html",
                 file=sys.stderr,
             )
             sys.exit(1)

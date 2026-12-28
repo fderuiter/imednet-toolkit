@@ -1,6 +1,8 @@
 DuckDB Integration
 ==================
 
+.. include:: /_includes/source_install.rst
+
 This guide covers the DuckDB and Hive-partitioned Parquet export paths for analytical
 workloads.
 
@@ -9,17 +11,6 @@ For destination-selection guidance across MongoDB, Neo4j, and Snowflake, see
 
 For record-to-DataFrame mapping internals, see :doc:`record_mapping`.
 For workflow interaction patterns, see :doc:`/explanation/workflow_interactions`.
-
-Installation
-------------
-
-.. code-block:: bash
-
-   # Minimal DuckDB-only install
-   pip install 'imednet[duckdb]'
-
-   # Full analytical stack (includes pandas, pyarrow, sqlalchemy, openpyxl, duckdb)
-   pip install 'imednet[export]'
 
 `export_to_duckdb` quickstart
 -----------------------------

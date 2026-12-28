@@ -1,6 +1,8 @@
 Snowflake Export Example
 ========================
 
+.. include:: /_includes/source_install.rst
+
 Export Study Records to Snowflake using staged Parquet and ``MERGE INTO`` / ``COPY INTO``.
 
 Prerequisites
@@ -10,7 +12,8 @@ Prerequisites
 
   .. code-block:: bash
 
-     pip install 'imednet[snowflake]'
+     # In your source checkout
+     pip install "./packages/core[snowflake]" ./packages/plugins-sinks ./packages/plugins-workflows
 
 * Access to a Snowflake account with an internal stage and sufficient privileges to
   execute ``PUT`` and ``COPY INTO``.

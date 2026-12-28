@@ -1,6 +1,8 @@
 Chunked Record Pipeline Guide
 =============================
 
+.. include:: /_includes/source_install.rst
+
 :class:`~imednet_workflows.chunked_pipeline.ChunkedRecordPipeline` and
 :func:`~imednet_workflows.chunked_pipeline.iter_chunks` process large ``Study``
 ``Record`` streams in bounded-memory slices (default ``5,000`` items per chunk)

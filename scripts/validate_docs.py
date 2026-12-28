@@ -1467,84 +1467,28 @@ def _normalize_dist_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name.strip()).lower()
 
 
-def _discover_published_tag_extras(
-    repo_root: Path,
-) -> tuple[dict[str, str], dict[str, set[str]], set[str]] | None:
-    """Discover latest <package>-v* git tags and their declared extras for workspace packages."""
-    packages_dir = repo_root / "packages"
-    if not packages_dir.is_dir():
-        return {}, {}, set()
-
-    workspace_manifests: dict[str, str] = {}
-    for pyproject_path in sorted(packages_dir.glob("*/pyproject.toml")):
-        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-        raw_name = data.get("project", {}).get("name")
-        if isinstance(raw_name, str) and raw_name.strip():
-            norm_name = _normalize_dist_name(raw_name)
-            workspace_manifests[norm_name] = pyproject_path.relative_to(repo_root).as_posix()
-
-    if not workspace_manifests:
-        return {}, {}, set()
-
-    tag_proc = subprocess.run(
-        ["git", "-C", str(repo_root), "tag", "-l"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if tag_proc.returncode != 0:
-        print(f"Warning: Unable to list git tags in {repo_root}: {tag_proc.stderr.strip()}")
+def _load_pypi_status(repo_root: Path) -> dict[str, dict[str, Any] | None] | None:
+    """Load docs/pypi_status.json, or return None after reporting what is wrong with it."""
+    status_path = repo_root / "docs" / "pypi_status.json"
+    if not status_path.is_file():
+        print(f"Error: {status_path} not found. Run 'python scripts/pypi_status.py --write'.")
         return None
-
-    all_tags = [line.strip() for line in tag_proc.stdout.splitlines() if line.strip()]
-    latest_tags: dict[str, tuple[Version, str]] = {}
-    for tag in all_tags:
-        for pkg_name in workspace_manifests:
-            prefix = f"{pkg_name}-v"
-            if tag.startswith(prefix):
-                ver_str = tag[len(prefix) :]
-                try:
-                    parsed_ver = Version(ver_str)
-                except InvalidVersion:
-                    continue
-                current = latest_tags.get(pkg_name)
-                if current is None or parsed_ver > current[0]:
-                    latest_tags[pkg_name] = (parsed_ver, tag)
-
-    if not latest_tags:
-        shallow_proc = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "--is-shallow-repository"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if shallow_proc.returncode == 0 and shallow_proc.stdout.strip() == "true":
-            print(
-                "Warning: Shallow git checkout has no '<package>-v*' tags; skipping tag parity check."
-            )
-            return None
-
-    tag_names: dict[str, str] = {}
-    published_extras: dict[str, set[str]] = {}
-    for pkg_name, (_, tag_name) in latest_tags.items():
-        manifest_rel = workspace_manifests[pkg_name]
-        show_proc = subprocess.run(
-            ["git", "-C", str(repo_root), "show", f"{tag_name}:{manifest_rel}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if show_proc.returncode != 0:
-            continue
-        tag_data = tomllib.loads(show_proc.stdout)
-        opt_deps = tag_data.get("project", {}).get("optional-dependencies", {})
-        extras_set = (
-            {str(k).strip().lower() for k in opt_deps} if isinstance(opt_deps, dict) else set()
-        )
-        tag_names[pkg_name] = tag_name
-        published_extras[pkg_name] = extras_set
-
-    return tag_names, published_extras, set(workspace_manifests.keys())
+    status: dict[str, dict[str, Any] | None] = json.loads(status_path.read_text(encoding="utf-8"))
+    names = {
+        _normalize_dist_name(tomllib.loads(path.read_text(encoding="utf-8"))["project"]["name"])
+        for path in (repo_root / "packages").glob("*/pyproject.toml")
+    }
+    missing = sorted(names - status.keys())
+    if missing:
+        print(f"Error: {status_path} does not list {', '.join(missing)}.")
+        return None
+    install_page = repo_root / "docs" / "how-to" / "install.rst"
+    core = status.get("imednet")
+    page = install_page.read_text(encoding="utf-8") if install_page.is_file() else None
+    if core and page is not None and f"``imednet`` {core['version']}" not in page:
+        print(f"Error: {install_page} does not name imednet {core['version']}, now on PyPI.")
+        return None
+    return status
 
 
 def _extract_pip_install_specs(cmd_text: str) -> list[tuple[str, list[str]]]:
@@ -1642,31 +1586,29 @@ def _validate_pypi_install_specs(
     file_path: Path,
     lineno: int,
     context_label: str,
-    workspace_pkgs: set[str],
-    published_extras: dict[str, set[str]],
-    latest_tag_names: dict[str, str],
+    pypi_status: dict[str, dict[str, Any] | None],
 ) -> tuple[int, bool]:
-    """Validate extracted pip install specs against published workspace tags."""
+    """Validate extracted pip install specs against what PyPI offers."""
     checked = 0
     has_errors = False
     for pkg_norm, extras in specs:
-        if pkg_norm not in workspace_pkgs:
+        if pkg_norm not in pypi_status:
             continue
         checked += 1
-        if pkg_norm not in published_extras:
+        release = pypi_status[pkg_norm]
+        if release is None:
             print(
-                f"Error: Unpublished workspace package '{pkg_norm}' in {context_label} "
-                f"at {file_path}:{lineno} (no '{pkg_norm}-v*' git tag exists)."
+                f"Error: '{pkg_norm}' in {context_label} at {file_path}:{lineno} is not on PyPI. "
+                "Show the install from source instead."
             )
             has_errors = True
             continue
-        allowed_extras = published_extras[pkg_norm]
         for extra in extras:
-            if extra not in allowed_extras:
+            if extra not in release["extras"]:
                 print(
-                    f"Error: Unreleased extra '{pkg_norm}[{extra}]' in {context_label} "
-                    f"at {file_path}:{lineno} (latest tag {latest_tag_names[pkg_norm]} "
-                    f"declares extras: {sorted(allowed_extras)})."
+                    f"Error: '{pkg_norm}[{extra}]' in {context_label} at {file_path}:{lineno} "
+                    f"does not install from PyPI (release {release['version']} offers: "
+                    f"{', '.join(release['extras'])}). Show the install from source instead."
                 )
                 has_errors = True
     return checked, has_errors
@@ -1675,9 +1617,7 @@ def _validate_pypi_install_specs(
 def _check_markdown_pypi_installs(
     md_path: Path,
     *,
-    workspace_pkgs: set[str],
-    published_extras: dict[str, set[str]],
-    latest_tag_names: dict[str, str],
+    pypi_status: dict[str, dict[str, Any] | None],
 ) -> tuple[int, bool]:
     """Scan a Markdown file for PyPI install commands outside source-checkout sections."""
     lines = md_path.read_text(encoding="utf-8").splitlines()
@@ -1719,9 +1659,7 @@ def _check_markdown_pypi_installs(
                     file_path=md_path,
                     lineno=cmd_lineno,
                     context_label="PyPI install block",
-                    workspace_pkgs=workspace_pkgs,
-                    published_extras=published_extras,
-                    latest_tag_names=latest_tag_names,
+                    pypi_status=pypi_status,
                 )
                 checked_specs += checked
                 has_errors = has_errors or err
@@ -1737,9 +1675,7 @@ def _check_markdown_pypi_installs(
                     file_path=md_path,
                     lineno=i + 1,
                     context_label="inline PyPI install",
-                    workspace_pkgs=workspace_pkgs,
-                    published_extras=published_extras,
-                    latest_tag_names=latest_tag_names,
+                    pypi_status=pypi_status,
                 )
                 checked_specs += checked
                 has_errors = has_errors or err
@@ -1756,9 +1692,7 @@ _RST_INLINE_CODE_SPAN_RE = re.compile(r"``([^`]+)``")
 def _check_rst_pypi_installs(
     rst_path: Path,
     *,
-    workspace_pkgs: set[str],
-    published_extras: dict[str, set[str]],
-    latest_tag_names: dict[str, str],
+    pypi_status: dict[str, dict[str, Any] | None],
 ) -> tuple[int, bool]:
     """Scan an RST file for PyPI install commands in shell code blocks and inline code."""
     lines = rst_path.read_text(encoding="utf-8").splitlines()
@@ -1798,9 +1732,7 @@ def _check_rst_pypi_installs(
                     file_path=rst_path,
                     lineno=cmd_lineno,
                     context_label="Sphinx PyPI install block",
-                    workspace_pkgs=workspace_pkgs,
-                    published_extras=published_extras,
-                    latest_tag_names=latest_tag_names,
+                    pypi_status=pypi_status,
                 )
                 checked_specs += checked
                 has_errors = has_errors or err
@@ -1815,9 +1747,7 @@ def _check_rst_pypi_installs(
                 file_path=rst_path,
                 lineno=i + 1,
                 context_label="inline Sphinx PyPI install",
-                workspace_pkgs=workspace_pkgs,
-                published_extras=published_extras,
-                latest_tag_names=latest_tag_names,
+                pypi_status=pypi_status,
             )
             checked_specs += checked
             has_errors = has_errors or err
@@ -1828,11 +1758,9 @@ def _check_rst_pypi_installs(
 def _check_tui_stub_pypi_installs(
     cli_init_path: Path,
     *,
-    workspace_pkgs: set[str],
-    published_extras: dict[str, set[str]],
-    latest_tag_names: dict[str, str],
+    pypi_status: dict[str, dict[str, Any] | None],
 ) -> tuple[int, bool]:
-    """Scan ``tui_stub`` string literals in ``imednet/cli/__init__.py`` for untagged PyPI installs."""
+    """Scan ``tui_stub`` string literals in ``imednet/cli/__init__.py`` for installs PyPI cannot satisfy."""
     try:
         source = cli_init_path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(cli_init_path))
@@ -1856,30 +1784,22 @@ def _check_tui_stub_pypi_installs(
                             file_path=cli_init_path,
                             lineno=child.lineno,
                             context_label="tui_stub fallback guidance",
-                            workspace_pkgs=workspace_pkgs,
-                            published_extras=published_extras,
-                            latest_tag_names=latest_tag_names,
+                            pypi_status=pypi_status,
                         )
                         checked_specs += checked
                         has_errors = has_errors or err
     return checked_specs, has_errors
 
 
-def check_pypi_install_tags(repo_root: Path | None = None) -> bool:
-    """Verify PyPI install commands in READMEs, docs/, and tui_stub advertise only published <package>-v* tags."""
-    print(
-        "Checking README, docs, and tui_stub PyPI install commands against published <package>-v* git tags..."
-    )
+def check_pypi_installs(repo_root: Path | None = None) -> bool:
+    """Verify that PyPI install commands in READMEs, docs/ and tui_stub work today."""
+    print("Checking documented PyPI install commands against docs/pypi_status.json...")
     root = repo_root or REPO_ROOT
     if not (root / "packages").is_dir():
         print(f"Error: Path {root / 'packages'} not found.")
         return True
-    discovered = _discover_published_tag_extras(root)
-    if discovered is None:
-        return False
-    latest_tag_names, published_extras, workspace_pkgs = discovered
-    if not workspace_pkgs:
-        print(f"Error: No workspace packages found under {root / 'packages'}.")
+    pypi_status = _load_pypi_status(root)
+    if pypi_status is None:
         return True
 
     md_files: list[Path] = []
@@ -1903,19 +1823,10 @@ def check_pypi_install_tags(repo_root: Path | None = None) -> bool:
     has_errors = False
     checked_specs = 0
 
-    docs_workspace_pkgs = workspace_pkgs & {"imednet", "imednet-tui"}
-
     for md_path in md_files:
-        target_pkgs = (
-            docs_workspace_pkgs
-            if docs_dir.is_dir() and md_path.is_relative_to(docs_dir)
-            else workspace_pkgs
-        )
         checked, err = _check_markdown_pypi_installs(
             md_path,
-            workspace_pkgs=target_pkgs,
-            published_extras=published_extras,
-            latest_tag_names=latest_tag_names,
+            pypi_status=pypi_status,
         )
         checked_specs += checked
         has_errors = has_errors or err
@@ -1923,9 +1834,7 @@ def check_pypi_install_tags(repo_root: Path | None = None) -> bool:
     for rst_path in rst_files:
         checked, err = _check_rst_pypi_installs(
             rst_path,
-            workspace_pkgs=docs_workspace_pkgs,
-            published_extras=published_extras,
-            latest_tag_names=latest_tag_names,
+            pypi_status=pypi_status,
         )
         checked_specs += checked
         has_errors = has_errors or err
@@ -1934,17 +1843,13 @@ def check_pypi_install_tags(repo_root: Path | None = None) -> bool:
     if cli_init_path.is_file():
         checked, err = _check_tui_stub_pypi_installs(
             cli_init_path,
-            workspace_pkgs=docs_workspace_pkgs,
-            published_extras=published_extras,
-            latest_tag_names=latest_tag_names,
+            pypi_status=pypi_status,
         )
         checked_specs += checked
         has_errors = has_errors or err
 
     if not has_errors:
-        print(
-            f"PyPI install tag check passed ({checked_specs} published package/extra spec(s) verified)."
-        )
+        print(f"PyPI install check passed ({checked_specs} command(s) match what PyPI offers).")
     return has_errors
 
 
@@ -5027,7 +4932,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     packages_failed = check_packages_registered()
     docs_failed = check_package_docs()
     governance_failed = check_governance_and_issue_templates()
-    pypi_tags_failed = check_pypi_install_tags()
+    pypi_tags_failed = check_pypi_installs()
     release_please_failed = check_release_please_parity(
         html_dir=args.html_dir,
         require_html=args.require_html,

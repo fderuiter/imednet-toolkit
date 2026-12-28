@@ -33,9 +33,8 @@ def test_tui_fallback_when_plugin_missing(monkeypatch, capsys):
     assert exc_info.value.code == 1
     _, err = capsys.readouterr()
     assert "The terminal interface plugin (imednet-tui) is not installed" in err
-    assert "source checkout" in err
-    assert 'pip install -e ./packages/plugins-tui -e "./packages/core[tui]"' in err
-    assert "pip install 'imednet[tui]'" not in err
+    assert "how-to/install.html" in err
+    assert "pip install" not in err
 
 
 def test_tui_plugin_registered_and_run(monkeypatch):

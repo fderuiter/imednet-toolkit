@@ -6,7 +6,8 @@ Regulatory Compliance Auditors and Data Engineers use ``imednet`` and
 ``imednet-workflows`` to retrieve immutable ``RecordRevision`` histories,
 verify monotonic 21 CFR Part 11 audit chains, enforce secure-by-default PHI
 ``Variable`` masking on exports, track configuration provenance, and inspect
-WCAG 2.1 Level AA conformance disclosures.
+WCAG 2.1 Level AA conformance disclosures. The sections that import
+``imednet_workflows`` need the :ref:`source install <install-from-source>`.
 
 .. seealso::
    * :doc:`duckdb_integration` — Ingest ``RecordRevision`` audit logs into ``bronze_revisions`` and materialize deduplicated ``record_revisions``, ``silver_current_state``, and SCD Type 2 ``silver_records_history`` views in DuckDB.

@@ -1,6 +1,8 @@
 UAT Workflow Guide
 ==================
 
+.. include:: /_includes/source_install.rst
+
 The UAT (User Acceptance Testing) workflow (:class:`~imednet_workflows.uat.UATWorkflow`, also registered under ``imednet.workflows`` as ``uat`` via ``sdk.workflows.uat``) automates the end-to-end process of inspecting a ``Study``, generating a test specification, producing synthetic test ``Record`` payloads, submitting them to the API, and monitoring asynchronous ``Job`` batches until completion.
 
 Visual Workflow
