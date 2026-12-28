@@ -9,7 +9,7 @@ import re
 import sys
 import weakref
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from typing import Any
+from typing import Any, Literal
 
 from imednet.constants import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from imednet.utils.filters import (
@@ -370,6 +370,76 @@ STUDY_KEY_ENV = "IMEDNET_STUDY_KEY"
 
 def _is_blank_arg(val: str | None) -> bool:
     return val is None or not str(val).strip()
+
+
+def resolve_study_key_with_source(
+    *,
+    profile: str | None = None,
+    strict_profile: bool = False,
+    dotenv_values: Mapping[str, str] | None = None,
+) -> tuple[
+    str | None, Literal["env", "profile", "config", "session", "dotenv", "none"], str | None, str
+]:
+    """Resolve ``(study_key, source, active_profile, config_path)`` with strict profile isolation."""
+    from imednet.config import get_dotenv_context
+    from imednet.core.context import get_profile_context
+    from imednet.errors.validation import ConfigurationError
+    from imednet.profiles import (
+        PROFILE_ENV,
+        default_config_path,
+        load_config_registry,
+    )
+
+    from .profiles import SessionStateStore
+
+    registry = load_config_registry()
+    config_path = str(registry.source_path or default_config_path())
+
+    requested_profile = (
+        profile.strip()
+        if isinstance(profile, str) and profile.strip()
+        else (
+            (get_profile_context() or "").strip() or os.environ.get(PROFILE_ENV, "").strip() or None
+        )
+    )
+    if requested_profile is not None:
+        if strict_profile and requested_profile not in registry.profiles:
+            raise ConfigurationError(
+                f"Profile {requested_profile!r} is not defined in '{config_path}'"
+            )
+        active_profile: str | None = requested_profile
+    elif registry.active_profile:
+        active_profile = registry.active_profile
+    else:
+        active_profile = None
+
+    env_study = (os.environ.get(STUDY_KEY_ENV) or "").strip()
+    if env_study:
+        return env_study, "env", active_profile, config_path
+
+    toml_study = registry.resolve_study_key(active_profile)
+    if toml_study:
+        return (
+            toml_study,
+            "profile" if active_profile is not None else "config",
+            active_profile,
+            config_path,
+        )
+
+    session_study = SessionStateStore().resolve_study_key(
+        active_profile,
+        allow_active_fallback=active_profile is None,
+    )
+    if session_study:
+        return session_study, "session", active_profile, config_path
+
+    if active_profile is None:
+        resolved_dotenv = dotenv_values if dotenv_values is not None else get_dotenv_context()
+        dotenv_study = (resolved_dotenv.get(STUDY_KEY_ENV) or "").strip()
+        if dotenv_study:
+            return dotenv_study, "dotenv", None, config_path
+
+    return None, "none", active_profile, config_path
 
 
 def _resolve_fallback_study_key(args: argparse.Namespace) -> str | None:

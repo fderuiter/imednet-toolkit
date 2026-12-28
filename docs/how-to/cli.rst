@@ -100,8 +100,17 @@ Study, make a profile without ``--simulation-mode`` and sign in once:
    imednet profile add work --study-key YOUR_STUDY_KEY --use
    imednet auth login
 
-``imednet profile use demo`` switches between them. To see where settings are kept, see
-:doc:`/reference/configuration`.
+``imednet profile use demo`` switches between them, and ``imednet profile clear`` deactivates the
+current profile without deleting any saved profiles or stored credentials. To save, inspect, or
+clear your active Study Key without repeating it on every command, run:
+
+.. code-block:: bash
+
+   imednet studies use DEMO-STUDY
+   imednet studies status
+   imednet studies clear
+
+To see where settings are kept, see :doc:`/reference/configuration`.
 
 Use it in a script
 ------------------

@@ -32,6 +32,7 @@ from imednet.profiles import (
     EnvironmentTier,
     ProfileConfig,
     _validate_profile_name,
+    clear_active_profile,
     load_config_registry,
     normalize_environment_tier,
     remove_profile,
@@ -582,6 +583,21 @@ def _handle_use(args: argparse.Namespace) -> None:
     print(f"Active profile set to '{updated.active_profile}'.")
 
 
+def _handle_clear(args: argparse.Namespace) -> None:
+    """Clear the active profile in config.toml without deleting saved profiles or credentials."""
+    del args
+    try:
+        _, previous = clear_active_profile()
+    except ConfigurationError as exc:
+        print_error(f"Error: {redact_cli_secrets(str(exc))}")
+        sys.exit(1)
+
+    if previous is not None:
+        print(f"Cleared active profile '{previous}'. No profile is currently active.")
+    else:
+        print("No active profile is set.")
+
+
 def _handle_remove(args: argparse.Namespace) -> None:
     """Remove a named profile from config.toml and optionally purge its stored credentials."""
     vault_key: str | None = getattr(args, "vault_key", None)
@@ -647,27 +663,10 @@ def _handle_remove(args: argparse.Namespace) -> None:
         )
 
 
-def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
-    """Register the ``profile`` CLI command group."""
-    parser = subparsers.add_parser("profile", help="Manage named configuration profiles.")
-    profile_sub = parser.add_subparsers(dest="profile_command")
-
-    list_parser = profile_sub.add_parser("list", help="List configured profiles.")
-    add_output_format(list_parser, allow_csv=True)
-    list_parser.set_defaults(func=_handle_list)
-
-    show_parser = profile_sub.add_parser(
-        "show", help="Show details for a profile (secrets masked)."
-    )
-    show_parser.add_argument(
-        "name",
-        nargs="?",
-        default=None,
-        help="Profile name (defaults to the active profile).",
-    )
-    add_output_format(show_parser, allow_csv=False)
-    show_parser.set_defaults(func=_handle_show)
-
+def _register_add_subparser(
+    profile_sub: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    """Register the ``profile add`` subcommand and its options."""
     add_parser = profile_sub.add_parser("add", help="Add or update a named profile.")
     add_parser.add_argument("name", help="Name of the profile to create or update.")
     add_parser.add_argument(
@@ -847,9 +846,39 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     )
     add_parser.set_defaults(func=_handle_add)
 
+
+def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """Register the ``profile`` CLI command group."""
+    parser = subparsers.add_parser("profile", help="Manage named configuration profiles.")
+    profile_sub = parser.add_subparsers(dest="profile_command")
+
+    list_parser = profile_sub.add_parser("list", help="List configured profiles.")
+    add_output_format(list_parser, allow_csv=True)
+    list_parser.set_defaults(func=_handle_list)
+
+    show_parser = profile_sub.add_parser(
+        "show", help="Show details for a profile (secrets masked)."
+    )
+    show_parser.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help="Profile name (defaults to the active profile).",
+    )
+    add_output_format(show_parser, allow_csv=False)
+    show_parser.set_defaults(func=_handle_show)
+
+    _register_add_subparser(profile_sub)
+
     use_parser = profile_sub.add_parser("use", help="Set the active profile.")
     use_parser.add_argument("name", help="Name of the profile to activate.")
     use_parser.set_defaults(func=_handle_use)
+
+    clear_parser = profile_sub.add_parser(
+        "clear",
+        help="Clear the active profile without deleting saved profiles or credentials.",
+    )
+    clear_parser.set_defaults(func=_handle_clear)
 
     remove_parser = profile_sub.add_parser(
         "remove", help="Remove a named profile and purge its stored credentials."

@@ -46,7 +46,11 @@ from ..decorators import (
     register_cli_secret_env_vars,
     set_active_profile_secrets,
 )
-from ..utils.args import add_output_format, resolve_output_format
+from ..utils.args import (
+    add_output_format,
+    resolve_output_format,
+    resolve_study_key_with_source,
+)
 from ..utils.output import emit_json, print_error, write_stdout
 from ..utils.terminal import SIMULATION_MODE_ENV, supports_interactive_stdin
 
@@ -681,11 +685,18 @@ def _cmd_status(args: argparse.Namespace) -> None:
         active_source = "none"
         active_auth_mode = "unconfigured"
 
+    active_study, _, _, _ = resolve_study_key_with_source(
+        profile=active_profile_name,
+        strict_profile=False,
+        dotenv_values=dotenv_values,
+    )
+
     status_record: dict[str, Any] = {
         "active_source": active_source,
         "auth_mode": active_auth_mode,
         "profile": active_profile_name,
         "active_profile": active_profile_name,
+        "active_study": active_study,
         "backend": backend_name,
         "configured_backend": backend_arg or os.getenv(CREDENTIAL_BACKEND_ENV, "auto"),
         "store_state": store_state,
@@ -710,8 +721,12 @@ def _cmd_status(args: argparse.Namespace) -> None:
         f"OS keyring available:     {'yes' if keyring_available else 'no'}",
         f"Encrypted vault ready:    {'yes' if vault_available else 'no'} ({effective_vault_path})",
     ]
+    insert_idx = 1
     if active_profile_name is not None:
-        lines.insert(1, f"Active profile:           {active_profile_name}")
+        lines.insert(insert_idx, f"Active profile:           {active_profile_name}")
+        insert_idx += 1
+    if active_study is not None:
+        lines.insert(insert_idx, f"Active study:             {active_study}")
     if vault_permissions is not None:
         lines.append(f"Vault permissions:        {vault_permissions}")
     write_stdout("\n".join(lines))

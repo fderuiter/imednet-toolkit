@@ -224,6 +224,9 @@ directly against the same profile:
     imednet profile show demo
     imednet auth login
     imednet studies use STUDY_002
+    imednet studies status
+    imednet studies clear
+    imednet profile clear
     imednet --profile prod studies list
     imednet tui --profile demo
     imednet tui  # uses active_profile and study_key from config.toml

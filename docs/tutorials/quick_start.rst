@@ -37,7 +37,9 @@ Studies:
    MY_STUDY   | Primary Clinical Trial     | Interventional | ACME-SPONSOR
    STUDY      | Benchmark Validation Study | Observational  | ACME-SPONSOR
 
-The **Study Key** tells the other commands which Study to use.
+The **Study Key** tells the other commands which Study to use. You can also save a default Study
+with ``imednet studies use DEMO-STUDY``, check it with ``imednet studies status``, and clear it
+with ``imednet studies clear``.
 
 3. Look at the Records
 ----------------------

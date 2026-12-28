@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from typing import Any
 
 from ..utils import register_list_command
+from ..utils.args import add_output_format, resolve_output_format, resolve_study_key_with_source
 
 
 def _handle_use(args: argparse.Namespace) -> None:
@@ -28,6 +31,72 @@ def _handle_use(args: argparse.Namespace) -> None:
         print(f"Active study set to '{study_key}' for profile '{target_profile}'.")
     else:
         print(f"Active study set to '{study_key}'.")
+
+
+def _handle_status(args: argparse.Namespace) -> None:
+    """Display the currently resolved active study key and its source."""
+    from imednet.errors.validation import ConfigurationError
+
+    from ..decorators import redact_cli_secrets
+    from ..utils.output import display_list, print_error
+
+    try:
+        study_key, source, active_profile, config_path = resolve_study_key_with_source(
+            profile=getattr(args, "profile", None),
+            strict_profile=True,
+        )
+    except ConfigurationError as exc:
+        print_error(f"Error: {redact_cli_secrets(str(exc))}")
+        sys.exit(1)
+
+    payload: dict[str, Any] = {
+        "study_key": study_key,
+        "source": source,
+        "profile": active_profile,
+        "config_path": config_path,
+    }
+    resolved_format = resolve_output_format(getattr(args, "output_format", None), allow_csv=False)
+    if resolved_format == "json":
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return
+
+    rows = [
+        {"field": key, "value": "" if val is None else str(val)} for key, val in payload.items()
+    ]
+    display_list(
+        rows,
+        "active study status",
+        fields=["field", "value"],
+        output_format="table",
+        interactive=False,
+    )
+
+
+def _handle_clear(args: argparse.Namespace) -> None:
+    """Clear the persisted active study key from config.toml."""
+    from imednet.errors.validation import ConfigurationError
+    from imednet.profiles import clear_active_study
+
+    from ..decorators import redact_cli_secrets
+    from ..utils.output import print_error
+
+    try:
+        _, target_profile, previous_study = clear_active_study(
+            profile=getattr(args, "profile", None)
+        )
+    except ConfigurationError as exc:
+        print_error(f"Error: {redact_cli_secrets(str(exc))}")
+        sys.exit(1)
+
+    if target_profile is not None:
+        if previous_study is not None:
+            print(f"Cleared active study '{previous_study}' for profile '{target_profile}'.")
+        else:
+            print(f"No active study is set for profile '{target_profile}'.")
+    elif previous_study is not None:
+        print(f"Cleared active study '{previous_study}'.")
+    else:
+        print("No active study is set.")
 
 
 def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -53,3 +122,16 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     )
     use_parser.add_argument("study_key", help="Study key to persist as active.")
     use_parser.set_defaults(func=_handle_use)
+
+    status_parser = studies_sub.add_parser(
+        "status",
+        help="Show the resolved active study key and its resolution source.",
+    )
+    add_output_format(status_parser, allow_csv=False)
+    status_parser.set_defaults(func=_handle_status)
+
+    clear_parser = studies_sub.add_parser(
+        "clear",
+        help="Clear the persisted active study key.",
+    )
+    clear_parser.set_defaults(func=_handle_clear)

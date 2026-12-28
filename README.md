@@ -180,10 +180,13 @@ This section needs the [source install](#install-from-source). Configure a named
 ```bash
 imednet profile add demo --simulation-mode --study-key DEMO-STUDY --use
 imednet studies use DEMO-STUDY
+imednet studies status
 imednet --no-interactive studies list
 imednet --no-interactive subjects list
 imednet --no-interactive records list
 imednet tui --profile demo
+imednet studies clear
+imednet profile clear
 ```
 
 For live environments, store your credentials in the OS keyring or an encrypted local vault:
