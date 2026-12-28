@@ -39,7 +39,7 @@ maintainers = [
 requires-python = ">=3.12,<3.15"
 dependencies = [
     "pydantic>=2.11.3,<3.0.0",
-    "httpx>=0.28.1,<0.29.0",
+    "httpx>=0.28.1,<0.30.0",
     "tenacity>=9.1.2,<10.0.0",
     "defusedxml>=0.7.1,<1.0.0",
     "jsonschema>=4.20.0,<5.0.0",

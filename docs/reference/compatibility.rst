@@ -15,7 +15,7 @@ migrating from earlier major releases, follow :doc:`/how-to/upgrading_to_v2`.
      - Dependency authority
    * - ``imednet``
      - 3.12, 3.13, 3.14 / 2.x
-     - Pydantic 2, HTTPX 0.28, Tenacity 9 within manifest bounds
+     - Pydantic 2, HTTPX 0.28 or 0.29, Tenacity 9 within manifest bounds
    * - ``imednet-workflows``
      - 3.12, 3.13, 3.14 / >=2.0.0,<3.0.0
      - Pandas 2, filelock >=4.2.1,<5, cryptography per manifest
