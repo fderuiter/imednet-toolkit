@@ -341,9 +341,9 @@ def validate_tabular_exporters_narrative_coverage(
     docs_dir: Path,
     tabular_exporters: Iterable[str],
 ) -> list[str]:
-    """Verify export_destinations.rst documents all tabular exporters, upserts, and watermark capping."""
+    """Verify export_behavior.rst documents all tabular exporters, upserts, and watermark capping."""
     errors: list[str] = []
-    export_rst = docs_dir / "how-to" / "export_destinations.rst"
+    export_rst = docs_dir / "reference" / "export_behavior.rst"
     arch_rst = docs_dir / "explanation" / "architecture.rst"
     if not export_rst.exists():
         return [f"Missing export destinations guide: {export_rst}"]
@@ -413,7 +413,7 @@ def validate_sink_schemas_and_keys_narrative_coverage(
 ) -> list[str]:
     """Verify MongoDB, Neo4j, and Snowflake schema/key contracts match narrative guides and sink README."""
     required_by_file: dict[Path, tuple[str, ...]] = {
-        docs_dir / "how-to" / "export_destinations.rst": (
+        docs_dir / "reference" / "export_behavior.rst": (
             "Decimal128",
             "ISO-8601",
             "<STUDYID>/<DOMAIN>/<USUBJID>/<*SEQ>",
@@ -656,7 +656,7 @@ def validate_path_validation_narrative_coverage(
     errors: list[str] = []
     target_guides = (
         docs_dir / "explanation" / "api_overview.rst",
-        docs_dir / "how-to" / "cli.rst",
+        docs_dir / "reference" / "cli_behavior.rst",
         docs_dir / "how-to" / "workflows" / "uat_workflow.rst",
         docs_dir / "how-to" / "airflow.rst",
     )
@@ -1115,11 +1115,12 @@ def test_narrative_parity_gates_fail_on_undocumented_additions(tmp_path: Path) -
     empty_docs = tmp_path / "empty_docs"
     (empty_docs / "explanation").mkdir(parents=True)
     (empty_docs / "how-to" / "workflows").mkdir(parents=True)
+    (empty_docs / "reference").mkdir()
     for rel in (
         "explanation/api_overview.rst",
         "explanation/architecture.rst",
         "how-to/retry_policy.rst",
-        "how-to/cli.rst",
+        "reference/cli_behavior.rst",
         "how-to/airflow.rst",
         "how-to/record_mapping.rst",
         "how-to/workflows/uat_workflow.rst",

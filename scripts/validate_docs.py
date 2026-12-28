@@ -571,7 +571,7 @@ def check_packages_registered(repo_root: Path | None = None) -> bool:
     conf_py_path = root / "docs" / "conf.py"
     index_rst_path = root / "docs" / "index.rst"
     plugins_rst_path = root / "docs" / "explanation" / "plugins.rst"
-    cli_rst_path = root / "docs" / "how-to" / "cli.rst"
+    cli_rst_path = root / "docs" / "reference" / "cli_behavior.rst"
     pyproject_path = root / "pyproject.toml"
     readme_path = root / "README.md"
 
@@ -685,7 +685,7 @@ def check_packages_registered(repo_root: Path | None = None) -> bool:
             "--interactive",
         ):
             if required_token not in cli_rst_content:
-                print(f"Error: '{required_token}' is missing from docs/how-to/cli.rst.")
+                print(f"Error: '{required_token}' is missing from docs/reference/cli_behavior.rst.")
                 has_errors = True
 
     if not has_errors:

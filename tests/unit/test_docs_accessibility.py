@@ -2802,9 +2802,9 @@ def test_keyboard_navigation_drawers_and_focus_outlines_in_chromium(
                 "mainInert": False,
             }
 
-            # Deep CLI TOC anchor navigation on how-to/cli.html at 1280x800 and 320x640
+            # Deep CLI TOC anchor navigation on reference/cli_behavior.html at 1280x800 and 320x640
             nav_page.goto(
-                f"http://127.0.0.1:{chromium_a11y_harness.port}/how-to/cli.html",
+                f"http://127.0.0.1:{chromium_a11y_harness.port}/reference/cli_behavior.html",
                 wait_until="load",
             )
             for cli_w, cli_h, cli_trig in (

@@ -60,7 +60,7 @@ def test_vpat_document_conformance() -> None:
 @pytest.mark.unit
 def test_cli_and_plugins_docs_tui_accessibility_coverage() -> None:
     """Verify CLI and plugin guides document TUI commands, grid controls, and accessibility flags."""
-    cli_rst = (REPO_ROOT / "docs/how-to/cli.rst").read_text(encoding="utf-8")
+    cli_rst = (REPO_ROOT / "docs/reference/cli_behavior.rst").read_text(encoding="utf-8")
     for token in (
         "imednet tui",
         "imednet tui --no-interactive",
@@ -78,7 +78,7 @@ def test_cli_and_plugins_docs_tui_accessibility_coverage() -> None:
         "``{``",
         "``}``",
     ):
-        assert token in cli_rst, f"Expected '{token}' in docs/how-to/cli.rst"
+        assert token in cli_rst, f"Expected '{token}' in docs/reference/cli_behavior.rst"
 
     plugins_rst = (REPO_ROOT / "docs/explanation/plugins.rst").read_text(encoding="utf-8")
     assert "/reference/api/plugins-tui" in plugins_rst

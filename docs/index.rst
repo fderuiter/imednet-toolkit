@@ -339,6 +339,7 @@ Pick a role to see code next to the made-up data it returns. Nothing here connec
    tutorials/quick_start
    tutorials/python_quick_start
    how-to/cli
+   how-to/terminal_app
    tutorials/examples/index
    how-to/troubleshooting
 
@@ -356,7 +357,10 @@ Pick a role to see code next to the made-up data it returns. Nothing here connec
    :hidden:
    :caption: Reference
 
+   reference/glossary
    reference/cli_reference
+   reference/cli_behavior
+   reference/export_behavior
    reference/configuration
    reference/rest_api_reference
    reference/python_api

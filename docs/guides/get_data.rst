@@ -3,7 +3,7 @@ Get data out of iMednet
 
 Save Records to a file, load them into a database, or pull everything about one Subject.
 
-* :doc:`/how-to/export_destinations`: choose a file type or database, and export to it.
+* :doc:`/how-to/export_destinations`: save to CSV, Excel, JSON and more, or load a database.
 * :doc:`/how-to/duckdb_integration`: load a Study into DuckDB and query it with SQL.
 * :doc:`/how-to/snowflake_export`: load Records into Snowflake.
 * :doc:`/how-to/workflows/data_extraction`: pull Records that match Subject, Visit and Record filters.

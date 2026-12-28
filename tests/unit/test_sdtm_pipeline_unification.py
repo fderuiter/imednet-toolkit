@@ -885,7 +885,7 @@ def test_documented_cli_sdtm_export_command_succeeds_in_simulation(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """AC 6: Running the documented docs/how-to/cli.rst SDTM export command with --simulation exits 0."""
+    """AC 6: Running the documented docs/reference/cli_behavior.rst SDTM export command with --simulation exits 0."""
     monkeypatch.chdir(tmp_path)
     cli_mod.app(
         [

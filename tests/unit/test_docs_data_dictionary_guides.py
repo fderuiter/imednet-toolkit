@@ -72,12 +72,12 @@ def test_data_dictionary_guide_registered_and_comprehensive() -> None:
 
 
 def test_cli_guide_documents_all_datadict_subcommands_and_keeps_required_tokens() -> None:
-    """docs/how-to/cli.rst documents all eight datadict subcommands and passes CLI parser checks."""
-    cli_content = (DOCS_DIR / "how-to" / "cli.rst").read_text(encoding="utf-8")
+    """docs/reference/cli_behavior.rst documents all eight datadict subcommands and passes CLI parser checks."""
+    cli_content = (DOCS_DIR / "reference" / "cli_behavior.rst").read_text(encoding="utf-8")
 
     for subcmd in DATADICT_SUBCOMMANDS:
         assert f"imednet datadict {subcmd}" in cli_content, (
-            f"Missing 'imednet datadict {subcmd}' in docs/how-to/cli.rst"
+            f"Missing 'imednet datadict {subcmd}' in docs/reference/cli_behavior.rst"
         )
 
     for required_token in (
