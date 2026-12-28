@@ -1304,3 +1304,49 @@ def test_load_config_and_resolve_profile_config_parity_for_env_file_custom_env_a
         assert core_cfg == tui_cfg
         assert "PARITY_API_KEY" not in os.environ
         assert "PARITY_OIDC_TOKEN" not in os.environ
+
+
+def test_infer_environment_tier_shared_normalizer_and_cli_to_tui_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """infer_environment_tier reuses core normalization and CLI --environment drives TUI resolved_tier."""
+    from imednet import cli
+    from imednet.profiles import CONFIG_FILE_ENV
+
+    assert infer_environment_tier("https://test-gateway.internal", explicit="production") == "PROD"
+    assert infer_environment_tier("https://api.imednet.com", explicit="val") == "UAT"
+    assert infer_environment_tier("https://api.imednet.com", explicit="sandbox") == "STAGING"
+    assert infer_environment_tier("https://api.imednet.com", explicit="offline") == "SIM"
+
+    with pytest.raises(ConfigurationError) as exc_info:
+        infer_environment_tier("https://api.imednet.com", explicit="production-eu")
+    for tier in ("PROD", "UAT", "STAGING", "SIM"):
+        assert tier in str(exc_info.value)
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+
+    cli.app(
+        [
+            "profile",
+            "add",
+            "prod-custom",
+            "--base-url",
+            "https://test-gateway.internal",
+            "--environment",
+            "PROD",
+        ]
+    )
+    reg = load_profile_registry()
+    spec = reg.get("prod-custom")
+    assert spec is not None
+    assert spec.resolved_tier == "PROD"
+
+    # Clearing the explicit environment reverts resolved_tier to URL-based inference (STAGING)
+    cli.app(["profile", "add", "prod-custom", "--clear-environment"])
+    reg_cleared = load_profile_registry()
+    spec_cleared = reg_cleared.get("prod-custom")
+    assert spec_cleared is not None
+    assert spec_cleared.resolved_tier == "STAGING"

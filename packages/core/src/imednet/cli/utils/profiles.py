@@ -31,10 +31,12 @@ from imednet.constants import DEFAULT_BASE_URL
 from imednet.errors.hints import resolve_config_recovery_hint
 from imednet.errors.validation import ConfigurationError
 from imednet.profiles import (
+    EnvironmentTier,
     ProfileConfig,
     _clean_optional_float,
     default_config_path,
     load_config_registry,
+    normalize_environment_tier,
 )
 from imednet.utils.url import validate_path_segment
 from imednet.utils.validators import parse_bool
@@ -66,7 +68,6 @@ __all__ = [
     "resolve_profile_config",
 ]
 
-EnvironmentTier = Literal["PROD", "UAT", "STAGING", "SIM"]
 AuthMode = Literal["OIDC", "API Key", "Sim"]
 
 AUTH_MODE_OIDC: AuthMode = "OIDC"
@@ -133,20 +134,9 @@ def infer_environment_tier(
     """Classify an endpoint into ``PROD``, ``UAT``, ``STAGING``, or ``SIM``."""
     if simulation:
         return "SIM"
-    if explicit and explicit.strip():
-        normalized = explicit.strip().lower()
-        if normalized in {"sim", "simulation", "offline"}:
-            return "SIM"
-        if normalized in {"uat", "validation", "val"}:
-            return "UAT"
-        if normalized in {"staging", "stage", "qa", "dev", "development", "sandbox", "test"}:
-            return "STAGING"
-        if normalized in {"prod", "production", "live"}:
-            return "PROD"
-        raise ConfigurationError(
-            f"Invalid profile environment tier {explicit!r}; "
-            "expected one of: PROD, UAT, STAGING, SIM"
-        )
+    normalized = normalize_environment_tier(explicit)
+    if normalized is not None:
+        return normalized
 
     candidate = (base_url or DEFAULT_BASE_URL).strip().lower()
     parsed = urlparse(candidate if "://" in candidate else f"https://{candidate}")

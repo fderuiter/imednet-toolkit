@@ -8,6 +8,7 @@ import math
 import re
 import sys
 from contextlib import ExitStack
+from typing import Literal
 
 from imednet._profile_resolution import canonical_auth_mode_cli_value, normalize_auth_mode
 from imednet.auth.credentials import Credentials
@@ -20,9 +21,11 @@ from imednet.auth.stores import (
 from imednet.config import ResultResolutionPolicy, parse_result_resolution_policy
 from imednet.errors.validation import ConfigurationError
 from imednet.profiles import (
+    EnvironmentTier,
     ProfileConfig,
     _validate_profile_name,
     load_config_registry,
+    normalize_environment_tier,
     remove_profile,
     set_active_profile,
     upsert_profile,
@@ -44,6 +47,7 @@ from ..decorators import (
 )
 from ..utils.args import add_output_format, resolve_output_format
 from ..utils.output import display_list, print_error
+from ..utils.profiles import infer_environment_tier
 
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -75,6 +79,30 @@ _PROFILE_ADD_SECRET_FLAG_SPECS: tuple[_SecretInputSpec, ...] = (
 )
 
 
+def _resolve_profile_environment(
+    profile: ProfileConfig,
+) -> tuple[EnvironmentTier, Literal["explicit", "inferred"]]:
+    """Return ``(effective_tier, source)`` for a stored profile."""
+    effective_tier = infer_environment_tier(
+        profile.base_url,
+        simulation=bool(profile.simulation_mode),
+        explicit=profile.environment,
+    )
+    is_explicit = profile.environment is not None and (
+        not bool(profile.simulation_mode) or effective_tier == profile.environment
+    )
+    source: Literal["explicit", "inferred"] = "explicit" if is_explicit else "inferred"
+    return effective_tier, source
+
+
+def _format_environment_display(
+    tier: EnvironmentTier,
+    source: Literal["explicit", "inferred"],
+) -> str:
+    """Format an environment tier for human-readable table/CSV output."""
+    return tier if source == "explicit" else f"{tier} (inferred)"
+
+
 def _handle_list(args: argparse.Namespace) -> None:
     """List all configured profiles in config.toml."""
     try:
@@ -83,22 +111,39 @@ def _handle_list(args: argparse.Namespace) -> None:
         print_error(f"Error: {redact_cli_secrets(str(exc))}")
         sys.exit(1)
 
-    rows = [
-        {
-            "name": name,
-            "active": "*" if name == registry.active_profile else "",
-            "base_url": registry.profiles[name].base_url or "",
-            "study_key": registry.profiles[name].study_key or "",
-            "simulation_mode": registry.profiles[name].simulation_mode,
-        }
-        for name in registry.names()
-    ]
     resolved_format = resolve_output_format(getattr(args, "output_format", None), allow_csv=True)
+    rows = []
+    for name in registry.names():
+        profile = registry.profiles[name]
+        effective_tier, env_source = _resolve_profile_environment(profile)
+        if resolved_format == "json":
+            rows.append(
+                {
+                    "name": name,
+                    "active": "*" if name == registry.active_profile else "",
+                    "environment": effective_tier,
+                    "environment_source": env_source,
+                    "base_url": profile.base_url or "",
+                    "study_key": profile.study_key or "",
+                    "simulation_mode": profile.simulation_mode,
+                }
+            )
+        else:
+            rows.append(
+                {
+                    "name": name,
+                    "active": "*" if name == registry.active_profile else "",
+                    "environment": _format_environment_display(effective_tier, env_source),
+                    "base_url": profile.base_url or "",
+                    "study_key": profile.study_key or "",
+                    "simulation_mode": profile.simulation_mode,
+                }
+            )
     display_list(
         rows,
         "profiles",
         "No profiles configured.",
-        fields=["name", "active", "base_url", "study_key", "simulation_mode"],
+        fields=["name", "active", "environment", "base_url", "study_key", "simulation_mode"],
         output_format=resolved_format,
         interactive=False,
     )
@@ -124,6 +169,9 @@ def _handle_show(args: argparse.Namespace) -> None:
 
     assert profile is not None
     redacted = profile.to_redacted_dict(active=(resolved_name == registry.active_profile))
+    effective_tier, env_source = _resolve_profile_environment(profile)
+    redacted["environment"] = effective_tier
+    redacted["environment_source"] = env_source
     resolved_format = resolve_output_format(getattr(args, "output_format", None), allow_csv=False)
     if resolved_format == "json":
         print(json.dumps(redacted, indent=2, sort_keys=True))
@@ -305,6 +353,22 @@ def _resolve_oidc_add_fields(
     )
 
 
+def _resolve_environment_add_field(
+    args: argparse.Namespace,
+    existing: ProfileConfig | None,
+) -> str | None:
+    """Parse ``--environment`` and ``--clear-environment`` with preserve/clear support."""
+    raw_environment: str | None = getattr(args, "environment", None)
+    clear_environment = bool(getattr(args, "clear_environment", False))
+    if raw_environment is not None and clear_environment:
+        raise ConfigurationError("Cannot combine --environment with --clear-environment.")
+    if clear_environment:
+        return None
+    if raw_environment is None:
+        return existing.environment if existing else None
+    return normalize_environment_tier(raw_environment)
+
+
 def _handle_add(args: argparse.Namespace) -> None:
     """Add or update a named profile in config.toml."""
     name = str(args.name).strip()
@@ -349,6 +413,7 @@ def _handle_add(args: argparse.Namespace) -> None:
 
             registry = load_config_registry()
             existing = registry.get(name)
+            environment = _resolve_environment_add_field(args, existing)
             (
                 auth_mode,
                 env_file,
@@ -400,7 +465,7 @@ def _handle_add(args: argparse.Namespace) -> None:
                     if policy_str is not None
                     else (existing.result_resolution_policy if existing else None)
                 ),
-                environment=existing.environment if existing else None,
+                environment=environment,
                 auth_mode=auth_mode,
                 env_file=env_file,
                 api_key_env=api_key_env,
@@ -547,6 +612,19 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     add_parser.add_argument("name", help="Name of the profile to create or update.")
     add_parser.add_argument(
         "--base-url", dest="base_url", default=None, help="iMednet API base URL."
+    )
+    add_parser.add_argument(
+        "--environment",
+        dest="environment",
+        default=None,
+        help="Explicit environment tier (PROD, UAT, STAGING, or SIM; aliases accepted).",
+    )
+    add_parser.add_argument(
+        "--clear-environment",
+        dest="clear_environment",
+        action="store_true",
+        default=False,
+        help="Clear any explicit environment tier and revert to URL-based inference.",
     )
     add_parser.add_argument(
         "--api-key",

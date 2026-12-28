@@ -18,7 +18,7 @@ import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from imednet.errors.validation import ConfigurationError
 from imednet.utils.validators import parse_bool
@@ -27,9 +27,11 @@ __all__ = [
     "CONFIG_FILE_ENV",
     "PROFILE_ENV",
     "ConfigRegistry",
+    "EnvironmentTier",
     "ProfileConfig",
     "default_config_path",
     "load_config_registry",
+    "normalize_environment_tier",
     "remove_profile",
     "resolve_active_profile_scope",
     "resolve_ambient_profile_config",
@@ -40,11 +42,55 @@ __all__ = [
     "upsert_profile",
 ]
 
+EnvironmentTier = Literal["PROD", "UAT", "STAGING", "SIM"]
+
+_ENVIRONMENT_TIER_ALIASES: dict[str, EnvironmentTier] = {
+    "prod": "PROD",
+    "production": "PROD",
+    "live": "PROD",
+    "uat": "UAT",
+    "validation": "UAT",
+    "val": "UAT",
+    "staging": "STAGING",
+    "stage": "STAGING",
+    "qa": "STAGING",
+    "dev": "STAGING",
+    "development": "STAGING",
+    "sandbox": "STAGING",
+    "test": "STAGING",
+    "sim": "SIM",
+    "simulation": "SIM",
+    "offline": "SIM",
+}
+
 CONFIG_FILE_ENV = "IMEDNET_CONFIG_FILE"
 PROFILE_ENV = "IMEDNET_PROFILE"
 
 _BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _MASKED_VALUE = "********"
+
+
+def normalize_environment_tier(value: str | None) -> EnvironmentTier | None:
+    """Normalize an explicit environment tier or alias to canonical uppercase.
+
+    Returns ``None`` when *value* is ``None`` or blank. Raises :class:`ConfigurationError`
+    for any non-empty unrecognized tier string or non-string value.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigurationError(
+            f"Invalid profile environment tier {value!r}; expected one of: PROD, UAT, STAGING, SIM"
+        )
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    canonical = _ENVIRONMENT_TIER_ALIASES.get(cleaned.lower())
+    if canonical is None:
+        raise ConfigurationError(
+            f"Invalid profile environment tier {value!r}; expected one of: PROD, UAT, STAGING, SIM"
+        )
+    return canonical
 
 
 def _validate_study_key(value: str, *, name: str) -> None:
@@ -342,9 +388,10 @@ def _parse_profile_table(name: str, entry: Any) -> ProfileConfig:
     simulation_mode = _clean_optional_bool(entry, "simulation_mode", context=ctx)
     if simulation_mode is None:
         simulation_mode = _clean_optional_bool(entry, "simulation", context=ctx)
-    environment = _clean_optional_str(entry, "environment", context=ctx) or _clean_optional_str(
+    raw_environment = _clean_optional_str(entry, "environment", context=ctx) or _clean_optional_str(
         entry, "tier", context=ctx
     )
+    environment = normalize_environment_tier(raw_environment)
     api_key = _clean_optional_str(entry, "api_key", context=ctx)
     security_key = _clean_optional_str(entry, "security_key", context=ctx)
     oidc_token = _clean_optional_str(entry, "oidc_token", context=ctx)
@@ -668,7 +715,13 @@ def upsert_profile(
         context=f"Profile {cleaned_name!r}",
         allow_zero=True,
     )
-    normalized = replace(profile, name=cleaned_name, oidc_leeway=validated_leeway)
+    normalized_environment = normalize_environment_tier(profile.environment)
+    normalized = replace(
+        profile,
+        name=cleaned_name,
+        environment=normalized_environment,
+        oidc_leeway=validated_leeway,
+    )
     registry = load_config_registry(path)
     registry.profiles[cleaned_name] = normalized
     if activate:
