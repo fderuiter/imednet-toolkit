@@ -1,6 +1,10 @@
 Upload Records
 ==============
 
+.. index::
+   ! upload
+   ! import
+
 Add many Records to a Study from a spreadsheet. The Subjects must be in the Study already. If they
 are not, :doc:`add them first </how-to/register_subjects>`.
 

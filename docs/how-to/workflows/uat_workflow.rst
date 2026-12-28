@@ -1,6 +1,10 @@
 Test a Study before it goes live
 ================================
 
+.. index::
+   ! uat
+   ! acceptance testing
+
 Fill a Study with made-up Subjects and Records, and see which Forms accept them. This is a quick
 check for user acceptance testing (UAT).
 

@@ -69,6 +69,13 @@ Open ``records.csv`` in Excel or any spreadsheet. It has one row for each Record
 5. Use your own data
 --------------------
 
+.. index::
+   ! login
+   ! sign in
+   ! password
+   ! api key
+   ! credentials
+
 Ask your iMednet administrator for an API key and a security key. Then set them.
 
 On Mac or Linux:

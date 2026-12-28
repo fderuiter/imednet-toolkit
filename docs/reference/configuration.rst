@@ -1,6 +1,10 @@
 Configuration
 =============
 
+.. index::
+   ! settings
+   ! environment variables
+
 The SDK and CLI read settings from explicit arguments, caller credential sources,
 shell environment variables, named profiles stored in ``~/.imednet/config.toml``,
 persistent credential stores (OS keyring or encrypted local vault, filled by

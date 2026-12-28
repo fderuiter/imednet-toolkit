@@ -1,6 +1,9 @@
 Analyze Records with DuckDB
 ===========================
 
+.. index::
+   ! duckdb
+
 Put the Records of a Study in one file and query it with SQL. DuckDB needs no server.
 
 .. include:: /_includes/source_install.rst

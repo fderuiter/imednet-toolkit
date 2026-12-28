@@ -1,6 +1,10 @@
 Run exports on a schedule with Airflow
 ======================================
 
+.. index::
+   ! airflow
+   ! schedule
+
 Use Apache Airflow to export Records every night, or after another task.
 
 .. include:: /_includes/source_install.rst

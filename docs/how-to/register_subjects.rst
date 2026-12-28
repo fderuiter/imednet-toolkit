@@ -1,6 +1,11 @@
 Add Subjects
 ============
 
+.. index::
+   ! enroll
+   ! register
+   ! registration
+
 Add Subjects to a Study from a spreadsheet. The command checks each Site and Variable first, and
 can skip Subjects that are already there.
 

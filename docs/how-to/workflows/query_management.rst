@@ -1,6 +1,10 @@
 Follow up Queries
 =================
 
+.. index::
+   ! query
+   ! queries
+
 See which Queries are open, count them, and save the list to a file.
 
 List open Queries

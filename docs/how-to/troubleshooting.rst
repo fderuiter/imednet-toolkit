@@ -1,6 +1,17 @@
 Troubleshooting
 ===============
 
+.. index::
+   ! error
+   ! error message
+   ! problem
+   ! help
+   ! 401
+   ! 403
+   ! 404
+   ! 429
+   ! 500
+
 Find the message you see, then follow the fix. To check that ``imednet`` itself works, run a
 command with made-up data. It needs no account:
 
