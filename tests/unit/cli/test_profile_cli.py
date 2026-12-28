@@ -1705,3 +1705,222 @@ def test_profile_remove_reused_name_does_not_inherit_stale_credentials(
 
     with pytest.raises(ConfigurationError):
         load_config(profile="prod")
+
+
+def test_profile_add_environment_flag_preserve_clear_and_validation(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile add supports --environment, preserves it on update, clears via --clear-environment, and rejects invalid tiers."""
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    # 1. Invalid --environment fails cleanly before writing config.toml
+    res_bad = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "prod-custom",
+            "--base-url",
+            "https://test-gateway.internal",
+            "--environment",
+            "production-eu",
+        ],
+    )
+    assert res_bad.exit_code == 1
+    for tier in ("PROD", "UAT", "STAGING", "SIM"):
+        assert tier in res_bad.stderr
+    assert not cfg_path.exists()
+
+    # 2. Valid alias normalizes to canonical uppercase in config.toml
+    res_add = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "prod-custom",
+            "--base-url",
+            "https://test-gateway.internal",
+            "--environment",
+            "production",
+        ],
+    )
+    assert res_add.exit_code == 0, res_add.stderr
+    assert load_config_registry(cfg_path).profiles["prod-custom"].environment == "PROD"
+    assert 'environment = "PROD"' in cfg_path.read_text(encoding="utf-8")
+
+    # 3. Subsequent update omitting --environment preserves the existing tier
+    res_update = runner.invoke(
+        cli.app,
+        ["profile", "add", "prod-custom", "--timeout", "30"],
+    )
+    assert res_update.exit_code == 0, res_update.stderr
+    preserved = load_config_registry(cfg_path).profiles["prod-custom"]
+    assert preserved.environment == "PROD"
+    assert preserved.timeout == 30.0
+
+    # 4. Updating --environment with another alias updates canonical tier
+    res_change = runner.invoke(
+        cli.app,
+        ["profile", "add", "prod-custom", "--environment", "val"],
+    )
+    assert res_change.exit_code == 0, res_change.stderr
+    assert load_config_registry(cfg_path).profiles["prod-custom"].environment == "UAT"
+
+    # 5. Combining --environment and --clear-environment is rejected cleanly
+    res_conflict = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "prod-custom",
+            "--environment",
+            "PROD",
+            "--clear-environment",
+        ],
+    )
+    assert res_conflict.exit_code == 1
+    assert "--clear-environment" in res_conflict.stderr
+    assert load_config_registry(cfg_path).profiles["prod-custom"].environment == "UAT"
+
+    # 6. --clear-environment removes explicit tier and omits `environment` from config.toml
+    res_clear = runner.invoke(
+        cli.app,
+        ["profile", "add", "prod-custom", "--clear-environment"],
+    )
+    assert res_clear.exit_code == 0, res_clear.stderr
+    assert load_config_registry(cfg_path).profiles["prod-custom"].environment is None
+    assert "environment =" not in cfg_path.read_text(encoding="utf-8")
+
+
+def test_profile_list_and_show_display_explicit_and_inferred_environment_with_redaction(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile list (table/CSV/JSON) and profile show display effective tier and source while masking secrets."""
+    import csv
+    import io
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    # Create explicit PROD (with misleading test hostname), inferred UAT, and inferred SIM profiles
+    assert (
+        runner.invoke(
+            cli.app,
+            [
+                "profile",
+                "add",
+                "prod-custom",
+                "--base-url",
+                "https://test-gateway.internal",
+                "--environment",
+                "PROD",
+                "--use",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            cli.app,
+            [
+                "profile",
+                "add",
+                "uat-auto",
+                "--base-url",
+                "https://edc.uat.imednetapi.com",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            cli.app,
+            [
+                "profile",
+                "add",
+                "sim-auto",
+                "--simulation-mode",
+            ],
+        ).exit_code
+        == 0
+    )
+
+    # 1. profile list --format table
+    res_table = runner.invoke(cli.app, ["profile", "list", "--format", "table"])
+    assert res_table.exit_code == 0, res_table.stderr
+    assert "Environment" in res_table.stdout
+    assert "UAT (inferred)" in res_table.stdout
+    assert "SIM (inferred)" in res_table.stdout
+    assert "PROD (inferred)" not in res_table.stdout
+    assert "PROD" in res_table.stdout
+
+    # 2. profile list --format csv
+    res_csv = runner.invoke(cli.app, ["profile", "list", "--format", "csv"])
+    assert res_csv.exit_code == 0, res_csv.stderr
+    csv_rows = list(csv.DictReader(io.StringIO(res_csv.stdout)))
+    by_name_csv = {row["name"]: row for row in csv_rows}
+    assert by_name_csv["prod-custom"]["environment"] == "PROD"
+    assert by_name_csv["uat-auto"]["environment"] == "UAT (inferred)"
+    assert by_name_csv["sim-auto"]["environment"] == "SIM (inferred)"
+
+    # 3. profile list --format json
+    res_json = runner.invoke(cli.app, ["profile", "list", "--format", "json"])
+    assert res_json.exit_code == 0, res_json.stderr
+    by_name_json = {row["name"]: row for row in json.loads(res_json.stdout)["items"]}
+    assert by_name_json["prod-custom"]["environment"] == "PROD"
+    assert by_name_json["prod-custom"]["environment_source"] == "explicit"
+    assert by_name_json["uat-auto"]["environment"] == "UAT"
+    assert by_name_json["uat-auto"]["environment_source"] == "inferred"
+    assert by_name_json["sim-auto"]["environment"] == "SIM"
+    assert by_name_json["sim-auto"]["environment_source"] == "inferred"
+
+    # 4. profile show (explicit profile, JSON and table)
+    res_show_explicit_json = runner.invoke(
+        cli.app, ["profile", "show", "prod-custom", "--format", "json"]
+    )
+    assert res_show_explicit_json.exit_code == 0, res_show_explicit_json.stderr
+    shown_explicit = json.loads(res_show_explicit_json.stdout)
+    assert shown_explicit["environment"] == "PROD"
+    assert shown_explicit["environment_source"] == "explicit"
+
+    res_show_explicit_table = runner.invoke(
+        cli.app, ["profile", "show", "prod-custom", "--format", "table"]
+    )
+    assert res_show_explicit_table.exit_code == 0, res_show_explicit_table.stderr
+    assert "environment" in res_show_explicit_table.stdout
+    assert "PROD" in res_show_explicit_table.stdout
+    assert "explicit" in res_show_explicit_table.stdout
+
+    # 5. profile show (inferred profile with legacy plaintext credentials -> effective tier shown, secrets masked)
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8")
+        + '\n[profiles.legacy-secret]\nbase_url = "https://edc.staging.imednetapi.com"\n'
+        + 'api_key = "legacy-raw-api-secret"\nsecurity_key = "legacy-raw-sec-secret"\n',  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    with pytest.warns(DeprecationWarning, match="deprecated plaintext credentials"):
+        res_show_inferred_json = runner.invoke(
+            cli.app, ["profile", "show", "legacy-secret", "--format", "json"]
+        )
+    assert res_show_inferred_json.exit_code == 0, res_show_inferred_json.stderr
+    shown_inferred = json.loads(res_show_inferred_json.stdout)
+    assert shown_inferred["environment"] == "STAGING"
+    assert shown_inferred["environment_source"] == "inferred"
+    assert shown_inferred["api_key"] == "********"  # pragma: allowlist secret
+    assert shown_inferred["security_key"] == "********"  # pragma: allowlist secret
+    assert "legacy-raw-api-secret" not in res_show_inferred_json.stdout
+    assert "legacy-raw-sec-secret" not in res_show_inferred_json.stdout
+
+    with pytest.warns(DeprecationWarning, match="deprecated plaintext credentials"):
+        res_show_inferred_table = runner.invoke(
+            cli.app, ["profile", "show", "legacy-secret", "--format", "table"]
+        )
+    assert res_show_inferred_table.exit_code == 0, res_show_inferred_table.stderr
+    assert "STAGING" in res_show_inferred_table.stdout
+    assert "inferred" in res_show_inferred_table.stdout
+    assert "********" in res_show_inferred_table.stdout
+    assert "legacy-raw-api-secret" not in res_show_inferred_table.stdout
+    assert "legacy-raw-sec-secret" not in res_show_inferred_table.stdout
