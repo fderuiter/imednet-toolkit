@@ -767,7 +767,7 @@ class ImednetHook(BaseHook):
         object types fall back to ``str(value)`` so discovery outputs remain serializable.
         """
         if value is None or isinstance(value, (str, int, float, bool)):
-            return cast(Primitive, value)
+            return value
         if isinstance(value, (date, datetime)):
             return value.isoformat()
         if hasattr(value, "model_dump"):

@@ -1599,7 +1599,9 @@ def test_dm_exports_enforce_iso_brthdtc_omit_dmseq_and_apply_study_config(
         assert list(df["STUDYID"]) == ["STUDY-DM", "STUDY-DM"]
         assert list(df["USUBJID"]) == ["SUBJ-01", "SUBJ-02"]
         assert list(df["SUBJID"]) == ["001", "002"]
-        assert list(df["BRTHDTC"]) == ["1985", None]
+        # pandas 2 stores missing text as None and pandas 3 as NaN.
+        assert df["BRTHDTC"].iloc[0] == "1985"
+        assert pd.isna(df["BRTHDTC"].iloc[1])
         assert list(df["SEX"]) == ["F", "M"]
         assert list(df["ETHNIC"]) == ["HISPANIC OR LATINO", "NOT HISPANIC OR LATINO"]
         assert list(df["ARM"]) == ["ACTIVE", "PLACEBO"]
@@ -1632,7 +1634,8 @@ def test_dm_exports_enforce_iso_brthdtc_omit_dmseq_and_apply_study_config(
     ]
     for df_raw in opt_out_dfs:
         assert "DMSEQ" not in df_raw.columns
-        assert list(df_raw["BRTHDTC"]) == ["1985-07-19", None]
+        assert df_raw["BRTHDTC"].iloc[0] == "1985-07-19"
+        assert pd.isna(df_raw["BRTHDTC"].iloc[1])
         assert list(df_raw["SUBJINIT"]) == ["JD", "AB"]
         assert list(df_raw["site_chart_code"]) == ["CH-100", "CH-200"]
         assert list(df_raw["INVESTIGATOR_NOTE"]) == ["Private note 1", "Private note 2"]

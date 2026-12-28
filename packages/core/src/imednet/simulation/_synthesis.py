@@ -53,7 +53,9 @@ class _SimulationSynthesisMixin:
         if not self.subjects:
             return []
         study_sites = self._synthesize_sites_unlocked(study_key)
-        primary_site = study_sites[0] if study_sites else {"siteId": 101, "siteName": "SITE"}
+        primary_site: dict[str, Any] = (
+            study_sites[0] if study_sites else {"siteId": 101, "siteName": "SITE"}
+        )
         return [
             {
                 "subjectId": 201,

@@ -89,10 +89,10 @@ Isolated Semgrep scanner environment
 ------------------------------------
 
 **Owner:** repository maintainer (``fderuiter``).
-**Last verified:** November 30, 2026.
-**Next review:** Next Semgrep release after 1.185.0.
+**Last verified:** December 28, 2026.
+**Next review:** Next Semgrep release after 1.190.0.
 
-Semgrep 1.185.0 pins ``mcp==1.29.0`` and ``opentelemetry-api~=1.37.0`` upstream.
+Semgrep 1.190.0 pins ``mcp==1.29.0`` and ``opentelemetry-api~=1.45.2`` upstream.
 Those vendor pins belong strictly to the static code scanner, not to the shipped
 SDK, workflow plugins, documentation dependencies, or Hatch ``lint`` environment.
 Local Hatch verification (``semgrep-check`` in ``pyproject.toml``), the CI
@@ -101,16 +101,16 @@ an ephemeral ``uvx`` tool environment:
 
 .. code-block:: bash
 
-   uvx --from "semgrep==1.185.0" semgrep scan --config p/security-audit --metrics off --error packages
+   uvx --from "semgrep==1.190.0" semgrep scan --config p/security-audit --metrics off --error packages
 
-Because ``semgrep==1.185.0`` is excluded from ``[tool.hatch.envs.lint].dependencies``,
+Because ``semgrep==1.190.0`` is excluded from ``[tool.hatch.envs.lint].dependencies``,
 the ``lint`` environment runs on the active Python 3.12, 3.13, or 3.14
 interpreter without ``UV_NO_CONFIG`` and enforces all ``tool.uv.constraint-dependencies``
 security floors (including ``opentelemetry-api>=1.45.2``, ``soupsieve>=4.1.1``,
 ``mako>=1.4.2``, and ``apache-airflow-providers-smtp>=3.2.2``) with zero
 ``--ignore-vuln`` flags.
 
-.. list-table:: Upstream Semgrep 1.185.0 vendor pins (isolated via ``uvx``)
+.. list-table:: Upstream Semgrep 1.190.0 vendor pins (isolated via ``uvx``)
    :header-rows: 1
    :widths: 30 45 25
 
@@ -123,25 +123,22 @@ security floors (including ``opentelemetry-api>=1.45.2``, ``soupsieve>=4.1.1``,
    * - ``mcp==1.29.0``
      - CVE-2026-59951
      - 2.2.0
-   * - ``opentelemetry-api==1.37.0``
-     - CVE-2026-114603, CVE-2026-126360
-     - 1.45.1, 1.45.2 respectively
    * - ``wcmatch==8.5.2``
-     - CVE-2026-132276
-     - Pending upstream Semgrep bump
+     - CVE-2026-132276, CVE-2026-141598
+     - 11.2, 13.0.0 respectively; pending upstream Semgrep bump
 
 Verification invokes ``semgrep scan`` with metrics disabled; it does not start an
 MCP server or enable affected server features, and never installs Semgrep's
 transitive dependencies into workspace or Hatch environments. Do not use scanner
 tool environments to host services or deploy application code.
 
-Upgrade the ``semgrep==1.185.0`` pin in ``.github/requirements/semgrep-requirements.txt`` (monitored by Dependabot) when
+Upgrade the ``semgrep==1.190.0`` pin in ``.github/requirements/semgrep-requirements.txt`` (monitored by Dependabot) when
 upstream releases compatible constraints, and rerun the complete quality gate. Do not force incompatible transitive versions or
 add ``--ignore-vuln`` flags to workspace audits.
 
 Upstream evidence:
 
-* `Semgrep dependencies <https://github.com/semgrep/semgrep/blob/v1.185.0/cli/pyproject.toml>`_
+* `Semgrep dependencies <https://github.com/semgrep/semgrep/blob/v1.190.0/cli/pyproject.toml>`_
 * `Semgrep MCP update tracking <https://github.com/semgrep/semgrep/issues/11992>`_
 * `OpenTelemetry releases <https://github.com/open-telemetry/opentelemetry-python/blob/main/CHANGELOG.md>`_
 * `Filelock fixes <https://github.com/tox-dev/filelock/releases/tag/4.2.1>`_

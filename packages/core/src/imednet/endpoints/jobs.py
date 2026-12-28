@@ -134,7 +134,7 @@ class JobsOperationDef:
         return should_resolve_results(self._resolve_results_policy(), resolve_results)
 
 
-class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ignore[misc]
+class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):
     """Synchronous endpoint for managing Jobs."""
 
     if TYPE_CHECKING:
@@ -300,7 +300,7 @@ class JobsEndpoint(JobsOperationDef, EdcSyncGetEndpoint[JobStatus]):  # type: ig
             )
 
 
-class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):  # type: ignore[misc]
+class AsyncJobsEndpoint(JobsOperationDef, EdcAsyncGetEndpoint[JobStatus]):
     """Asynchronous endpoint for managing Jobs."""
 
     if TYPE_CHECKING:
