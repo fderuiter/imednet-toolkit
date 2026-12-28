@@ -1,7 +1,23 @@
-Subject Data Workflow
-=====================
+See everything about one Subject
+================================
+
+Show the status, Visits, Records and Queries of one Subject together.
 
 .. include:: /_includes/source_install.rst
+
+.. code-block:: bash
+
+   imednet subject-data DEMO-STUDY SUBJ-001 --simulation
+
+``SUBJ-001`` is the Subject Key. To find it, run ``imednet subjects list DEMO-STUDY --simulation``.
+In the full-screen view, press ``Enter`` on a row for details and ``q`` to leave. To print plain
+tables, add ``--no-interactive``.
+
+For your own Study, set your keys as in :ref:`Use your own data <connect-your-account>` and leave
+out ``--simulation``.
+
+Details and Python
+------------------
 
 The :class:`~imednet_workflows.subject_data.SubjectDataWorkflow` plugin
 (registered under ``imednet.workflows`` as ``subject_data`` and accessible via
@@ -9,7 +25,7 @@ The :class:`~imednet_workflows.subject_data.SubjectDataWorkflow` plugin
 single ``Subject`` in one call.
 
 Assembling a ``SubjectComprehensiveData`` Dossier
--------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :meth:`~imednet_workflows.subject_data.SubjectDataWorkflow.get_all_subject_data`
 queries ``SubjectsEndpoint``, ``VisitsEndpoint``, ``RecordsEndpoint``, and
@@ -43,7 +59,7 @@ with four fields:
    assert dossier.subject_details.subject_key == "SUB1"
 
 CLI Dossier Views (``imednet subject-data``)
---------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The ``imednet subject-data`` CLI command renders the ``Subject`` dossier with
 PHI masking enabled by default (``--mask-phi``; pass ``--no-mask-phi`` to

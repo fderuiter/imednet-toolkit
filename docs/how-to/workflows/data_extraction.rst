@@ -1,7 +1,25 @@
-Data Extraction Workflow
-========================
+Find Records by Subject, Visit and Form
+=======================================
+
+Get only the Records that match rules about the Subject, the Visit and the Form together.
 
 .. include:: /_includes/source_install.rst
+
+.. code-block:: bash
+
+   imednet workflows extract-records DEMO-STUDY --record-filter form_key=F_VS --subject-filter subject_status=Enrolled --visit-filter interval_name=Baseline --simulation
+
+This lists the Vital Signs Records from the Baseline Visit of enrolled Subjects. You can leave out
+any of the three filters. If a value has a space, put it in quotes inside the filter, as in
+``--subject-filter 'site_name="North Site"'``.
+
+For your own Study, set your keys as in :ref:`Use your own data <connect-your-account>` and leave
+out ``--simulation``.
+
+To filter by Form only, ``imednet records list`` is enough. See :doc:`/how-to/cli`.
+
+Details and Python
+------------------
 
 The :class:`~imednet_workflows.data_extraction.DataExtractionWorkflow` plugin
 (registered under ``imednet.workflows`` as ``data_extraction`` and accessible via
@@ -9,7 +27,7 @@ The :class:`~imednet_workflows.data_extraction.DataExtractionWorkflow` plugin
 ``Record``, and ``RecordRevision`` endpoints into single declarative calls.
 
 Extracting Records Across Subject, Visit, and Record Criteria
--------------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :meth:`~imednet_workflows.data_extraction.DataExtractionWorkflow.extract_records_by_criteria`
 evaluates ``subject_filter`` against ``SubjectsEndpoint``, ``visit_filter`` against
@@ -39,7 +57,7 @@ matched ``subject_key`` and ``visit_id`` sets automatically. Voided
    print(len(records), len(progress_messages))
 
 Extracting 21 CFR Part 11 Audit Trails
---------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use :meth:`~imednet_workflows.data_extraction.DataExtractionWorkflow.extract_audit_trail`
 to fetch :class:`~imednet.models.record_revisions.RecordRevision` entries bounded
@@ -64,7 +82,7 @@ by UTC ``start_date`` and ``end_date`` timestamps alongside optional ``User`` or
    print(len(revisions))
 
 Combining Extraction with ``RecordMapper``
-------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 To project extracted ``Record`` items into analytical DataFrames or CDISC SDTM
 columns, combine ``sdk.workflows.data_extraction`` with
@@ -72,7 +90,7 @@ columns, combine ``sdk.workflows.data_extraction`` with
 see :doc:`/how-to/record_mapping` for column-mapping details.
 
 Canonical ``MappingRule`` Derivations and AST Sandboxing
---------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 For longitudinal domain extraction across ``Study``, ``Subject``, ``Site``, ``Form``,
 ``Record``, ``Visit``, ``Interval``, ``Variable``, ``Query``, ``Data Dictionary``, and
