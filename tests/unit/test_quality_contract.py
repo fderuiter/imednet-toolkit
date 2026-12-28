@@ -2199,7 +2199,7 @@ def _mutate_ci_quality_duplicated_tool_pin(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     pipeline["jobs"]["quality"]["steps"].append(
-        {"run": 'uvx --from "semgrep==1.185.0" semgrep scan packages'}
+        {"run": 'uvx --from "semgrep==1.190.0" semgrep scan packages'}
     )
 
 
