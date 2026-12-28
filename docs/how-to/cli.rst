@@ -12,15 +12,15 @@ list of environment variables and details on using an ``.env`` file.
 
 .. container:: cli-reference-callout
 
-   Need full option syntax for all 20 commands? Open :doc:`/reference/cli_reference` in Reference →
+   Need full option syntax for every command? Open :doc:`/reference/cli_reference` in Reference →
 
 Profiles, authentication, and active studies
 --------------------------------------------
 
 Manage named environment profiles in ``~/.imednet/config.toml``, store persistent
-credentials in your OS keyring (``pip install "imednet[keyring]"``) or encrypted local
-vault (``pip install "imednet[crypto]"``), and persist your active ``Study`` key once
-so subsequent CLI and TUI commands inherit the same context:
+credentials in your OS keyring or an encrypted local vault, and persist your active ``Study`` key once
+so subsequent CLI and TUI commands inherit the same context. Profiles, sign-in and
+``studies use`` need the :ref:`source install <install-from-source>`:
 
 .. code-block:: bash
 
@@ -29,8 +29,7 @@ so subsequent CLI and TUI commands inherit the same context:
    imednet profile list
    imednet profile show demo
 
-   # Install a credential backend, then persist live credentials and check status
-   pip install "imednet[keyring]"  # or: pip install "imednet[crypto]"
+   # Store live credentials and check status
    imednet auth login
    imednet auth status
 
@@ -50,15 +49,11 @@ Switch or remove profiles at any time with ``imednet profile use <name>`` and
 Interactive terminal interface and data grid
 --------------------------------------------
 
-``imednet-tui`` and the ``imednet[tui]`` extra are not yet tagged on PyPI. Install them
-from a repository source checkout to launch the interactive Mission Control dashboard for
-browsing studies, sites, subjects, and background jobs:
+The terminal interface needs the :ref:`source install <install-from-source>`. It opens the
+Mission Control dashboard for browsing studies, sites, subjects, and background jobs:
 
 .. code-block:: bash
 
-   git clone https://github.com/fderuiter/imednet-toolkit.git
-   cd imednet-toolkit
-   pip install -e ./packages/plugins-tui -e "./packages/core[tui]"
    imednet tui
    imednet tui --profile demo
    imednet tui --study DEMO-STUDY --batch BATCH --batch JOB-1002
@@ -115,8 +110,8 @@ Veeva Vault sync, dashboard and export
 --------------------------------------
 
 ``imednet veeva`` sends Subjects and Visits to Veeva Vault Clinical Operations. ``sync``
-previews by default and writes only with ``--apply``. It is experimental, see
-:doc:`/how-to/veeva_vault`:
+previews by default and writes only with ``--apply``. It is experimental and needs the
+:ref:`source install <install-from-source>`. See :doc:`/how-to/veeva_vault`:
 
 .. code-block:: bash
 

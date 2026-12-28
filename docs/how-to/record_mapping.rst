@@ -1,6 +1,8 @@
 Record Mapping Process
 ======================
 
+.. include:: /_includes/source_install.rst
+
 :class:`~imednet_workflows.record_mapper.RecordMapper` (registered under the
 ``record_mapper`` entry point on ``sdk.workflows.record_mapper``) turns raw
 Record payloads into a :class:`pandas.DataFrame`. It loads Variable metadata

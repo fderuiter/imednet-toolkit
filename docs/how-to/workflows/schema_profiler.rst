@@ -1,6 +1,8 @@
 Schema Profiler Guide
 =====================
 
+.. include:: /_includes/source_install.rst
+
 :class:`~imednet_workflows.schema_profiler.SchemaProfiler` inspects ``Form`` and
 ``Variable`` definitions alongside ``Record`` payloads (from an explicit iterable
 or :class:`~imednet_workflows.cached_loader.CachedRecordsLoader`) to compute

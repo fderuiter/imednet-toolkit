@@ -633,7 +633,7 @@ def _assert_guardrail_contract(
         "check_documented_extras",
         "check_packages_registered",
         "check_readme_github_pages_routes",
-        "check_pypi_install_tags",
+        "check_pypi_installs",
         "check_cli_snippets",
     )
     assert "tests/core/test_fuzz.py" in fast_checks_runs

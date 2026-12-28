@@ -1,6 +1,8 @@
 MongoDB Export Example
 ======================
 
+.. include:: /_includes/source_install.rst
+
 Export ``Study`` ``Record`` items to MongoDB while preserving nested ``record_data``
 envelopes (or flat CDISC SDTM domain documents when ``as_sdtm=True``), encoding pure
 ``date`` values as ISO-8601 strings and ``Decimal`` values as ``bson.Decimal128``, and
@@ -14,7 +16,8 @@ Prerequisites
 
   .. code-block:: bash
 
-     pip install 'imednet[mongodb]'
+     # In your source checkout
+     pip install "./packages/core[mongodb]" ./packages/plugins-sinks ./packages/plugins-workflows
 
 Environment variables
 ---------------------

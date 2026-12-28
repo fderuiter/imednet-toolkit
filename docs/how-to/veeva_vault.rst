@@ -1,6 +1,8 @@
 Sync a Study to Veeva Vault
 ===========================
 
+.. include:: /_includes/source_install.rst
+
 .. meta::
    :description: Send iMednet Subjects and Visits to Veeva Vault Clinical Operations, build a dashboard, and export Vault data for BI tools.
 
@@ -36,7 +38,6 @@ nothing leaves your computer:
 
 .. code-block:: bash
 
-   pip install imednet-workflows
    imednet veeva sync DEMO-STUDY --simulation
    imednet veeva sync DEMO-STUDY --simulation --apply --yes
    imednet veeva dashboard DEMO-STUDY --simulation --open

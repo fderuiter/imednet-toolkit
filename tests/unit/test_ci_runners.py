@@ -970,7 +970,7 @@ def test_fast_hygiene_checks_builds_ordered_commands_and_runs_in_sequence(
         "check_documented_extras",
         "check_packages_registered",
         "check_readme_github_pages_routes",
-        "check_pypi_install_tags",
+        "check_pypi_installs",
         "check_cli_snippets",
     )
 
@@ -1004,7 +1004,7 @@ def test_fast_hygiene_checks_builds_ordered_commands_and_runs_in_sequence(
         "docs:check_documented_extras",
         "docs:check_packages_registered",
         "docs:check_readme_github_pages_routes",
-        "docs:check_pypi_install_tags",
+        "docs:check_pypi_installs",
         "docs:check_cli_snippets",
         "quickstart:README.md",
     ]

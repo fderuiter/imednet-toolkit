@@ -25,7 +25,7 @@ workspace distributions:
 1. Upgrade Python to 3.12--3.14 (CPython 3.11 Removed)
 ------------------------------------------------------
 
-All five published distributions (``imednet``, ``imednet-workflows``,
+All five distributions (``imednet``, ``imednet-workflows``,
 ``imednet-plugins-sinks``, ``apache-airflow-providers-imednet``, and
 ``imednet-tui``) and workspace development/documentation checkouts now declare
 ``requires-python = ">=3.12,<3.15"``. CPython 3.11 and earlier interpreters are
@@ -106,30 +106,16 @@ are automatically restored when exiting the context manager.
 All four extension distributions now declare ``imednet>=2.0.0,<3.0.0`` in their
 package metadata, and ``apache-airflow-providers-imednet`` also declares
 ``imednet-workflows>=2.0.0,<3.0.0`` and ``apache-airflow>=3.2.0,<4.0.0``.
-Upgrade core and installed extensions in a single command so dependency
-resolution does not fail on mismatched ``1.x`` and ``2.x`` pins:
+The extension packages are not on PyPI yet. If you use only the core package, upgrade it
+from PyPI:
 
 .. code-block:: bash
 
-   # Core SDK with workflows/export extra
-   pip install --upgrade "imednet>=2.0.0,<3.0.0" "imednet-workflows>=2.0.0,<3.0.0"
+   pip install --upgrade "imednet>=2.0.0,<3.0.0"
 
-   # Database sinks plugin (add extras such as [snowflake,mongodb,neo4j] as needed)
-   pip install --upgrade "imednet>=2.0.0,<3.0.0" "imednet-plugins-sinks>=2.0.0,<3.0.0"
-
-   # Apache Airflow provider (Airflow 3.2+)
-   pip install --upgrade \
-       "apache-airflow>=3.2.0,<4.0.0" \
-       "imednet>=2.0.0,<3.0.0" \
-       "imednet-workflows>=2.0.0,<3.0.0" \
-       "apache-airflow-providers-imednet>=2.0.0,<3.0.0"
-
-``imednet-tui`` and the ``imednet[tui]`` extra are not yet tagged on PyPI;
-install them from a repository source checkout with:
-
-.. code-block:: bash
-
-   pip install -e ./packages/plugins-tui -e "./packages/core[tui]"
+If you use workflows, database sinks, the terminal interface or the Airflow provider,
+upgrade all of them together from one source checkout. :ref:`install-from-source` has the
+commands. Installing them together avoids mismatched ``1.x`` and ``2.x`` versions.
 
 4. Validation Hardening and Retired Scheduled Smoke Tests (#1702)
 -----------------------------------------------------------------

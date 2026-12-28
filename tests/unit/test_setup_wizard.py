@@ -121,25 +121,19 @@ def test_workspace_manifest_and_readme_include_tui() -> None:
 
     readme_content = (repo_root / "README.md").read_text(encoding="utf-8")
     assert "imednet-tui" in readme_content
-    assert "imednet[tui]" in readme_content
     assert "./packages/plugins-tui" in readme_content
     assert 'pip install "imednet[tui]"' not in readme_content
-    tui_section_match = re.search(
-        r"<summary>Install <code>imednet-tui</code> / <code>imednet\[tui\]</code> from a source checkout</summary>.*?</details>",
-        readme_content,
-        flags=re.DOTALL,
-    )
+    source_install = readme_content.split("### Install from source", 1)[1].split("<details>", 1)[0]
+    assert "tui]" in source_install
+    assert "./packages/plugins-tui" in source_install
     bootstrap_section_match = re.search(
         r"<summary>Bootstrap the full 5-package contributor workspace</summary>.*?</details>",
         readme_content,
         flags=re.DOTALL,
     )
-    assert tui_section_match is not None, "TUI source-checkout section missing from README.md"
     assert bootstrap_section_match is not None, (
         "Contributor bootstrap section missing from README.md"
     )
-    assert "uv sync --locked --all-packages --all-extras" in tui_section_match.group(0)
-    assert "imednet tui --simulation" in tui_section_match.group(0)
     assert "uv sync --locked --all-packages --all-extras" in bootstrap_section_match.group(0)
     assert "uv sync --extra dev --extra docs" not in readme_content
     assert "uv sync --all-packages --extra dev --extra docs" not in readme_content

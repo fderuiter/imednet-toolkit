@@ -74,10 +74,10 @@ Skip raw iMednet REST API boilerplate such as manual auth headers, pagination lo
 
 ## Quick Start
 
-Install the core SDK from PyPI:
+Install the core SDK from PyPI. You need Python 3.12, 3.13 or 3.14:
 
 ```bash
-pip install imednet
+pip install "imednet>=2"
 ```
 
 Run an offline clinical data query immediately using `simulation_mode=True` (no API keys required):
@@ -99,72 +99,32 @@ Expected output:
 DEMO-STUDY: 1 subjects, 3 records
 ```
 
-<details>
-<summary>Optional extras and companion PyPI packages</summary>
+### What works from PyPI today
+
+PyPI has the core package, `imednet` 2.1.0. It reads iMednet data in Python and in the terminal, builds data dictionaries, and exports CDISC ODM and Dataset-JSON.
+
+These features need the source install below, because their packages are not on PyPI yet:
+
+- CSV, Excel, Parquet, DuckDB and SQL export with `imednet export` (the `export` extra, or `duckdb` for DuckDB only)
+- Workflows, such as bulk Subject registration and Query tracking
+- Profiles and stored sign-in with `imednet profile` and `imednet auth` (the `keyring` and `crypto` extras)
+- Veeva Vault sync
+- The terminal interface, `imednet-tui`
+- MongoDB, Neo4j and Snowflake sinks
+- The Apache Airflow provider
 
 > [!WARNING]
-> Temporary PyPI availability note: While initial PyPI Pending Trusted Publisher onboarding completes for `imednet-workflows`, `imednet-plugins-sinks`, `imednet-tui`, and `apache-airflow-providers-imednet`, unpinned `pip install "imednet[export]"`, `"imednet[mongodb]"`, `"imednet[neo4j]"`, `"imednet[snowflake]"`, or `"imednet[tui]"` commands can backtrack to `imednet` `0.5.0`. Until all five packages reach PyPI parity, install unpublished companions and companion-backed extras from a source checkout:
->
-> ```bash
-> git clone https://github.com/fderuiter/imednet-toolkit.git
-> cd imednet-toolkit
-> pip install -e ./packages/core -e ./packages/plugins-workflows -e ./packages/plugins-sinks -e ./packages/providers-airflow -e ./packages/plugins-tui
-> ```
+> Do not install the extras `export`, `tui`, `mongodb`, `neo4j` or `snowflake` from PyPI yet. pip can replace your install with `imednet` 0.5.0 without an error.
 
-Install optional core extras for CLI tooling, credential storage, local analytics, or warehouse exports:
-
-```bash
-pip install "imednet[cli]"
-pip install "imednet[keyring]"
-pip install "imednet[crypto]"
-pip install "imednet[duckdb]"
-pip install "imednet[export]"
-pip install "imednet[mongodb]"
-pip install "imednet[neo4j]"
-pip install "imednet[snowflake]"
-```
-
-Install companion workspace distributions directly from PyPI:
-
-```bash
-pip install imednet-workflows
-pip install imednet-plugins-sinks
-pip install apache-airflow-providers-imednet
-```
-
-</details>
-
-### Source Checkouts (Pre-Release Extras & Contributor Setup)
-
-<details>
-<summary>Install <code>imednet-tui</code> / <code>imednet[tui]</code> from a source checkout</summary>
+### Install from source
 
 ```bash
 git clone https://github.com/fderuiter/imednet-toolkit.git
 cd imednet-toolkit
-pip install -e ./packages/plugins-tui -e "./packages/core[tui]"
+pip install "./packages/core[cli,export,keyring,crypto,tui]" ./packages/plugins-workflows ./packages/plugins-tui
 ```
 
-Or install all locked workspace packages and extras with `uv` and launch the TUI in offline simulation mode:
-
-```bash
-uv sync --locked --all-packages --all-extras
-uv run imednet tui --simulation
-```
-
-</details>
-
-<details>
-<summary>Install <code>imednet[keyring]</code> or <code>imednet[crypto]</code> from a source checkout</summary>
-
-```bash
-git clone https://github.com/fderuiter/imednet-toolkit.git
-cd imednet-toolkit
-pip install -e "./packages/core[keyring]"   # OS keyring credential storage
-pip install -e "./packages/core[crypto]"    # Encrypted local vault credential storage
-```
-
-</details>
+The [install guide](https://fderuiter.github.io/imednet-toolkit/how-to/install.html) has the commands for databases and Airflow, how to check that it worked, and fixes for common problems.
 
 <details>
 <summary>Bootstrap the full 5-package contributor workspace</summary>
@@ -183,16 +143,13 @@ uv sync --locked --all-packages --all-extras
 
 </details>
 
-> [!NOTE]
-> Published packages and local workspace checkouts support **Python 3.12, 3.13, and 3.14** (`>=3.12,<3.15`). Python 3.11 support has been dropped as a breaking change; recreate Python 3.11 or older virtual environments before upgrading.
-
 ## Clinical Workflows
 
-The examples below run completely offline against deterministic simulation fixtures (no API keys required). Install optional extras before running them: `pip install "imednet[export]"` (or `pandas` for DataFrame extraction only) and `pip install "imednet[cli]"` for CLI commands.
+The examples below run completely offline against deterministic simulation fixtures (no API keys required). DataFrames also need pandas: `pip install "pandas>=2.2,<3"`.
 
 ### Flattened, PHI-Masked DataFrames
 
-Query study records directly into a flattened `pandas.DataFrame` with `SensitivityRegistry` PHI masking enabled (`requires pandas` or `imednet[export]`):
+Query study records directly into a flattened `pandas.DataFrame` with `SensitivityRegistry` PHI masking enabled (needs pandas):
 
 ```python
 from imednet import ImednetSDK
@@ -204,7 +161,7 @@ with ImednetSDK(simulation_mode=True) as sdk:
 
 ### CDISC ODM 1.3.2 & Dataset-JSON v1.1 Exports
 
-Export a full study snapshot to CDISC ODM 1.3.2 XML and per-form CDISC Dataset-JSON v1.1 files (`requires imednet[export]`):
+Export a full study snapshot to CDISC ODM 1.3.2 XML and per-form CDISC Dataset-JSON v1.1 files:
 
 ```python
 from pathlib import Path
@@ -218,7 +175,7 @@ with ImednetSDK(simulation_mode=True) as sdk:
 
 ### Offline CLI Exploration & Profiles
 
-Configure a named profile in `~/.imednet/config.toml`, set an active study, and explore simulated studies, subjects, and records from the terminal (or launch `imednet tui` against the same profile):
+This section needs the [source install](#install-from-source). Configure a named profile in `~/.imednet/config.toml`, set an active study, and explore simulated studies, subjects, and records from the terminal (or launch `imednet tui` against the same profile):
 
 ```bash
 imednet profile add demo --simulation-mode --study-key DEMO-STUDY --use
@@ -229,10 +186,9 @@ imednet --no-interactive records list
 imednet tui --profile demo
 ```
 
-For live environments, install an optional credential backend (`pip install "imednet[keyring]"` for the OS keyring or `pip install "imednet[crypto]"` for an encrypted local vault) before storing credentials with `imednet auth`:
+For live environments, store your credentials in the OS keyring or an encrypted local vault:
 
 ```bash
-pip install "imednet[keyring]"  # or: pip install "imednet[crypto]"
 imednet auth login
 imednet auth status
 ```
@@ -260,9 +216,6 @@ The monorepo ships five independently versioned distributions coordinated throug
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture.svg">
   <img alt="imednet-toolkit monorepo architecture showing imednet core and imednet.spi powering imednet-workflows, imednet-plugins-sinks, imednet-tui, and apache-airflow-providers-imednet" src="docs/assets/architecture.svg" width="960">
 </picture>
-
-> [!NOTE]
-> `imednet-tui` and the `imednet[tui]` extra are pre-release and not yet published on PyPI. Install them from a repository source checkout until an `imednet-tui-v*` release tag is cut.
 
 ## Documentation
 

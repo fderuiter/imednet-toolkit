@@ -1,6 +1,8 @@
 Triage Store Guide
 ==================
 
+.. include:: /_includes/source_install.rst
+
 :class:`~imednet_workflows.triage_store.TriageStore` provides a thread-safe,
 SQLite-backed local review queue for clinical ``Record`` and ``Query`` triage
 workflows with validated :class:`~imednet.models.triage.TriageStatus`

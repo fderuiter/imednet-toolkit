@@ -1,6 +1,8 @@
 Workflow Interactions
 =====================
 
+.. include:: /_includes/source_install.rst
+
 The helpers in :mod:`imednet_workflows` combine multiple endpoint calls to
 automate common tasks. The diagrams below outline the main steps in each workflow.
 

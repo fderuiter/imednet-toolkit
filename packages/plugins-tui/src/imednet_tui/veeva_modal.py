@@ -26,8 +26,8 @@ __all__ = ["VeevaSyncModal"]
 
 MASK = "***MASKED***"
 NOT_INSTALLED = (
-    "The Veeva connector is not installed. Install the workflows plugin: "
-    "pip install imednet-workflows"
+    "The Veeva connector is not installed. To install it, see "
+    "https://fderuiter.github.io/imednet-toolkit/how-to/install.html"
 )
 ACTION_LABELS = {
     "create": "Create",

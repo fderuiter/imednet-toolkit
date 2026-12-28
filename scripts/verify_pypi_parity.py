@@ -42,7 +42,6 @@ _QUICK_START_SECTION_RE = re.compile(
 )
 _PYTHON_FENCE_RE = re.compile(r"```python\s*\n(.*?)\n```", re.DOTALL)
 _EXPECTED_OUTPUT_RE = re.compile(r"Expected output:\s*\n+```(?:text)?\s*\n(.*?)\n```", re.DOTALL)
-_DOCUMENTED_EXTRA_RE = re.compile(r'pip\s+install\s+["\']?imednet\[([A-Za-z0-9_.-]+)\]["\']?')
 
 
 @dataclass(frozen=True)
@@ -206,12 +205,12 @@ def verify_pypi_parity(
     return failures
 
 
-def extract_documented_core_extras(readme_path: Path = DEFAULT_README_PATH) -> list[str]:
-    """Extract documented ``pip install "imednet[<extra>]"`` extras from README.md."""
-    text = readme_path.read_text(encoding="utf-8")
-    extras = sorted(set(_DOCUMENTED_EXTRA_RE.findall(text)))
+def extract_core_extras(core_pyproject_path: Path = DEFAULT_CORE_PYPROJECT_PATH) -> list[str]:
+    """Return every extra the core package declares, whether or not a README mentions it."""
+    pyproject = tomllib.loads(core_pyproject_path.read_text(encoding="utf-8"))
+    extras = sorted(pyproject.get("project", {}).get("optional-dependencies", {}))
     if not extras:
-        raise ValueError(f"Could not locate documented imednet[...] extras in {readme_path}")
+        raise ValueError(f"Missing [project.optional-dependencies] in {core_pyproject_path}")
     return extras
 
 
@@ -300,7 +299,6 @@ def _resolve_pip_command(python_executable: str = sys.executable) -> list[str]:
 def verify_documented_extras_dry_run(
     core_version: str,
     *,
-    readme_path: Path = DEFAULT_README_PATH,
     extras: Sequence[str] | None = None,
     core_extras_only: bool = False,
     core_pyproject_path: Path = DEFAULT_CORE_PYPROJECT_PATH,
@@ -311,16 +309,14 @@ def verify_documented_extras_dry_run(
     find_links: Path | None = None,
     no_index: bool = False,
 ) -> list[str]:
-    """Run ``pip install --dry-run`` for documented ``imednet[...]`` extras.
+    """Run ``pip install --dry-run`` for the core package's ``imednet[...]`` extras.
 
     Fails if resolution fails or backtracks ``imednet`` to a version older than
     ``core_version``. When ``core_extras_only`` is True, filters to standalone
     extras defined in ``packages/core/pyproject.toml`` that do not depend on
     companion workspace packages.
     """
-    target_extras = (
-        list(extras) if extras is not None else extract_documented_core_extras(readme_path)
-    )
+    target_extras = list(extras) if extras is not None else extract_core_extras(core_pyproject_path)
     if core_extras_only:
         standalone_extras = set(
             extract_standalone_core_extras(
@@ -703,7 +699,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 extras_failures = verify_documented_extras_dry_run(
                     core_dist.version,
-                    readme_path=args.readme_path,
                     core_extras_only=args.core_extras_only,
                     config_path=args.config_path,
                     index_url=args.index_url,

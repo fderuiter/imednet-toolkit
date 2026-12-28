@@ -21,44 +21,18 @@ Full project documentation: <https://fderuiter.github.io/imednet-toolkit/>
 
 ## Installation
 
-### Published PyPI Releases
-
 ```bash
-pip install imednet
-pip install "imednet[cli]"
-pip install "imednet[export]"
-pip install "imednet[duckdb]"
-pip install "imednet[mongodb]"
-pip install "imednet[neo4j]"
-pip install "imednet[snowflake]"
+pip install "imednet[cli]>=2"
 ```
 
-Optional core extras can be installed for CLI enhancements, analytical exports,
-and warehouse sinks (`imednet[cli]`, `imednet[duckdb]`, `imednet[export]`,
-`imednet[mongodb]`, `imednet[neo4j]`, and `imednet[snowflake]`), alongside the
-pre-release `imednet[tui]` extra below.
+More features live in companion packages that are not on PyPI yet:
 
-Published companion workspace packages provide extended Study and Record integrations:
+- `imednet-workflows`: file exports, Study and Record workflows, Veeva Vault sync
+- `imednet-plugins-sinks`: MongoDB, Neo4j and Snowflake
+- `imednet-tui`: the terminal interface
+- `apache-airflow-providers-imednet`: Apache Airflow
 
-- `imednet-workflows` for higher-level Study and Record workflows and CLI subcommands
-- `imednet-plugins-sinks` for MongoDB, Neo4j, and Snowflake export sinks
-- `apache-airflow-providers-imednet` for Apache Airflow hooks, operators, and sensors
-
-```bash
-pip install imednet-plugins-sinks
-pip install imednet-workflows
-pip install apache-airflow-providers-imednet
-```
-
-### Source Checkout (Pre-Release TUI Plugin)
-
-`imednet-tui` and the `imednet[tui]` extra are available from a source checkout until an `imednet-tui-v*` release tag is published:
-
-```bash
-git clone https://github.com/fderuiter/imednet-toolkit.git
-cd imednet-toolkit
-pip install -e ./packages/plugins-tui -e "./packages/core[tui]"
-```
+Follow the [install guide](https://fderuiter.github.io/imednet-toolkit/how-to/install.html) to install them from source.
 
 ## Quick Start
 

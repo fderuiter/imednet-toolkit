@@ -1,6 +1,8 @@
 Neo4j Export Example
 ====================
 
+.. include:: /_includes/source_install.rst
+
 Export ``Study`` ``Record`` items into a Neo4j property graph preserving the
 ``Study → Subject → Visit → Record`` hierarchy for scheduled ``Visit`` items,
 normalizing ``visit_id <= 0`` to ``None`` so unscheduled ``Record`` nodes link
@@ -15,7 +17,8 @@ Prerequisites
 
   .. code-block:: bash
 
-     pip install 'imednet[neo4j]'
+     # In your source checkout
+     pip install "./packages/core[neo4j]" ./packages/plugins-sinks ./packages/plugins-workflows
 
 Environment variables
 ---------------------

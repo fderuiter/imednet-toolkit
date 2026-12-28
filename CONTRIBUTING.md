@@ -258,7 +258,7 @@ for checks on the latest commit. Before merging, review the following items.
    credentials. The release App key belongs only in `release-please`.
 5. **Confirm delivery.** Check the matching GitHub Releases for `SHA256SUMS` and
    SBOMs, and confirm the intended versions on PyPI. The parity job checks selected
-   packages, exercises documented extras with a dry run and runs the public quick
+   packages, dry-runs every core extra and runs the public quick
    start when core is included. Scheduled parity covers the full manifest.
 
 #### Verify authentication and recover a failed release

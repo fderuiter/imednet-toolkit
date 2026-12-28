@@ -8,7 +8,8 @@ clinical data environments:
    parent-chained SHA-256 ``Study`` configuration history with RBAC enforcement,
    structural diff, and read-only rollback.
 
-This capability is implemented in ``imednet-workflows`` via the ``ConfigVersionStore`` class.
+This capability is implemented in ``imednet-workflows`` via the ``ConfigVersionStore`` class. It needs the
+:ref:`source install <install-from-source>`.
 
 .. _config-version-control:
 
