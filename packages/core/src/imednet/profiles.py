@@ -29,6 +29,8 @@ __all__ = [
     "ConfigRegistry",
     "EnvironmentTier",
     "ProfileConfig",
+    "clear_active_profile",
+    "clear_active_study",
     "default_config_path",
     "load_config_registry",
     "normalize_environment_tier",
@@ -745,6 +747,25 @@ def set_active_profile(
     return registry
 
 
+def clear_active_profile(
+    *,
+    path: Path | str | None = None,
+) -> tuple[ConfigRegistry, str | None]:
+    """Clear ``active_profile`` in ``config.toml`` while preserving saved profiles.
+
+    Returns:
+        Tuple of ``(registry, previous_active_profile)`` where ``previous_active_profile``
+        is ``None`` when no profile was active (idempotent no-op).
+    """
+    registry = load_config_registry(path)
+    previous = registry.active_profile
+    if previous is None:
+        return registry, None
+    registry.active_profile = None
+    save_config_registry(registry, path)
+    return registry, previous
+
+
 def remove_profile(
     name: str,
     *,
@@ -762,6 +783,28 @@ def remove_profile(
     return registry
 
 
+def _resolve_study_target_profile(
+    registry: ConfigRegistry,
+    profile: str | None = None,
+) -> str | None:
+    """Resolve the target profile for study mutations (explicit > env > active)."""
+    requested_profile = (
+        profile.strip()
+        if isinstance(profile, str) and profile.strip()
+        else (os.environ.get(PROFILE_ENV, "").strip() or None)
+    )
+
+    if requested_profile:
+        if requested_profile not in registry.profiles:
+            raise ConfigurationError(
+                f"Profile {requested_profile!r} is not defined in '{registry.source_path}'"
+            )
+        return requested_profile
+    if registry.active_profile and registry.active_profile in registry.profiles:
+        return registry.active_profile
+    return None
+
+
 def set_active_study(
     study_key: str,
     *,
@@ -777,22 +820,7 @@ def set_active_study(
     cleaned_study = study_key.strip()
     _validate_study_key(cleaned_study, name="study_key")
     registry = load_config_registry(path)
-
-    requested_profile = (
-        profile.strip()
-        if isinstance(profile, str) and profile.strip()
-        else (os.environ.get(PROFILE_ENV, "").strip() or None)
-    )
-
-    target_profile: str | None = None
-    if requested_profile:
-        if requested_profile not in registry.profiles:
-            raise ConfigurationError(
-                f"Profile {requested_profile!r} is not defined in '{registry.source_path}'"
-            )
-        target_profile = requested_profile
-    elif registry.active_profile and registry.active_profile in registry.profiles:
-        target_profile = registry.active_profile
+    target_profile = _resolve_study_target_profile(registry, profile)
 
     if target_profile is not None:
         existing = registry.profiles[target_profile]
@@ -802,3 +830,34 @@ def set_active_study(
 
     save_config_registry(registry, path)
     return registry, target_profile
+
+
+def clear_active_study(
+    *,
+    profile: str | None = None,
+    path: Path | str | None = None,
+) -> tuple[ConfigRegistry, str | None, str | None]:
+    """Clear the persisted study on the active/selected profile, or top-level ``active_study``.
+
+    Returns:
+        Tuple of ``(registry, target_profile_name, previous_study_key)`` where
+        ``target_profile_name`` is ``None`` for top-level ``active_study`` and
+        ``previous_study_key`` is ``None`` when no study was set (idempotent no-op).
+    """
+    registry = load_config_registry(path)
+    target_profile = _resolve_study_target_profile(registry, profile)
+
+    if target_profile is not None:
+        existing = registry.profiles[target_profile]
+        previous_study = existing.study_key
+        if previous_study is None:
+            return registry, target_profile, None
+        registry.profiles[target_profile] = replace(existing, study_key=None)
+    else:
+        previous_study = registry.active_study
+        if previous_study is None:
+            return registry, None, None
+        registry.active_study = None
+
+    save_config_registry(registry, path)
+    return registry, target_profile, previous_study

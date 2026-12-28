@@ -1024,3 +1024,142 @@ base_url = "https://edc.prod.imednetapi.com"
             load_config_registry(bad_toml)
         for tier in ("PROD", "UAT", "STAGING", "SIM"):
             assert tier in str(parse_exc.value)
+
+
+def test_clear_active_profile_preserves_profiles_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """clear_active_profile unsets active_profile atomically, keeps profiles, and is idempotent."""
+    import os
+    import stat
+
+    from imednet.profiles import clear_active_profile
+
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    # Idempotent no-op when config.toml does not exist
+    reg_empty, prev_empty = clear_active_profile()
+    assert prev_empty is None
+    assert reg_empty.active_profile is None
+    assert not cfg_path.exists()
+
+    # Persist top-level active_study and an active profile with its own study_key
+    set_active_study("TOP-STUDY")
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://edc.uat.imednetapi.com",
+            study_key="UAT-STUDY",
+            simulation_mode=True,
+        ),
+        activate=True,
+    )
+    assert load_config_registry().active_profile == "uat"
+
+    # Clearing active_profile removes active_profile while preserving [profiles.uat] and active_study
+    reg_cleared, prev = clear_active_profile()
+    assert prev == "uat"
+    assert reg_cleared.active_profile is None
+    assert "uat" in reg_cleared.profiles
+    assert reg_cleared.profiles["uat"].study_key == "UAT-STUDY"
+    assert reg_cleared.active_study == "TOP-STUDY"
+
+    reloaded = load_config_registry()
+    assert reloaded.active_profile is None
+    assert reloaded.profiles["uat"].base_url == "https://edc.uat.imednetapi.com"
+    assert reloaded.profiles["uat"].study_key == "UAT-STUDY"
+    assert reloaded.resolve_study_key() == "TOP-STUDY"
+    if os.name != "nt":
+        assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+
+    # Second clear is a safe idempotent no-op
+    reg_again, prev_again = clear_active_profile()
+    assert prev_again is None
+    assert reg_again.active_profile is None
+
+
+def test_clear_active_study_handles_unprofiled_profiled_env_missing_and_idempotent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """clear_active_study mirrors set_active_study target rules and is idempotent."""
+    from imednet.profiles import clear_active_study
+
+    _clear_imednet_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+
+    # 1. Idempotent no-op when no study or config exists
+    reg_none, target_none, prev_none = clear_active_study()
+    assert target_none is None
+    assert prev_none is None
+    assert reg_none.active_study is None
+    assert not cfg_path.exists()
+
+    # 2. Unprofiled top-level active_study
+    set_active_study("TOP-1")
+    reg_top, target_top, prev_top = clear_active_study()
+    assert target_top is None
+    assert prev_top == "TOP-1"
+    assert reg_top.active_study is None
+    assert load_config_registry().active_study is None
+
+    # Idempotent second clear on top-level
+    _, target_top2, prev_top2 = clear_active_study()
+    assert target_top2 is None
+    assert prev_top2 is None
+
+    # 3. Profiled active_profile clears only that profile's study_key and keeps top-level untouched
+    set_active_study("TOP-PRESERVED")
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://edc.uat.imednetapi.com",
+            study_key="UAT-1",
+            simulation_mode=True,
+        ),
+        activate=True,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            base_url="https://edc.prod.imednetapi.com",
+            study_key="PROD-1",
+        ),
+        activate=False,
+    )
+
+    reg_uat, target_uat, prev_uat = clear_active_study()
+    assert target_uat == "uat"
+    assert prev_uat == "UAT-1"
+    assert reg_uat.profiles["uat"].study_key is None
+    assert reg_uat.profiles["uat"].base_url == "https://edc.uat.imednetapi.com"
+    assert reg_uat.profiles["prod"].study_key == "PROD-1"
+    assert reg_uat.active_study == "TOP-PRESERVED"
+    # Strict profile isolation preserved: uat does not inherit TOP-PRESERVED
+    assert load_config_registry().resolve_study_key() is None
+
+    # Idempotent clear on already unset profile study_key
+    _, target_uat2, prev_uat2 = clear_active_study()
+    assert target_uat2 == "uat"
+    assert prev_uat2 is None
+
+    # 4. Explicit profile argument overrides active_profile
+    reg_prod, target_prod, prev_prod = clear_active_study(profile="prod")
+    assert target_prod == "prod"
+    assert prev_prod == "PROD-1"
+    assert reg_prod.profiles["prod"].study_key is None
+
+    # 5. IMEDNET_PROFILE env var selects target profile
+    set_active_study("PROD-2", profile="prod")
+    monkeypatch.setenv("IMEDNET_PROFILE", "prod")
+    reg_env, target_env, prev_env = clear_active_study()
+    assert target_env == "prod"
+    assert prev_env == "PROD-2"
+    assert reg_env.profiles["prod"].study_key is None
+    monkeypatch.delenv("IMEDNET_PROFILE", raising=False)
+
+    # 6. Missing explicit profile raises ConfigurationError
+    with pytest.raises(ConfigurationError, match="not defined"):
+        clear_active_study(profile="does-not-exist")

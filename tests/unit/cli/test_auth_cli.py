@@ -1893,3 +1893,83 @@ security_key_env = "STATUS_PARTIAL_SEC"  # pragma: allowlist secret
     partial_item = json.loads(res_partial.stdout)["items"][0]
     assert partial_item["active_source"] == "none"
     assert partial_item["auth_mode"] == "unconfigured"
+
+
+def test_auth_status_reports_active_study_in_json_and_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """imednet auth status reports active_study for unprofiled, profiled, env, and unset states."""
+    from imednet.profiles import (
+        CONFIG_FILE_ENV,
+        ProfileConfig,
+        clear_active_profile,
+        clear_active_study,
+        set_active_study,
+        upsert_profile,
+    )
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+    monkeypatch.delenv("IMEDNET_STUDY_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_PROFILE", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    # 1. No active study -> JSON active_study is None, text omits Active study line
+    res_empty_json = _run_cli(["auth", "status", "--format", "json"])
+    assert res_empty_json.exit_code == 0, res_empty_json.stderr
+    empty_item = json.loads(res_empty_json.stdout)["items"][0]
+    assert empty_item["active_study"] is None
+
+    res_empty_text = _run_cli(["auth", "status"])
+    assert res_empty_text.exit_code == 0, res_empty_text.stderr
+    assert "Active study:" not in res_empty_text.stdout
+
+    # 2. Unprofiled top-level active_study
+    set_active_study("DEMO-STUDY")
+    res_unprof_json = _run_cli(["auth", "status", "--format", "json"])
+    assert res_unprof_json.exit_code == 0, res_unprof_json.stderr
+    assert json.loads(res_unprof_json.stdout)["items"][0]["active_study"] == "DEMO-STUDY"
+
+    res_unprof_text = _run_cli(["auth", "status"])
+    assert res_unprof_text.exit_code == 0, res_unprof_text.stderr
+    assert "Active study:" in res_unprof_text.stdout
+    assert "DEMO-STUDY" in res_unprof_text.stdout
+
+    # 3. Profiled study_key (and strict isolation when profile has no study_key)
+    upsert_profile(
+        ProfileConfig(name="uat", simulation_mode=True, study_key="UAT-STUDY"),
+        activate=True,
+    )
+    res_prof_json = _run_cli(["auth", "status", "--format", "json"])
+    assert res_prof_json.exit_code == 0, res_prof_json.stderr
+    prof_item = json.loads(res_prof_json.stdout)["items"][0]
+    assert prof_item["active_profile"] == "uat"
+    assert prof_item["active_study"] == "UAT-STUDY"
+
+    res_prof_text = _run_cli(["auth", "status"])
+    assert res_prof_text.exit_code == 0, res_prof_text.stderr
+    assert "Active profile:" in res_prof_text.stdout
+    assert "Active study:" in res_prof_text.stdout
+    assert "UAT-STUDY" in res_prof_text.stdout
+
+    # Clearing profile study_key -> strict isolation (does NOT inherit DEMO-STUDY)
+    clear_active_study()
+    res_isolated = _run_cli(["auth", "status", "--format", "json"])
+    assert res_isolated.exit_code == 0, res_isolated.stderr
+    assert json.loads(res_isolated.stdout)["items"][0]["active_study"] is None
+
+    # 4. IMEDNET_STUDY_KEY env override takes precedence
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", "ENV-STUDY-99")
+    res_env = _run_cli(["auth", "status", "--format", "json"])
+    assert res_env.exit_code == 0, res_env.stderr
+    assert json.loads(res_env.stdout)["items"][0]["active_study"] == "ENV-STUDY-99"
+    monkeypatch.delenv("IMEDNET_STUDY_KEY", raising=False)
+
+    # 5. Clearing active_profile returns to unprofiled top-level DEMO-STUDY
+    clear_active_profile()
+    res_back = _run_cli(["auth", "status", "--format", "json"])
+    assert res_back.exit_code == 0, res_back.stderr
+    back_item = json.loads(res_back.stdout)["items"][0]
+    assert back_item["active_profile"] is None
+    assert back_item["active_study"] == "DEMO-STUDY"

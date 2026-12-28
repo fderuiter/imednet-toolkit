@@ -2232,3 +2232,184 @@ def test_profile_show_and_list_locked_vault_disabled_backend_and_errors(
     assert partial_rows["prod"]["credential_source"] == "none"
     assert "kr-uat-api-secret" not in res_partial_err.stdout
     assert "kr-uat-sec-secret" not in res_partial_err.stdout
+
+
+def test_studies_and_profile_help_list_symmetric_status_and_clear(runner: Any) -> None:
+    """studies --help and profile --help list symmetric status/clear subcommands."""
+    res_studies = runner.invoke(cli.app, ["studies", "--help"])
+    assert res_studies.exit_code == 0, res_studies.stderr
+    for subcmd in ("list", "use", "status", "clear"):
+        assert subcmd in res_studies.stdout
+
+    res_profile = runner.invoke(cli.app, ["profile", "--help"])
+    assert res_profile.exit_code == 0, res_profile.stderr
+    for subcmd in ("list", "show", "add", "use", "clear", "remove"):
+        assert subcmd in res_profile.stdout
+
+
+def test_studies_status_and_clear_unprofiled_env_dotenv_session_and_missing_profile(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """imednet studies status/clear handle unprofiled, env, dotenv, session, none, and missing profile."""
+    from imednet.cli.utils.profiles import SESSION_FILE_ENV, SessionStateStore
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    session_path = tmp_path / "session.json"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(SESSION_FILE_ENV, str(session_path))
+    monkeypatch.chdir(tmp_path)
+
+    # 1. Unconfigured -> source == "none"
+    res_none = runner.invoke(cli.app, ["studies", "status", "--format", "json"])
+    assert res_none.exit_code == 0, res_none.stderr
+    payload_none = json.loads(res_none.stdout)
+    assert payload_none == {
+        "config_path": str(cfg_path),
+        "profile": None,
+        "source": "none",
+        "study_key": None,
+    }
+
+    # Idempotent clear when no study is set
+    res_clear_empty = runner.invoke(cli.app, ["studies", "clear"])
+    assert res_clear_empty.exit_code == 0, res_clear_empty.stderr
+    assert "No active study is set." in res_clear_empty.stdout
+
+    # 2. Unprofiled `studies use DEMO-STUDY` -> source == "config" in table & JSON
+    res_use = runner.invoke(cli.app, ["studies", "use", "DEMO-STUDY"])
+    assert res_use.exit_code == 0, res_use.stderr
+
+    res_status_json = runner.invoke(cli.app, ["studies", "status", "--format", "json"])
+    assert res_status_json.exit_code == 0, res_status_json.stderr
+    payload_cfg = json.loads(res_status_json.stdout)
+    assert payload_cfg["study_key"] == "DEMO-STUDY"
+    assert payload_cfg["source"] == "config"
+    assert payload_cfg["profile"] is None
+    assert payload_cfg["config_path"] == str(cfg_path)
+
+    res_status_table = runner.invoke(cli.app, ["studies", "status"])
+    assert res_status_table.exit_code == 0, res_status_table.stderr
+    assert "DEMO-STUDY" in res_status_table.stdout
+    assert "config" in res_status_table.stdout
+
+    # 3. IMEDNET_STUDY_KEY env override -> source == "env"
+    monkeypatch.setenv("IMEDNET_STUDY_KEY", "ENV-STUDY")
+    res_env = runner.invoke(cli.app, ["studies", "status", "--format", "json"])
+    assert res_env.exit_code == 0, res_env.stderr
+    payload_env = json.loads(res_env.stdout)
+    assert payload_env["study_key"] == "ENV-STUDY"
+    assert payload_env["source"] == "env"
+    monkeypatch.delenv("IMEDNET_STUDY_KEY", raising=False)
+
+    # 4. Clear top-level active_study
+    res_clear = runner.invoke(cli.app, ["studies", "clear"])
+    assert res_clear.exit_code == 0, res_clear.stderr
+    assert "DEMO-STUDY" in res_clear.stdout
+    assert load_config_registry().active_study is None
+
+    # 5. Session fallback -> source == "session"
+    SessionStateStore(session_path).record_active_study("default", "SESSION-STUDY")
+    res_session = runner.invoke(cli.app, ["studies", "status", "--format", "json"])
+    assert res_session.exit_code == 0, res_session.stderr
+    payload_session = json.loads(res_session.stdout)
+    assert payload_session["study_key"] == "SESSION-STUDY"
+    assert payload_session["source"] == "session"
+    session_path.unlink()
+
+    # 6. Dotenv fallback (unprofiled) -> source == "dotenv"
+    (tmp_path / ".env").write_text("IMEDNET_STUDY_KEY=DOTENV-STUDY\n", encoding="utf-8")
+    res_dotenv = runner.invoke(cli.app, ["studies", "status", "--format", "json"])
+    assert res_dotenv.exit_code == 0, res_dotenv.stderr
+    payload_dotenv = json.loads(res_dotenv.stdout)
+    assert payload_dotenv["study_key"] == "DOTENV-STUDY"
+    assert payload_dotenv["source"] == "dotenv"
+
+    # 7. Missing explicit --profile -> exit code 1
+    res_missing_status = runner.invoke(
+        cli.app, ["studies", "status", "--profile", "nonexistent", "--format", "json"]
+    )
+    assert res_missing_status.exit_code == 1
+    assert "not defined" in res_missing_status.stderr
+
+    res_missing_clear = runner.invoke(cli.app, ["studies", "clear", "--profile", "nonexistent"])
+    assert res_missing_clear.exit_code == 1
+    assert "not defined" in res_missing_clear.stderr
+
+
+def test_studies_status_clear_and_profile_clear_profiled_workflow(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Profiled studies status/clear and profile clear preserve profiles and vault credentials."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+    monkeypatch.chdir(tmp_path)
+
+    # Store vault credentials for uat to verify profile clear leaves them untouched
+    store = EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat")
+    store.set_credentials(
+        Credentials(
+            api_key="uat-keep-api",  # pragma: allowlist secret
+            security_key="uat-keep-sec",  # pragma: allowlist secret
+        )
+    )
+
+    # Add and activate profile uat with study_key UAT-1
+    res_add = runner.invoke(
+        cli.app,
+        ["profile", "add", "uat", "--simulation-mode", "--study-key", "UAT-1", "--use"],
+    )
+    assert res_add.exit_code == 0, res_add.stderr
+
+    # studies status reports UAT-1 with source "profile" for uat
+    res_status = runner.invoke(cli.app, ["studies", "status", "--format", "json"])
+    assert res_status.exit_code == 0, res_status.stderr
+    payload = json.loads(res_status.stdout)
+    assert payload == {
+        "config_path": str(cfg_path),
+        "profile": "uat",
+        "source": "profile",
+        "study_key": "UAT-1",
+    }
+
+    # studies clear removes only profiles.uat.study_key
+    res_clear_study = runner.invoke(cli.app, ["studies", "clear"])
+    assert res_clear_study.exit_code == 0, res_clear_study.stderr
+    assert "UAT-1" in res_clear_study.stdout
+    assert "uat" in res_clear_study.stdout
+    reg_after_study = load_config_registry()
+    assert reg_after_study.active_profile == "uat"
+    assert reg_after_study.profiles["uat"].study_key is None
+    assert reg_after_study.profiles["uat"].simulation_mode is True
+
+    # Idempotent studies clear on active profile with no study_key
+    res_clear_study_again = runner.invoke(cli.app, ["studies", "clear"])
+    assert res_clear_study_again.exit_code == 0, res_clear_study_again.stderr
+    assert "No active study is set for profile 'uat'." in res_clear_study_again.stdout
+
+    # profile clear unsets active_profile while preserving [profiles.uat] and vault credentials
+    res_clear_profile = runner.invoke(cli.app, ["profile", "clear"])
+    assert res_clear_profile.exit_code == 0, res_clear_profile.stderr
+    assert "uat" in res_clear_profile.stdout
+    reg_after_prof = load_config_registry()
+    assert reg_after_prof.active_profile is None
+    assert "uat" in reg_after_prof.profiles
+    stored_creds = store.get_credentials()
+    assert stored_creds is not None
+    assert stored_creds.api_key == "uat-keep-api"  # pragma: allowlist secret
+
+    # Idempotent profile clear when no profile is active
+    res_clear_profile_again = runner.invoke(cli.app, ["profile", "clear"])
+    assert res_clear_profile_again.exit_code == 0, res_clear_profile_again.stderr
+    assert "No active profile is set." in res_clear_profile_again.stdout
