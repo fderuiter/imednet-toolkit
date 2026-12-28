@@ -373,7 +373,7 @@ packages = []
 include = ["CHANGELOG.md"]
 
 [tool.imednet.quality-pins]
-uv = "0.13.17"
+uv = "0.14.0"
 
 [tool.hatch.envs.default]
 detached = true
