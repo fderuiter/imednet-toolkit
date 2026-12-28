@@ -1276,8 +1276,7 @@ def test_profile_remove_purges_vault_credentials_preserving_other_profiles_and_d
             "vault",
             "--vault-path",
             str(vault_path),
-            "--vault-key",
-            fernet_key,
+            f"--vault-key={fernet_key}",  # A random key can start with "-"
         ],
     )
     assert res_prod.exit_code == 0, res_prod.stderr
@@ -1314,8 +1313,7 @@ def test_profile_remove_purges_vault_credentials_preserving_other_profiles_and_d
             "vault",
             "--vault-path",
             str(vault_path),
-            "--vault-key",
-            fernet_key,
+            f"--vault-key={fernet_key}",  # A random key can start with "-"
         ],
     )
     assert res_empty.exit_code == 0, res_empty.stderr
@@ -1521,7 +1519,12 @@ def test_profile_remove_locked_vault_non_interactive_and_wrong_key_preserve_conf
     # 2. Wrong --vault-key fails decryption and leaves config.toml unchanged without leaking key
     res_wrong = runner.invoke(
         cli.app,
-        ["profile", "remove", "prod", "--vault-key", wrong_key],
+        [
+            "profile",
+            "remove",
+            "prod",
+            f"--vault-key={wrong_key}",  # A random key can start with "-"
+        ],
     )
     assert res_wrong.exit_code == 1
     assert wrong_key not in res_wrong.stderr
