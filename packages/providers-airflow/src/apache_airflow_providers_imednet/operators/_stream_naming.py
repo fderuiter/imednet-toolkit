@@ -13,7 +13,54 @@ from typing import Any
 
 from imednet.spi import sink_base
 from imednet.spi.sinks import redact_uri
-from imednet.spi.utils import redact_sensitive_payload, redact_sensitive_text
+from imednet.spi.utils import (
+    redact_sensitive_payload,
+    redact_sensitive_text,
+    validate_partition_key,
+)
+
+DEFAULT_AIRFLOW_CONN_ID = "imednet_default"
+_MAX_CONN_PROFILE_LEN = 64
+
+
+def _redact_and_normalize_identifier(raw: str) -> tuple[str, str]:
+    """Redact URI/inline secrets and normalize an identifier into safe token characters."""
+    redacted = redact_sensitive_text(str(redact_sensitive_payload(redact_uri(raw))))
+    cleaned = redacted.replace("***", "").replace("[REDACTED]", "")
+    sanitized = re.sub(r"[^A-Za-z0-9_-]+", "_", cleaned).strip("_")
+    sanitized = re.sub(r"_+", "_", sanitized)
+    return redacted, sanitized
+
+
+def resolve_connection_profile(operator: Any) -> str | None:
+    """Derive a validated, collision-resistant checkpoint profile from ``operator.imednet_conn_id``.
+
+    Returns ``None`` when ``imednet_conn_id`` is unset, blank, or ``"imednet_default"`` so
+    existing single-connection deployments preserve legacy Airflow Variable keys and default
+    stream names with zero migration.
+    """
+    raw_conn_id = getattr(operator, "imednet_conn_id", None)
+    if not isinstance(raw_conn_id, str):
+        return None
+    stripped = raw_conn_id.strip()
+    if not stripped or stripped == DEFAULT_AIRFLOW_CONN_ID:
+        return None
+
+    redacted, sanitized = _redact_and_normalize_identifier(stripped)
+    altered = sanitized != stripped or len(sanitized) > _MAX_CONN_PROFILE_LEN
+    if not altered:
+        profile = sanitized
+    else:
+        digest = hashlib.sha256(redacted.encode("utf-8")).hexdigest()[:12]
+        if not sanitized:
+            profile = f"conn_{digest}"
+        else:
+            max_base = _MAX_CONN_PROFILE_LEN - len(digest) - 1
+            base = sanitized[:max_base].rstrip("_")
+            profile = f"{base}_{digest}" if base else f"conn_{digest}"
+
+    validate_partition_key(profile)
+    return profile
 
 
 def sanitize_stream_segment(value: str, *, max_len: int = 80) -> str:
@@ -21,10 +68,7 @@ def sanitize_stream_segment(value: str, *, max_len: int = 80) -> str:
     raw = str(value).strip()
     if not raw:
         return ""
-    redacted = redact_sensitive_text(str(redact_sensitive_payload(redact_uri(raw))))
-    cleaned = redacted.replace("***", "").replace("[REDACTED]", "")
-    sanitized = re.sub(r"[^A-Za-z0-9_-]+", "_", cleaned).strip("_")
-    sanitized = re.sub(r"_+", "_", sanitized)
+    redacted, sanitized = _redact_and_normalize_identifier(raw)
     if not sanitized:
         return ""
     if len(sanitized) <= max_len:
@@ -275,6 +319,10 @@ def build_default_airflow_stream_name(
     base = f"airflow_{clean_dest}" if sink_prefix else clean_dest
     segments: list[str] = [base]
 
+    conn_profile = resolve_connection_profile(operator)
+    if conn_profile:
+        segments.append(f"conn_{conn_profile}")
+
     dag_id = resolve_operator_dag_id(operator, context)
     if dag_id:
         dag_seg = sanitize_stream_segment(dag_id, max_len=48)
@@ -314,6 +362,8 @@ def build_default_airflow_stream_name(
 
 def pre_upgrade_candidate_streams(operator: Any, dest: str) -> list[str]:
     """Return candidate pre-upgrade stream names for single-target checkpoint migration."""
+    if resolve_connection_profile(operator) is not None:
+        return []
     candidates: list[str] = []
     task_id = getattr(operator, "task_id", None)
     clean_task = task_id.strip() if isinstance(task_id, str) and task_id.strip() else None
@@ -358,8 +408,13 @@ def seed_pre_upgrade_watermark(
     ledger_path: Any,
     default_provider_name: str,
     study_key: str | None = None,
+    profile: str | None = None,
 ) -> datetime | None:
     """Seed ``scoped_stream`` from one matching pre-upgrade checkpoint when state is absent."""
+    conn_profile = resolve_connection_profile(operator)
+    if conn_profile is not None:
+        return None
+    effective_profile = profile if profile is not None else conn_profile
     try:
         provider = (
             state_provider
@@ -367,6 +422,7 @@ def seed_pre_upgrade_watermark(
             else sink_base.get_state_provider(
                 ledger_path=ledger_path,
                 provider_name=default_provider_name,
+                profile=effective_profile,
             )
         )
     except Exception:

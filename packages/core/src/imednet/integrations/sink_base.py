@@ -6288,6 +6288,7 @@ async def async_run_streaming_export(
     stream_name: str | None = None,
     batch_id_prefix: str | None = None,
     default_provider_name: str | None = None,
+    state_profile: str | None = None,
     records_source: (
         Callable[
             [datetime | None, bool],
@@ -6337,6 +6338,9 @@ async def async_run_streaming_export(
             stack.enter_context(sdk_governance_context(gov_sdk))
             provider: StateProviderProtocol | None = None
             if use_checkpoint:
+                effective_profile = (
+                    state_profile if state_profile is not None else extract_sdk_profile(gov_sdk)
+                )
                 provider = (
                     cast(StateProviderProtocol, opts["state_provider"])
                     if opts["state_provider"] is not None
@@ -6344,7 +6348,7 @@ async def async_run_streaming_export(
                         get_state_provider,
                         ledger_path=opts["ledger_path"],
                         provider_name=default_provider_name,
-                        profile=extract_sdk_profile(gov_sdk),
+                        profile=effective_profile,
                     )
                 )
             check_standards = (
@@ -6798,6 +6802,7 @@ def run_streaming_export(
     stream_name: str | None = None,
     batch_id_prefix: str | None = None,
     default_provider_name: str | None = None,
+    state_profile: str | None = None,
     records_source: Callable[[datetime | None, bool], Iterable[Any]] | None = None,
     quality_gate_fn: Callable[[Any, str, Iterable[Any], SinkConfig], Iterable[Any]] | None = None,
     iter_batches_fn: Callable[[Iterable[Any], int], Iterable[Sequence[Any]]] | None = None,
@@ -6832,6 +6837,7 @@ def run_streaming_export(
             stream_name=stream_name,
             batch_id_prefix=batch_id_prefix,
             default_provider_name=default_provider_name,
+            state_profile=state_profile,
             records_source=records_source,
             quality_gate_fn=quality_gate_fn,
             iter_batches_fn=iter_batches_fn,
