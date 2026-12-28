@@ -1,5 +1,78 @@
-Data Dictionary Workflows and Rule Validation
-=============================================
+Work with a Data Dictionary
+===========================
+
+A Data Dictionary describes every Form, Variable and allowed answer in a Study. Use it to compare
+two versions of a Study, to share the setup, or to check an upload before you send it.
+
+Get the Data Dictionary of a Study
+----------------------------------
+
+From iMednet:
+
+.. code-block:: bash
+
+   imednet datadict from-api DEMO-STUDY -o study.json --simulation
+
+For your own Study, set your keys as in :ref:`Use your own data <connect-your-account>` and leave
+out ``--simulation``. This version has the Forms and Variables, but not which answers are required
+or allowed. iMednet does not share those through its API.
+
+To include them, use the Data Dictionary files that you export from iMednet: ``FORMS.csv``,
+``QUESTIONS.csv``, ``CHOICES.csv`` and ``BUSINESS_LOGIC.csv``. Put them in one folder or ZIP file:
+
+.. code-block:: bash
+
+   imednet datadict from-csv export.zip --study-key YOUR_STUDY_KEY -o study.json
+
+You can also start from a CDISC ODM file (``from-odm``) or a REDCap file (``from-redcap``).
+
+Compare two versions
+--------------------
+
+.. code-block:: bash
+
+   imednet datadict diff old.json study.json
+
+It lists what was added, removed or changed:
+
+.. code-block:: text
+
+   Data Dictionary Diff (2 changes):
+     - [Removed]  forms[F_VS]: Vital Signs
+     ~ [Modified] forms[F_AE].variables[aeTerm].label: 'Reported Term for the Adverse Event' -> 'Changed'
+
+Add ``--format md`` to get a table that you can paste into a document.
+
+Check an upload against it
+--------------------------
+
+.. code-block:: bash
+
+   imednet records import YOUR_STUDY_KEY vitals.csv --schema study.json --dry-run
+
+Nothing is uploaded. Wrong Forms, Variables and answers are listed with their row. See
+:doc:`workflows/bulk_submission`.
+
+Share it as CDISC ODM
+---------------------
+
+.. code-block:: bash
+
+   imednet datadict to-odm study.json -o study.xml
+
+If something goes wrong
+-----------------------
+
+Check the file first. The message names the part that is wrong:
+
+.. code-block:: bash
+
+   imednet datadict validate study.json
+
+For other errors, see :doc:`troubleshooting`.
+
+Details and Python
+------------------
 
 A **Data Dictionary** is the canonical Study metadata specification in ``imednet``, defining Forms, Variables, Choices, numeric and text bounds, required-field policies, and XML ``BusinessLogicRule`` edit checks (see :doc:`/adr/0004-data-dictionary-standardization`).
 
@@ -12,7 +85,7 @@ The :mod:`imednet.datadict` package and ``imednet datadict`` CLI subcommands let
    * :doc:`form_builder` — Automate visual layout state dumps to the legacy ``formdez_save.php`` web endpoint using browser session cookies.
 
 Canonical Model Overview
-------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~
 
 Every loader compiles Study metadata into a typed Pydantic v2 hierarchy with deterministic camelCase JSON serialization:
 
@@ -26,10 +99,10 @@ Every loader compiles Study metadata into a typed Pydantic v2 hierarchy with det
 Source CSV or XML attributes without explicit typed properties are preserved losslessly under ``extraAttributes`` using deterministic lexical camelCase keys (via ``to_camel_case``).
 
 Loading a Data Dictionary
--------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 From 4-File CSV Exports
-~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^
 
 iMednet Data Dictionary exports contain four CSV files: ``FORMS.csv``, ``QUESTIONS.csv``, ``CHOICES.csv``, and ``BUSINESS_LOGIC.csv``. Use :func:`~imednet.datadict.load_from_csv` for a directory or ``.zip`` archive, or :func:`~imednet.datadict.load_from_csv_files` for individual paths or text streams. Pass ``strict=True`` to fail fast on unknown columns or broken references, and ``no_raw_xml=True`` to omit verbatim XML strings after parsing the AST:
 
@@ -80,7 +153,7 @@ iMednet Data Dictionary exports contain four CSV files: ``FORMS.csv``, ``QUESTIO
        assert dir_dd.forms[0].businessLogic[0].logicRawXml is None
 
 From CDISC ODM 1.3 XML
-~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^
 
 Use :func:`~imednet.datadict.to_odm_xml` (or :func:`~imednet.datadict.to_odm_file`) to serialize a :class:`~imednet.datadict.DataDictionary` to CDISC ODM 1.3 XML, and :func:`~imednet.datadict.load_from_cdisc_odm` to parse ODM ``FormDef``, ``ItemGroupDef``, ``ItemDef``, ``CodeList``, ``RangeCheck``, ``ConditionDef``, and ``MethodDef`` definitions into the canonical model:
 
@@ -99,7 +172,7 @@ Use :func:`~imednet.datadict.to_odm_xml` (or :func:`~imednet.datadict.to_odm_fil
    assert "V_WEIGHT" in odm_dd.variables_for_form("F_VS")
 
 CDISC ODM ``RangeCheck`` Constraints and UTC Temporal Normalization
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 When :func:`~imednet.datadict.load_from_cdisc_odm` parses an ``ItemDef`` containing CDISC ODM 1.3.2 ``<RangeCheck>`` elements (which declare a required ``SoftHard`` attribute, an optional ``Comparator``, one or more ``<CheckValue>`` children, and an optional ``<ErrorMessage>``), it preserves the raw definitions under ``Variable.extraAttributes["rangeChecks"]``. Calling :func:`~imednet.datadict.extract_variable_constraints` normalizes them into frozen :class:`~imednet.datadict.RangeCheckConstraint` objects on ``VariableConstraints.range_checks``:
 
@@ -209,7 +282,7 @@ When :func:`~imednet.datadict.load_from_cdisc_odm` parses an ``ItemDef`` contain
    ]
 
 From REDCap CSV Data Dictionaries
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Use :func:`~imednet.datadict.load_from_redcap` to convert REDCap instrument CSV files—mapping REDCap field types, ``Choices, Calculations, or Slider Labels``, ``Required Field?``, and ``Text Validation Min`` / ``Max`` bounds into canonical Forms, Variables, and Choices:
 
@@ -233,7 +306,7 @@ Use :func:`~imednet.datadict.load_from_redcap` to convert REDCap instrument CSV 
    assert age_constraints.required_policy == "yes"
 
 From the EDC REST API
-~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^
 
 Use :func:`~imednet.datadict.load_from_api` with a synchronous :class:`~imednet.ImednetSDK` (:class:`~imednet.spi.facade.ImednetFacade`) or :func:`~imednet.datadict.async_load_from_api` with an asynchronous :class:`~imednet.AsyncImednetSDK` (:class:`~imednet.spi.facade.AsyncImednetFacade`) to extract Study Forms and Variables concurrently from the ``/forms`` and ``/variables`` REST endpoints. Both functions execute the same canonical Data Dictionary builder, and ``load_from_api`` raises :exc:`TypeError` if passed an ``AsyncImednetSDK`` instance:
 
@@ -266,7 +339,7 @@ Use :func:`~imednet.datadict.load_from_api` with a synchronous :class:`~imednet.
    assert len(api_dd.metadata.validationWarnings) == 1
 
 JSON Emission, Schema Export, and Validation
---------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :func:`~imednet.datadict.to_json` (and :func:`~imednet.datadict.to_file`) deterministically sorts Forms by ``formKey``, Variables by ``sequence`` then ``variableName``, Choices by ``position``, and rules by ``sequence`` then ``id``. Use :func:`~imednet.datadict.get_schema` to export the Draft 2020-12 JSON Schema, and :func:`~imednet.datadict.validate` to verify a dictionary, JSON string, file path, or :class:`~imednet.datadict.DataDictionary` instance:
 
@@ -282,7 +355,7 @@ JSON Emission, Schema Export, and Validation
    assert validation_errors == []
 
 Comparing Study Revisions with ``diff``
----------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use :func:`~imednet.datadict.diff` to compare baseline and updated :class:`~imednet.datadict.DataDictionary` revisions while ignoring ``metadata.generatedAt`` timestamps. The returned :class:`~imednet.datadict.DiffReport` formats structural additions, removals, and modifications as plain text, Markdown tables, or JSON:
 
@@ -304,7 +377,7 @@ Use :func:`~imednet.datadict.diff` to compare baseline and updated :class:`~imed
    assert '"has_changes": true' in diff_report.to_json()
 
 Evaluating XML Business Logic Rules
------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :func:`~imednet.datadict.parse_logic_xml` parses iMednet XML rule expressions into a safe, deterministic AST dictionary, and :class:`~imednet.datadict.LogicTreeEvaluator` evaluates single rules or Form rule sets against Record Variable mappings without ``eval()``:
 
@@ -343,7 +416,7 @@ Evaluating XML Business Logic Rules
    assert len(warn_eval.warnings) == 1
 
 Regex Edit Check Safety and Length Caps
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 When authoring ``operator="regex"`` conditions inside ``BusinessLogicRule`` definitions, call :func:`~imednet.datadict.validate_regex_pattern` to verify syntax and ReDoS safety ahead of deployment:
 
@@ -427,7 +500,7 @@ When authoring ``operator="regex"`` conditions inside ``BusinessLogicRule`` defi
    assert oversized_res.triggered is False and oversized_res.skipped is False
 
 Validating Record Submissions with ``schema=data_dictionary``
--------------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 When hydrated from the REST ``/forms`` and ``/variables`` endpoints, :class:`~imednet.validation.cache.BaseSchemaCache` (:class:`~imednet.validation.cache.SchemaCache` and :class:`~imednet.validation.cache.AsyncSchemaCache`) enforces Form existence (including zero-Variable Forms), soft-deleted ``Form.disabled`` rejection on new Record writes (``rule_id="disabled_form"``), unknown Variable detection, scalar and nested ``***MASKED***`` PHI sentinel rejection (``rule_id="masked_phi"``), and scalar Variable types (including historical type checks on ``deleted`` and ``disabled`` Variables in ``_retired_form_variables``); ``BaseSchemaCache`` evaluates Required Variable policies (``Yes`` raises :class:`~imednet.errors.ValidationError`; ``Auto Query`` logs a warning) only when offline callers pass explicit ``required`` metadata to ``SchemaCache.populate``, because REST ``/variables`` omits ``required`` attributes. Passing an offline :class:`~imednet.datadict.DataDictionary` (CSV, CDISC ODM XML, or REDCap) via ``schema=data_dictionary`` enforces those structural checks plus full Study metadata constraints:
 
@@ -472,7 +545,7 @@ Pass ``schema=data_dictionary`` to :meth:`~imednet.endpoints.records.RecordsEndp
 For automated UAT synthetic Record generation and negative edit check verification against an EDC environment, pass ``data_dictionary`` to :class:`~imednet_workflows.uat.UATWorkflow` and :class:`~imednet_workflows.uat.UATExecutionEngine` as shown in :doc:`/how-to/workflows/uat_workflow`.
 
 CLI Reference and Recipes
--------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The ``imednet datadict`` command group exposes eight subcommands for Study metadata conversion, schema validation, and revision comparison (see :doc:`/how-to/cli`):
 

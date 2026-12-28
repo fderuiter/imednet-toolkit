@@ -1,14 +1,89 @@
 Troubleshooting
 ===============
 
-This guide maps common SDK and CLI errors to their exception types, likely causes,
-and recommended fixes.
+Find the message you see, then follow the fix. To check that ``imednet`` itself works, run a
+command with made-up data. It needs no account:
+
+.. code-block:: bash
+
+   imednet studies list --simulation
+
+If that works, the problem is your keys, your network or your Study.
+
+Error messages
+--------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 36 64
+
+   * - Message
+     - What to do
+   * - ``command not found`` or ``not recognized``
+     - ``imednet`` is not installed, or its environment is not active. Follow :doc:`install`.
+   * - ``IMEDNET_API_KEY and IMEDNET_SECURITY_KEY environment variables must be set``
+     - Set your keys as in :ref:`Use your own data <connect-your-account>`, in the same terminal
+       window.
+   * - ``Authentication Failed`` (401)
+     - iMednet did not accept your keys. Check that the two keys are not swapped, copied with a
+       space, or expired.
+   * - ``Permission Denied`` (403)
+     - Your account may not open this Study, or may only read it. Ask your Study administrator.
+   * - ``Not Found`` (404)
+     - Check the Study Key or batch ID. ``imednet studies list`` shows your Study Keys.
+   * - ``Rate Limit Exceeded`` (429)
+     - You sent too many requests. Wait a minute and try again.
+   * - ``API Error`` (500 to 504)
+     - iMednet has a problem. Try again later. If you were uploading, check what arrived before you
+       upload again.
+   * - ``Network Error``
+     - Check your internet connection, VPN and proxy. If you set ``IMEDNET_BASE_URL``, check that
+       too.
+   * - ``the following arguments are required: study_key``
+     - Add the Study Key, for example ``imednet records list DEMO-STUDY``.
+   * - ``invalid choice``
+     - The command is misspelled, or your version does not have it. Run ``imednet --help``. Some
+       commands need the :ref:`source install <install-from-source>`.
+   * - ``The workflows plugin is not installed``
+     - Follow :ref:`install-from-source`. The ``pip install`` command in the message does not work
+       yet.
+   * - ``Invalid filter format``
+     - Write the filter without spaces, for example ``-f formKey==F_VS``.
+   * - ``requires an installed mapper plugin`` or ``pandas is required``
+     - Your version cannot do this export. Follow :ref:`install-from-source`.
+   * - ``Batch validation failed``
+     - The lines below it name the row and the Variable to fix. Nothing was uploaded.
+   * - ``unverified_schema_constraints``
+     - A warning, not an error. The upload check could not cover required or allowed answers. See
+       :doc:`register_subjects`.
+
+Other problems
+--------------
+
+* **The screen is stuck in a table:** press ``q`` to leave.
+* **Values show** ``***MASKED***``: ``imednet`` hides personal data. If you may see it, add
+  ``--no-mask-phi`` to the ``records list`` or ``export`` command.
+* **A CSV file has strange characters on Windows:** save it with
+  ``| Out-File records.csv -Encoding utf8`` instead of ``> records.csv``.
+
+Get help
+--------
+
+`Open an issue on GitHub <https://github.com/fderuiter/imednet-toolkit/issues>`_ with the command
+you ran and the message you saw. Remove keys and patient data first. For problems with your account
+or your Study, contact iMednet support.
+
+Errors in Python
+----------------
+
+Every error from the SDK is an :class:`~imednet.errors.ImednetError`. The sections below list each
+type, its details and its fixes.
 
 Authentication and Authorization Errors
----------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 HTTP 401 — :class:`~imednet.errors.UnauthorizedError`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 :class:`~imednet.errors.UnauthorizedError` (a subclass of
 :class:`~imednet.errors.AuthenticationError`) indicates that the iMednet API rejected
@@ -30,7 +105,7 @@ Recommended fixes:
   ``--simulation`` in the CLI) when testing without live credentials.
 
 HTTP 403 — :class:`~imednet.errors.ForbiddenError`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 :class:`~imednet.errors.ForbiddenError` (a subclass of
 :class:`~imednet.errors.AuthorizationError`) indicates that authentication succeeded,
@@ -48,7 +123,7 @@ Recommended fixes:
 * Request the required study or role permissions from your iMednet study administrator.
 
 Rate Limits (HTTP 429)
-----------------------
+~~~~~~~~~~~~~~~~~~~~~~
 
 :class:`~imednet.errors.RateLimitError` is raised when the API rate limit is exceeded
 and all configured retry attempts are exhausted.
@@ -67,10 +142,10 @@ Recommended fixes:
 * See :doc:`/how-to/retry_policy` for exponential backoff and custom retry strategies.
 
 Server and Network Failures
----------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 HTTP 5xx — :class:`~imednet.errors.ServerError`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 :class:`~imednet.errors.ServerError` indicates an upstream HTTP 5xx failure (such as
 500, 502, 503, or 504) after retries are exhausted.
@@ -83,7 +158,7 @@ Recommended fixes:
   :doc:`/how-to/logging_and_tracing`.
 
 Transport Failures — :class:`~imednet.errors.RequestError`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 :class:`~imednet.errors.RequestError` wraps lower-level HTTP transport failures such as
 connect/read timeouts, DNS resolution errors, or TLS handshake failures.
@@ -101,7 +176,7 @@ Recommended fixes:
 * Verify ``IMEDNET_BASE_URL`` uses ``https://`` and points to a reachable host.
 
 Open Circuit Breaker — :class:`~imednet.errors.CircuitBreakerError`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 :class:`~imednet.errors.CircuitBreakerError` is raised when repeated upstream failures
 trip the client or export sink circuit breaker and subsequent requests are short-circuited
@@ -115,10 +190,10 @@ Recommended fixes:
 * See :doc:`/how-to/retry_policy` for circuit breaker configuration and sink behavior.
 
 Configuration and Validation Errors
------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Missing Settings — :class:`~imednet.errors.ConfigurationError`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 :class:`~imednet.errors.ConfigurationError` (a subclass of ``ValueError``) is raised
 when required credentials or context values are missing:
@@ -136,7 +211,7 @@ Recommended fixes:
 * See :doc:`/reference/configuration` for all environment variables and precedence rules.
 
 Schema and Payload Errors — :class:`~imednet.errors.ValidationError`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 :class:`~imednet.errors.ValidationError` (and HTTP 400
 :class:`~imednet.errors.BadRequestError`) is raised when client-side record validation
@@ -157,7 +232,7 @@ Recommended fixes:
 * See :doc:`/explanation/schema_validation` for validation modes and strictness rules.
 
 CDISC Readiness Failures — :class:`~imednet.errors.StandardsValidationError`
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 :class:`~imednet.errors.StandardsValidationError` is raised by export pipelines when
 pre-write CDISC standards readiness validation falls below the configured threshold.
@@ -176,7 +251,7 @@ Recommended fixes:
   and export threshold configuration.
 
 Partial Batch Failures
-----------------------
+~~~~~~~~~~~~~~~~~~~~~~
 
 Bulk record writes and export sinks can partially succeed when some records or chunks
 are accepted while others fail validation or downstream writes.
@@ -197,7 +272,7 @@ See :doc:`/how-to/job_polling` and :doc:`/how-to/workflows/bulk_submission` for 
 reconciliation patterns.
 
 Async Lifecycle ``TypeError`` Mistakes
---------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :class:`~imednet.ImednetSDK` and :class:`~imednet.AsyncImednetSDK` enforce strictly
 separate connection lifecycles:
@@ -211,7 +286,7 @@ separate connection lifecycles:
   a temporary study key naturally inside coroutines or synchronous functions.
 
 Offline Simulation Mode
------------------------
+~~~~~~~~~~~~~~~~~~~~~~~
 
 When diagnosing code logic without network access or live API keys, enable offline
 simulation mode:
