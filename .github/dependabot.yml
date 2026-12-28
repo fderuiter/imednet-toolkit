@@ -1,8 +1,17 @@
+# Routine updates arrive weekly, at least 7 days after a release. Minor and patch updates are
+# grouped; each major update gets its own pull request. Security updates skip the schedule, the
+# waiting period, and the groups.
 version: 2
 updates:
   - package-ecosystem: "uv"
     directory: "/"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "python:uv"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -43,7 +52,13 @@ updates:
           - "patch"
   - package-ecosystem: "github-actions"
     directory: "/"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "github_actions"
+    commit-message:
+      prefix: "ci"
+      include: "scope"
     schedule:
       interval: "weekly"
       day: "tuesday"
@@ -61,7 +76,13 @@ updates:
           - "patch"
   - package-ecosystem: "docker-compose"
     directory: "/"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "docker_compose"
+    commit-message:
+      prefix: "ci"
+      include: "scope"
     schedule:
       interval: "weekly"
       day: "wednesday"
@@ -81,7 +102,13 @@ updates:
     directories:
       - "/"
       - "/.github/requirements"
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 10
+    labels:
+      - "dependencies"
+      - "python"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
     schedule:
       interval: "weekly"
       day: "thursday"
