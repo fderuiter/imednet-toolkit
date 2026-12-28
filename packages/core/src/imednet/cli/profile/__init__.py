@@ -11,18 +11,31 @@ from contextlib import ExitStack
 
 from imednet._profile_resolution import canonical_auth_mode_cli_value, normalize_auth_mode
 from imednet.auth.credentials import Credentials
-from imednet.auth.stores import EncryptedFileCredentialStore, resolve_credential_store
+from imednet.auth.stores import (
+    VAULT_KEY_ENV,
+    VAULT_PASSPHRASE_ENV,
+    EncryptedFileCredentialStore,
+    resolve_credential_store,
+)
 from imednet.config import ResultResolutionPolicy, parse_result_resolution_policy
 from imednet.errors.validation import ConfigurationError
 from imednet.profiles import (
     ProfileConfig,
+    _validate_profile_name,
     load_config_registry,
     remove_profile,
     set_active_profile,
     upsert_profile,
 )
 
-from ..auth import _resolve_cli_secret, _SecretInputSpec, _validate_secret_stdin_args
+from ..auth import (
+    _add_credential_store_clear_args,
+    _clear_credential_store_entry,
+    _describe_store_backend,
+    _resolve_cli_secret,
+    _SecretInputSpec,
+    _validate_secret_stdin_args,
+)
 from ..decorators import (
     cli_secret_context,
     redact_cli_secrets,
@@ -445,13 +458,68 @@ def _handle_use(args: argparse.Namespace) -> None:
 
 
 def _handle_remove(args: argparse.Namespace) -> None:
-    """Remove a named profile from config.toml."""
-    try:
-        remove_profile(args.name)
-    except ConfigurationError as exc:
-        print_error(f"Error: {redact_cli_secrets(str(exc))}")
-        sys.exit(1)
-    print(f"Removed profile '{args.name.strip()}'.")
+    """Remove a named profile from config.toml and optionally purge its stored credentials."""
+    vault_key: str | None = getattr(args, "vault_key", None)
+    vault_passphrase: str | None = getattr(args, "vault_passphrase", None)
+    keep_credentials = bool(getattr(args, "keep_credentials", False))
+
+    with ExitStack() as secret_stack:
+        secret_stack.enter_context(cli_secret_context(vault_key, vault_passphrase))
+        try:
+            cleaned = _validate_profile_name(args.name)
+            registry = load_config_registry()
+            if cleaned not in registry.profiles:
+                raise ConfigurationError(
+                    f"Profile {cleaned!r} is not defined in '{registry.source_path}'"
+                )
+
+            cleared_backend: str | None = None
+            had_vault_file = True
+            if not keep_credentials:
+                store = resolve_credential_store(
+                    backend=getattr(args, "backend", None),
+                    vault_path=getattr(args, "vault_path", None),
+                    vault_key=vault_key,
+                    vault_passphrase=vault_passphrase,
+                    profile=cleaned,
+                    for_write=False,
+                )
+                if isinstance(store, EncryptedFileCredentialStore):
+                    had_vault_file = store.path.exists()
+                cleared_store = _clear_credential_store_entry(
+                    store,
+                    profile=cleaned,
+                    secret_stack=secret_stack,
+                    non_interactive_error=(
+                        "Encrypted vault requires unlock material to purge stored credentials "
+                        "in non-interactive sessions. Pass --vault-key/--vault-passphrase, set "
+                        f"{VAULT_KEY_ENV}/{VAULT_PASSPHRASE_ENV}, or pass --keep-credentials "
+                        "to remove only the config.toml entry."
+                    ),
+                )
+                if cleared_store is not None:
+                    cleared_backend = _describe_store_backend(cleared_store)
+
+            remove_profile(cleaned)
+        except ConfigurationError as exc:
+            print_error(f"Error: {redact_cli_secrets(str(exc))}")
+            sys.exit(1)
+        except Exception as exc:
+            detail = redact_cli_secrets(str(exc)) or type(exc).__name__
+            print_error(f"Error: {detail}")
+            sys.exit(1)
+
+    if keep_credentials:
+        print(f"Removed profile '{cleaned}' (stored credentials kept intact).")
+    elif cleared_backend is None:
+        print(f"Removed profile '{cleaned}' (no persistent credential store configured).")
+    elif cleared_backend == "vault" and not had_vault_file:
+        print(f"Removed profile '{cleaned}' (no stored credentials found in vault backend).")
+    else:
+        print(
+            f"Removed profile '{cleaned}' and cleared stored credentials from "
+            f"{cleared_backend} backend."
+        )
 
 
 def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
@@ -645,6 +713,16 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
     use_parser.add_argument("name", help="Name of the profile to activate.")
     use_parser.set_defaults(func=_handle_use)
 
-    remove_parser = profile_sub.add_parser("remove", help="Remove a named profile.")
+    remove_parser = profile_sub.add_parser(
+        "remove", help="Remove a named profile and purge its stored credentials."
+    )
     remove_parser.add_argument("name", help="Name of the profile to remove.")
+    remove_parser.add_argument(
+        "--keep-credentials",
+        dest="keep_credentials",
+        action="store_true",
+        default=False,
+        help="Remove only the config.toml entry and leave stored credentials intact.",
+    )
+    _add_credential_store_clear_args(remove_parser)
     remove_parser.set_defaults(func=_handle_remove)

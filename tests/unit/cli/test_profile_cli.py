@@ -165,11 +165,24 @@ def test_profile_cli_crud_and_secret_masking(
     assert json.loads(res_show_prod.stdout)["oidc_token"] is None
     assert "super-secret-prod-oidc" not in res_show_prod.stdout
 
-    # Remove 'prod' clears active_profile
+    # Remove 'prod' clears active_profile and purges prod's vault entry while keeping uat intact
     res_rm = runner.invoke(cli.app, ["profile", "remove", "prod"])
     assert res_rm.exit_code == 0, res_rm.stderr
+    assert "cleared stored credentials from vault backend" in res_rm.stdout
     assert load_config_registry().active_profile is None
     assert load_config_registry().get("prod") is None
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile="prod"
+        ).get_credentials()
+        is None
+    )
+    assert EncryptedFileCredentialStore(
+        path=vault_path, key=fernet_key, profile="uat"
+    ).get_credentials() == Credentials(
+        api_key="super-secret-uat-api",  # pragma: allowlist secret
+        security_key="super-secret-uat-sec",  # pragma: allowlist secret
+    )
 
 
 def test_profile_add_secret_flags_without_unlocked_store_errors_cleanly(
@@ -1200,3 +1213,492 @@ def test_with_sdk_and_cli_execution_guard_do_not_leak_active_profile_secrets(
         assert "transient-secret-token" not in redact_cli_secrets("transient-secret-token")
 
     assert redact_cli_secrets("transient-secret-token") == "transient-secret-token"
+
+
+def _clear_credential_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_env(monkeypatch)
+    for key in (
+        "IMEDNET_CREDENTIAL_BACKEND",
+        "IMEDNET_VAULT_PATH",
+        "IMEDNET_VAULT_KEY",
+        "IMEDNET_VAULT_PASSPHRASE",
+        "IMEDNET_NON_INTERACTIVE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_profile_remove_purges_vault_credentials_preserving_other_profiles_and_default(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile remove purges only the target profile's vault slot and preserves other slots."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.profiles import ProfileConfig, upsert_profile
+
+    _clear_credential_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "multi_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+
+    upsert_profile(ProfileConfig(name="prod", base_url="https://prod.example"), path=cfg_path)
+    upsert_profile(ProfileConfig(name="uat", base_url="https://uat.example"), path=cfg_path)
+    upsert_profile(ProfileConfig(name="empty", base_url="https://empty.example"), path=cfg_path)
+
+    default_creds = Credentials(
+        api_key="def-api-key",  # pragma: allowlist secret
+        security_key="def-sec-key",  # pragma: allowlist secret
+    )
+    prod_creds = Credentials(oidc_token="prod-oidc-token")  # pragma: allowlist secret
+    uat_creds = Credentials(
+        api_key="uat-api-key",  # pragma: allowlist secret
+        security_key="uat-sec-key",  # pragma: allowlist secret
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key).set_credentials(default_creds)
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod").set_credentials(
+        prod_creds
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat").set_credentials(
+        uat_creds
+    )
+
+    # Remove 'prod' using explicit --backend, --vault-path, --vault-key flags
+    res_prod = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "remove",
+            "prod",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--vault-key",
+            fernet_key,
+        ],
+    )
+    assert res_prod.exit_code == 0, res_prod.stderr
+    assert "Removed profile 'prod'" in res_prod.stdout
+    assert "vault backend" in res_prod.stdout
+    assert fernet_key not in res_prod.stdout
+    assert fernet_key not in res_prod.stderr
+    assert load_config_registry(cfg_path).get("prod") is None
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile="prod"
+        ).get_credentials()
+        is None
+    )
+    assert (
+        EncryptedFileCredentialStore(path=vault_path, key=fernet_key).get_credentials()
+        == default_creds
+    )
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile="uat"
+        ).get_credentials()
+        == uat_creds
+    )
+
+    # Removing a profile with no entry in the vault succeeds cleanly
+    res_empty = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "remove",
+            "empty",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--vault-key",
+            fernet_key,
+        ],
+    )
+    assert res_empty.exit_code == 0, res_empty.stderr
+    assert load_config_registry(cfg_path).get("empty") is None
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile="uat"
+        ).get_credentials()
+        == uat_creds
+    )
+
+
+def test_profile_remove_purges_keyring_credentials_and_ignores_missing_entry(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile remove deletes profile:<name> in OS keyring, preserves others, and ignores missing entries."""
+    import types
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import DEFAULT_KEYRING_ACCOUNT, DEFAULT_KEYRING_SERVICE
+    from imednet.profiles import ProfileConfig, upsert_profile
+
+    _clear_credential_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "keyring")
+
+    class PasswordDeleteError(Exception):
+        pass
+
+    stored: dict[tuple[str, str], str] = {
+        (
+            DEFAULT_KEYRING_SERVICE,
+            DEFAULT_KEYRING_ACCOUNT,
+        ): '{"api_key":"def","security_key":"sec"}',
+        (DEFAULT_KEYRING_SERVICE, "profile:prod"): '{"oidc_token":"prod-kr-token"}',
+        (DEFAULT_KEYRING_SERVICE, "profile:uat"): '{"oidc_token":"uat-kr-token"}',
+    }
+
+    class _FakeKeyringBackend:
+        priority = 10
+
+    fake_keyring = types.ModuleType("keyring")
+    fake_keyring.get_keyring = lambda: _FakeKeyringBackend()  # type: ignore[attr-defined]
+    fake_keyring.get_password = lambda svc, acct: stored.get((svc, acct))  # type: ignore[attr-defined]
+
+    def _delete_password(svc: str, acct: str) -> None:
+        if (svc, acct) not in stored:
+            raise PasswordDeleteError("not found")
+        del stored[(svc, acct)]
+
+    fake_keyring.delete_password = _delete_password  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "keyring", fake_keyring)
+    monkeypatch.setattr("imednet.auth.stores._has_module_spec", lambda name: name == "keyring")
+
+    upsert_profile(ProfileConfig(name="prod", base_url="https://prod.example"), path=cfg_path)
+    upsert_profile(ProfileConfig(name="uat", base_url="https://uat.example"), path=cfg_path)
+    upsert_profile(ProfileConfig(name="orphan", base_url="https://orphan.example"), path=cfg_path)
+
+    res_prod = runner.invoke(cli.app, ["profile", "remove", "prod"])
+    assert res_prod.exit_code == 0, res_prod.stderr
+    assert "Removed profile 'prod'" in res_prod.stdout
+    assert "keyring backend" in res_prod.stdout
+    assert load_config_registry(cfg_path).get("prod") is None
+    assert (DEFAULT_KEYRING_SERVICE, "profile:prod") not in stored
+    assert (DEFAULT_KEYRING_SERVICE, "profile:uat") in stored
+    assert (DEFAULT_KEYRING_SERVICE, DEFAULT_KEYRING_ACCOUNT) in stored
+
+    # Missing keyring entry for 'orphan' is ignored cleanly
+    res_orphan = runner.invoke(cli.app, ["profile", "remove", "orphan"])
+    assert res_orphan.exit_code == 0, res_orphan.stderr
+    assert load_config_registry(cfg_path).get("orphan") is None
+    assert (DEFAULT_KEYRING_SERVICE, "profile:uat") in stored
+    assert (
+        Credentials(oidc_token="uat-kr-token").oidc_token == "uat-kr-token"
+    )  # pragma: allowlist secret
+
+
+def test_profile_remove_without_store_or_vault_file_succeeds(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile remove succeeds cleanly when no persistent store is configured or vault file is absent."""
+    from imednet.profiles import ProfileConfig, upsert_profile
+
+    _clear_credential_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+
+    upsert_profile(ProfileConfig(name="nostore", base_url="https://ns.example"), path=cfg_path)
+    res_none = runner.invoke(cli.app, ["profile", "remove", "nostore"])
+    assert res_none.exit_code == 0, res_none.stderr
+    assert "Removed profile 'nostore'" in res_none.stdout
+    assert "no persistent credential store configured" in res_none.stdout
+    assert load_config_registry(cfg_path).get("nostore") is None
+
+    # Vault backend explicitly requested, but vault file does not exist on disk
+    missing_vault = tmp_path / "does_not_exist.enc"
+    upsert_profile(ProfileConfig(name="novault", base_url="https://nv.example"), path=cfg_path)
+    res_novault = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "remove",
+            "novault",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(missing_vault),
+        ],
+    )
+    assert res_novault.exit_code == 0, res_novault.stderr
+    assert "Removed profile 'novault'" in res_novault.stdout
+    assert "no stored credentials found in vault backend" in res_novault.stdout
+    assert load_config_registry(cfg_path).get("novault") is None
+
+
+def test_profile_remove_keep_credentials_skips_store_and_preserves_locked_vault(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile remove --keep-credentials removes only config.toml and leaves locked vault credentials intact."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.profiles import ProfileConfig, upsert_profile
+
+    _clear_credential_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "keep_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+
+    upsert_profile(ProfileConfig(name="prod", base_url="https://prod.example"), path=cfg_path)
+    prod_creds = Credentials(oidc_token="keep-prod-oidc")  # pragma: allowlist secret
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod").set_credentials(
+        prod_creds
+    )
+
+    # Even without unlock material in non-interactive mode, --keep-credentials succeeds
+    res = runner.invoke(cli.app, ["profile", "remove", "prod", "--keep-credentials"])
+    assert res.exit_code == 0, res.stderr
+    assert "Removed profile 'prod'" in res.stdout
+    assert "kept intact" in res.stdout
+    assert load_config_registry(cfg_path).get("prod") is None
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile="prod"
+        ).get_credentials()
+        == prod_creds
+    )
+
+
+def test_profile_remove_locked_vault_non_interactive_and_wrong_key_preserve_config(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Locked vault or decryption error in non-interactive mode fails cleanly and leaves config.toml unchanged."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.profiles import ProfileConfig, upsert_profile
+
+    _clear_credential_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "locked_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    wrong_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+
+    upsert_profile(
+        ProfileConfig(name="prod", base_url="https://prod.example"),
+        activate=True,
+        path=cfg_path,
+    )
+    prod_creds = Credentials(oidc_token="locked-prod-oidc")  # pragma: allowlist secret
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod").set_credentials(
+        prod_creds
+    )
+    original_toml = cfg_path.read_text(encoding="utf-8")
+
+    # 1. Non-interactive locked vault fails before touching config.toml
+    res_locked = runner.invoke(cli.app, ["profile", "remove", "prod"])
+    assert res_locked.exit_code == 1
+    assert "--vault-key" in res_locked.stderr
+    assert "--vault-passphrase" in res_locked.stderr
+    assert "--keep-credentials" in res_locked.stderr
+    assert cfg_path.read_text(encoding="utf-8") == original_toml
+    assert load_config_registry(cfg_path).get("prod") is not None
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile="prod"
+        ).get_credentials()
+        == prod_creds
+    )
+
+    # 2. Wrong --vault-key fails decryption and leaves config.toml unchanged without leaking key
+    res_wrong = runner.invoke(
+        cli.app,
+        ["profile", "remove", "prod", "--vault-key", wrong_key],
+    )
+    assert res_wrong.exit_code == 1
+    assert wrong_key not in res_wrong.stderr
+    assert wrong_key not in res_wrong.stdout
+    assert cfg_path.read_text(encoding="utf-8") == original_toml
+    assert load_config_registry(cfg_path).get("prod") is not None
+
+    # 3. Secret redaction when store.clear raises an error containing the CLI secret flag
+    leaked_pass = "super-secret-remove-pass-999"  # pragma: allowlist secret
+
+    def _boom_clear(self: EncryptedFileCredentialStore) -> None:
+        raise RuntimeError(f"decrypt failed using {self._passphrase}")
+
+    monkeypatch.setattr(EncryptedFileCredentialStore, "clear", _boom_clear)
+    res_boom = runner.invoke(
+        cli.app,
+        ["profile", "remove", "prod", "--vault-passphrase", leaked_pass],
+    )
+    assert res_boom.exit_code == 1
+    assert leaked_pass not in res_boom.stderr
+    assert "********" in res_boom.stderr
+    assert cfg_path.read_text(encoding="utf-8") == original_toml
+
+
+def test_profile_remove_locked_vault_interactive_prompt_and_secret_redaction(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Interactive TTY profile remove prompts once for passphrase, clears target slot, and redacts on error."""
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+    from imednet.profiles import ProfileConfig, upsert_profile
+
+    _clear_credential_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "tty_remove_vault.enc"
+    vault_pass = "tty-profile-remove-passphrase"  # pragma: allowlist secret
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+
+    upsert_profile(ProfileConfig(name="prod", base_url="https://prod.example"), path=cfg_path)
+    upsert_profile(ProfileConfig(name="uat", base_url="https://uat.example"), path=cfg_path)
+
+    prod_creds = Credentials(oidc_token="tty-prod-oidc")  # pragma: allowlist secret
+    uat_creds = Credentials(oidc_token="tty-uat-oidc")  # pragma: allowlist secret
+    EncryptedFileCredentialStore(
+        path=vault_path, passphrase=vault_pass, profile="prod"
+    ).set_credentials(prod_creds)
+    EncryptedFileCredentialStore(
+        path=vault_path, passphrase=vault_pass, profile="uat"
+    ).set_credentials(uat_creds)
+
+    prompt_calls: list[str] = []
+
+    def _fake_getpass(prompt: str) -> str:
+        prompt_calls.append(prompt)
+        return vault_pass
+
+    monkeypatch.setattr("imednet.cli.auth.supports_interactive_stdin", lambda: True)
+    monkeypatch.setattr("imednet.cli.auth.getpass.getpass", _fake_getpass)
+
+    res = runner.invoke(cli.app, ["profile", "remove", "prod"])
+    assert res.exit_code == 0, res.stderr
+    assert len(prompt_calls) == 1
+    assert vault_pass not in res.stdout
+    assert vault_pass not in res.stderr
+    assert "Removed profile 'prod'" in res.stdout
+    assert "vault backend" in res.stdout
+    assert load_config_registry(cfg_path).get("prod") is None
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, passphrase=vault_pass, profile="prod"
+        ).get_credentials()
+        is None
+    )
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, passphrase=vault_pass, profile="uat"
+        ).get_credentials()
+        == uat_creds
+    )
+
+    # Empty passphrase aborts without removing 'uat' from config.toml
+    monkeypatch.setattr("imednet.cli.auth.getpass.getpass", lambda _prompt: "")
+    res_empty = runner.invoke(cli.app, ["profile", "remove", "uat"])
+    assert res_empty.exit_code == 1
+    assert "cannot be empty" in res_empty.stderr
+    assert load_config_registry(cfg_path).get("uat") is not None
+
+
+def test_profile_remove_nonexistent_profile_does_not_touch_credential_store(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile remove validates profile existence in config.toml before touching any credential store."""
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+
+    _clear_credential_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "orphan_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    ghost_creds = Credentials(oidc_token="ghost-oidc-token")  # pragma: allowlist secret
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="ghost").set_credentials(
+        ghost_creds
+    )
+
+    res = runner.invoke(cli.app, ["profile", "remove", "ghost"])
+    assert res.exit_code == 1
+    assert "is not defined" in res.stderr
+    # Store entry was NOT touched because 'ghost' did not exist in config.toml
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path, key=fernet_key, profile="ghost"
+        ).get_credentials()
+        == ghost_creds
+    )
+
+
+def test_profile_remove_reused_name_does_not_inherit_stale_credentials(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Re-adding a profile with a previously removed name does not inherit stale credentials on load_config."""
+    from cryptography.fernet import Fernet
+
+    from imednet.config import load_config
+    from imednet.errors.validation import ConfigurationError
+
+    _clear_credential_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "reuse_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    res_add = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "prod",
+            "--base-url",
+            "https://old.prod.example",
+            "--api-key",
+            "old-prod-api-key",
+            "--security-key",
+            "old-prod-sec-key",
+        ],
+    )
+    assert res_add.exit_code == 0, res_add.stderr
+
+    before = load_config(profile="prod")
+    assert before.api_key == "old-prod-api-key"  # pragma: allowlist secret
+    assert before.security_key == "old-prod-sec-key"  # pragma: allowlist secret
+
+    res_rm = runner.invoke(cli.app, ["profile", "remove", "prod"])
+    assert res_rm.exit_code == 0, res_rm.stderr
+
+    res_readd = runner.invoke(
+        cli.app,
+        [
+            "profile",
+            "add",
+            "prod",
+            "--base-url",
+            "https://new.prod.example",
+        ],
+    )
+    assert res_readd.exit_code == 0, res_readd.stderr
+
+    with pytest.raises(ConfigurationError):
+        load_config(profile="prod")
