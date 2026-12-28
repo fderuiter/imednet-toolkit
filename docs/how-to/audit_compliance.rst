@@ -54,7 +54,7 @@ or filters, versions can be missing on purpose, so that check is relaxed.
 .. important::
 
    ``imednet`` can help with a 21 CFR Part 11 review. Passing this check does not make a system or
-   a process compliant. Your own validation decides that.
+   a process compliant. Your own validation decides that. See :doc:`validation`.
 
 Details and Python
 ------------------
