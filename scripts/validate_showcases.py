@@ -2669,7 +2669,7 @@ def validate_landing_showcase(docs_dir: Path, repo_root: Path | None = None) -> 
                 'id="aud-snippet-copy-btn"',
                 'id="aud-mode-sdk"',
                 'id="aud-mode-cli"',
-                "tutorials/quick_start.html",
+                "tutorials/python_quick_start.html",
             ):
                 if required_markup not in index_content:
                     errors.append(

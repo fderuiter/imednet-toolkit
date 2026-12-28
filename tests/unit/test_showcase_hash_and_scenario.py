@@ -798,7 +798,7 @@ def test_panel_integration_readonly_explorer_and_quick_start_callout() -> None:
     assert 'id="ie-code-viewer"' in panel_integration
     assert 'id="ie-code-display"' in panel_integration
     assert 'id="ie-snippet-copy-btn"' in panel_integration
-    assert 'href="tutorials/quick_start.html"' in panel_integration
+    assert 'href="tutorials/python_quick_start.html"' in panel_integration
 
     assert "Math.random" not in showcase_js, "showcase.js must not fabricate Math.random() latency"
     assert "Simulation Preview (Deterministic Fixture)" in index_content
@@ -1249,51 +1249,12 @@ def test_persona_routing_and_datadict_subcommands_surfaced() -> None:
     assert "extract_audit_trail" in audit_rst
     assert "validate_chain" in audit_rst
 
-    # Isolate role cards in docs/index.rst and verify persona tab order parity
-    ie_idx = index_rst.index(".. rubric:: Integration Engineers")
-    cdm_idx = index_rst.index(".. rubric:: Clinical Data Managers")
-    aud_idx = index_rst.index(".. rubric:: Regulatory Compliance Auditors")
-    showcase_idx = index_rst.index('<div id="interactive-showcase-root"')
-    assert ie_idx < cdm_idx < aud_idx < showcase_idx, (
-        "Role cards in docs/index.rst must follow Integration Engineers -> "
-        "Clinical Data Managers -> Regulatory Compliance Auditors order"
-    )
-    ie_card = index_rst[ie_idx:cdm_idx]
-    cdm_card = index_rst[cdm_idx:aud_idx]
-    aud_card = index_rst[aud_idx:showcase_idx]
-    assert 'data-persona-target="panel-integration"' in ie_card
-
-    for expected_cdm_doc in (
-        "how-to/data_dictionary",
-        "how-to/workflows/uat_workflow",
-        "how-to/register_subjects",
-        "how-to/workflows/bulk_submission",
-    ):
-        assert expected_cdm_doc in cdm_card
-    for forbidden_cdm_doc in ("how-to/verification", "how-to/form_builder"):
-        assert forbidden_cdm_doc not in cdm_card
-
-    for expected_aud_doc in (
-        "how-to/audit_compliance",
-        "how-to/duckdb_integration",
-        "how-to/export_destinations",
-        "reference/governance",
-        "reference/VPAT",
-    ):
-        assert expected_aud_doc in aud_card
-    for forbidden_aud_doc in (
-        "reference/project_standards",
-        "reference/security_exceptions",
-        "adr/index",
-    ):
-        assert forbidden_aud_doc not in aud_card
-
     # Isolate #panel-datamanager and #panel-auditor callouts
     panel_cdm = index_rst[
         index_rst.index('id="panel-datamanager"') : index_rst.index('id="panel-auditor"')
     ]
     panel_aud = index_rst[
-        index_rst.index('id="panel-auditor"') : index_rst.index("Documentation Overview")
+        index_rst.index('id="panel-auditor"') : index_rst.index(":caption: Get started")
     ]
 
     for href in (

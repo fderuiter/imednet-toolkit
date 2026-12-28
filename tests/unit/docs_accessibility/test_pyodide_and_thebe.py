@@ -986,7 +986,7 @@ def test_verify_built_tutorial_html_invariants(tmp_path: Path) -> None:
         '</head><body><button type="button" class="thebe-launch-button">'
         "Activate Interactive Runtime</button></body></html>"
     )
-    (tutorials_dir / "quick_start.html").write_text(valid_html, encoding="utf-8")
+    (tutorials_dir / "python_quick_start.html").write_text(valid_html, encoding="utf-8")
     (tutorials_dir / "async_quick_start.html").write_text(valid_html, encoding="utf-8")
 
     assert verify_built_tutorial_html(tmp_path) == []
@@ -1001,14 +1001,14 @@ def test_verify_built_tutorial_html_invariants(tmp_path: Path) -> None:
         '</head><body><button class="thebe-launch-button">Launching from mybinder.org</button>'
         "</body></html>"
     )
-    (tutorials_dir / "quick_start.html").write_text(bad_html, encoding="utf-8")
+    (tutorials_dir / "python_quick_start.html").write_text(bad_html, encoding="utf-8")
     errs = verify_built_tutorial_html(tmp_path)
     assert (
-        "tutorials/quick_start.html: Found forbidden legacy Thebe/Binder token 'sphinx-thebe.js'"
+        "tutorials/python_quick_start.html: Found forbidden legacy Thebe/Binder token 'sphinx-thebe.js'"
         in errs
     )
     assert (
-        "tutorials/quick_start.html: Found forbidden legacy Thebe/Binder token 'mybinder.org'"
+        "tutorials/python_quick_start.html: Found forbidden legacy Thebe/Binder token 'mybinder.org'"
         in errs
     )
     assert any("data-content_root" in err for err in errs)
