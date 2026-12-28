@@ -287,9 +287,9 @@ class Query(ImednetBaseModel):
                 clean_data = (
                     {k: v for k, v in data.items() if k != "status"} if "status" in data else data
                 )
-                instance = handler(clean_data)
-                object.__setattr__(instance, "status", derive_query_status(data))
-                return instance
+                resolved: Query = handler(clean_data)
+                object.__setattr__(resolved, "status", derive_query_status(data))
+                return resolved
 
         validated: Query = handler(data)
         return validated
