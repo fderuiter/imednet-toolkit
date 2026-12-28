@@ -7,7 +7,7 @@ examples here, choose **Activate Interactive Runtime**, then run each cell.
 .. pyodide-button:: Activate Interactive Runtime
 
 To run them on your computer, :doc:`install imednet </how-to/install>` first. Then turn on
-simulation, or set your keys as in :ref:`connect-your-account`:
+simulation, or set your keys as in :ref:`Use your own data <connect-your-account>`:
 
 .. code-block:: bash
 
