@@ -305,6 +305,28 @@ def test_check_documented_extras_validates_against_pyproject_toml(tmp_path: Path
     assert check_documented_extras(tmp_path) is True
 
 
+def test_check_cli_snippets_runs_uploads_against_the_captioned_sample(tmp_path: Path) -> None:
+    """Upload commands run against the CSV sample shown on the same page."""
+    page = tmp_path / "docs" / "upload.rst"
+    page.parent.mkdir(parents=True)
+    template = (
+        "Upload\n======\n\n"
+        "1. Save this file:\n\n"
+        "   .. code-block:: text\n"
+        "      :caption: vitals.csv\n\n"
+        "      formKey,siteName,subjectKey,intervalName,{variable}\n"
+        "      F_VS,North Site,SUBJ-001,Baseline,71.0\n\n"
+        "   Then check it.\n\n"
+        ".. code-block:: bash\n\n"
+        "   imednet records import DEMO-STUDY vitals.csv --dry-run --simulation\n"
+    )
+    page.write_text(template.format(variable="V_WEIGHT"), encoding="utf-8")
+    assert check_cli_snippets(tmp_path) is False
+
+    page.write_text(template.format(variable="V_MISSING"), encoding="utf-8")
+    assert check_cli_snippets(tmp_path) is True
+
+
 def test_check_cli_snippets_validates_flags_against_parser(tmp_path: Path) -> None:
     """check_cli_snippets accepts valid imednet CLI commands and rejects invalid flags."""
     docs_dir = tmp_path / "docs"

@@ -1,6 +1,11 @@
 Sync a Study to Veeva Vault
 ===========================
 
+.. index::
+   ! veeva
+   ! vault
+   ! veeva vault
+
 .. include:: /_includes/source_install.rst
 
 .. meta::

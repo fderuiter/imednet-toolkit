@@ -382,7 +382,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
 
     print("Building HTML...")
-    run_command(["sphinx-build", "-b", "html", "-W", "--keep-going", "docs", "docs/_build/html"])
+    # --fresh-env: a partial rebuild drops search entries for pages that did not change.
+    run_command(
+        [
+            "sphinx-build",
+            "-b",
+            "html",
+            "-W",
+            "--keep-going",
+            "--fresh-env",
+            "docs",
+            "docs/_build/html",
+        ]
+    )
 
     # Ensure staged wheels are present in docs/_build/html/_static/wheels/
     # and clean up temporary staging directory so the git working tree stays clean.

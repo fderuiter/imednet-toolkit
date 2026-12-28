@@ -1,12 +1,34 @@
-Airflow Integration
-===================
+Run exports on a schedule with Airflow
+======================================
+
+.. index::
+   ! airflow
+   ! schedule
+
+Use Apache Airflow to export Records every night, or after another task.
 
 .. include:: /_includes/source_install.rst
+
+1. Install the provider, as in `Installation`_ below.
+2. In Airflow, add a connection called ``imednet_default`` of type ``imednet``. Enter your iMednet
+   API key and security key.
+3. Save this file in your DAGs folder. Change ``STUDY_KEY`` and the output path:
+
+   .. literalinclude:: /../examples/airflow/imednet_export_operator_dag.py
+      :language: python
+
+4. Start it in Airflow and open the output file. When it works, change ``schedule=None`` to
+   ``schedule="@daily"``.
+
+For many Studies, start from the `Production Reference DAG`_.
+
+Details and Python
+------------------
 
 Airflow support is provided via a standalone provider package.
 
 Installation
-------------
+~~~~~~~~~~~~
 
 From a :ref:`source checkout <install-from-source>`, run:
 
@@ -31,7 +53,7 @@ together (see :doc:`upgrading_to_v2` when upgrading from an earlier major
 release).
 
 Production Reference DAG
-------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use ``examples/airflow/airflow_multi_study_pipeline.py`` as the recommended production
 pattern for dynamic task mapping deployments. It demonstrates lightweight
@@ -53,7 +75,7 @@ Additional single-purpose DAGs are available in ``examples/airflow/`` for
 focused operator/sensor usage patterns.
 
 Connections
------------
+~~~~~~~~~~~
 
 Create an Airflow connection ``imednet_default`` (connection type ``imednet``,
 registered via ``apache_airflow_providers_imednet:get_provider_info``) or override
@@ -121,7 +143,7 @@ so ``test_connection()`` and ``dag.test()`` resolve database-stored
   and ``long_sql``) targets.
 
 Operators and Sensors
----------------------
+~~~~~~~~~~~~~~~~~~~~~
 The Airflow integration organizes hooks, operators, and sensors in dedicated
 subpackages for clarity.
 
@@ -225,7 +247,7 @@ resolved only inside ``execute()``:
    )
 
 Incremental Checkpoints with ``AirflowStateProvider`` and ``ExtractionStateLedger``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 ``ImednetExportOperator`` forwards all eight streaming checkpoint and ``Record``
 filter parameters directly to :func:`~imednet.spi.sink_base.run_streaming_export`
@@ -294,7 +316,7 @@ and tabular export helpers while maintaining ``mask_phi=True`` by default:
    )
 
 Deferrable Job Polling with ``ImednetJobTrigger``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 ``ImednetJobSensor`` supports Airflow 3 deferrable execution via ``deferrable=True``
 (defaulting to ``airflow.configuration.conf.getboolean("operators", "default_deferrable", fallback=False)``
@@ -333,7 +355,7 @@ secrets scrubbed so broken ``Job`` batches fail the ``DagRun`` even under
    )
 
 URL Path Segment Validation Across Operators, Sensors, and Triggers
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Airflow tasks frequently populate ``study_key`` and ``batch_id`` dynamically from DAG
 parameters, mapped upstream XComs, or external REST payloads covering ``Study``,
@@ -402,7 +424,7 @@ opening connections or issuing HTTP requests:
        assert trigger_path_err.status_code == 400
 
 OpenLineage Dataset Facets
-~~~~~~~~~~~~~~~~~~~~~~~~~~
+^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 When ``apache-airflow-providers-common-compat`` or ``apache-airflow-providers-openlineage``
 is installed (available via ``apache-airflow-providers-imednet[openlineage]``),
@@ -421,7 +443,7 @@ is installed (available via ``apache-airflow-providers-imednet[openlineage]``),
   (``s3://``, ``gs://``, ``abfss://``), and local ``file`` paths.
 
 Testing with Airflow
---------------------
+~~~~~~~~~~~~~~~~~~~~
 
 The unit tests stub out the Airflow dependencies. When the ``airflow`` package
 is installed, ``tests/integration/test_airflow_dag.py`` runs a small DAG with

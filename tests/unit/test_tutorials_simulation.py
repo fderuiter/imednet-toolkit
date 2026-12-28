@@ -177,7 +177,7 @@ def test_documented_cli_query_scope_filter_succeeds_in_simulation(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verify the documented Query target-scope CLI filter in docs/how-to/cli.rst returns matching queries."""
+    """Verify the documented Query target-scope CLI filter in docs/reference/cli_behavior.rst returns matching queries."""
     monkeypatch.setenv("IMEDNET_SIMULATION_MODE", "true")
     monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
     capsys.readouterr()

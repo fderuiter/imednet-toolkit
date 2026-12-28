@@ -1,7 +1,78 @@
-Register Subjects Workflow
-==========================
+Add Subjects
+============
 
-.. include:: /_includes/source_install.rst
+.. index::
+   ! enroll
+   ! register
+   ! registration
+
+Add Subjects to a Study from a spreadsheet. The command checks each Site and Variable first, and
+can skip Subjects that are already there.
+
+Try it with made-up data
+------------------------
+
+1. In a spreadsheet, make one row for each Subject and save it as ``subjects.csv``:
+
+   .. code-block:: text
+      :caption: subjects.csv
+
+      siteName,subjectKey,V_AGE,V_GENDER
+      North Site,SUBJ-001,45,Female
+      North Site,SUBJ-201,52,Male
+
+   ``siteName`` and ``subjectKey`` are fixed names. The other columns are the Variables of the
+   registration Form.
+
+2. Check the file. ``--dry-run`` adds nothing to the Study:
+
+   .. code-block:: bash
+
+      imednet subjects register DEMO-STUDY --file subjects.csv --form-key F_DM --skip-existing --dry-run --simulation
+
+   You should see this line, because ``SUBJ-001`` is already in the Study:
+
+   .. code-block:: text
+
+      Dry run succeeded for study 'DEMO-STUDY': 1 record(s) validated (1 skipped). No HTTP write requests were sent.
+
+3. Add them, and wait for iMednet to finish:
+
+   .. code-block:: bash
+
+      imednet subjects register DEMO-STUDY --file subjects.csv --form-key F_DM --skip-existing --wait --simulation
+
+   It worked if **State** is ``COMPLETED`` and **Failed Records** is ``0``.
+
+Use your own Study
+------------------
+
+Set your keys as in :ref:`Use your own data <connect-your-account>` and leave out
+``--simulation``. To find the names to use:
+
+.. code-block:: bash
+
+   imednet sites list YOUR_STUDY_KEY
+   imednet forms list YOUR_STUDY_KEY
+   imednet variables list YOUR_STUDY_KEY
+
+Always run ``--dry-run`` first. Without it, the command changes your Study.
+
+If something goes wrong
+-----------------------
+
+* **"site 'Nowhere' not found":** the Site name must match ``imednet sites list`` exactly.
+* **"Unknown form" or "Unknown variables":** use the keys from ``imednet forms list`` and
+  ``imednet variables list``, not the names on the screen.
+* **"Value must be an integer":** the answer does not fit the Variable. The message gives the row.
+* **"unverified_schema_constraints":** this is a warning. iMednet does not share which answers are
+  required or allowed, so the check cannot cover them. To check those too, add ``--schema`` with a
+  :doc:`data dictionary <data_dictionary>`.
+
+Use it from Python
+------------------
+
+This part needs the :ref:`source install <install-from-source>`.
 
 The :class:`~imednet_workflows.register_subjects.RegisterSubjectsWorkflow`
 (available directly or via ``sdk.workflows.register_subjects``) validates that
@@ -9,7 +80,7 @@ target ``Site`` names exist and are open for enrollment before submitting
 ``Subject`` registration ``Record`` items.
 
 Single-Submission Example
--------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 For small cohorts that fit within a single chunk,
 :meth:`~imednet_workflows.register_subjects.RegisterSubjectsWorkflow.register_subjects`
@@ -37,7 +108,7 @@ whenever chunking, dry-run validation, or zero-``Job`` filtering is expected. Wh
    print(job)
 
 Chunked Batch Enrollment with ``register_subjects_batch``
----------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 When enrolling larger cohorts or re-running idempotent enrollment loads, use
 :meth:`~imednet_workflows.register_subjects.RegisterSubjectsWorkflow.register_subjects_batch`.
@@ -96,7 +167,7 @@ and returns a :class:`~imednet.utils.batch_coordinator.BatchSubmissionSummary`:
    reset_default_simulation_state()
 
 Validating Enrollment Data with a Data Dictionary
--------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Both :meth:`~imednet_workflows.register_subjects.RegisterSubjectsWorkflow.register_subjects`
 and :meth:`~imednet_workflows.register_subjects.RegisterSubjectsWorkflow.register_subjects_batch`

@@ -1,7 +1,43 @@
-DuckDB Integration
-==================
+Analyze Records with DuckDB
+===========================
+
+.. index::
+   ! duckdb
+
+Put the Records of a Study in one file and query it with SQL. DuckDB needs no server.
 
 .. include:: /_includes/source_install.rst
+
+1. Load the Records into a table called ``records``:
+
+   .. code-block:: bash
+
+      imednet export duckdb DEMO-STUDY records study.duckdb --simulation
+
+   You should see:
+
+   .. code-block:: text
+
+      Exported 3 records (DuckDB) to study.duckdb (table records).
+
+2. Query it from Python:
+
+   .. code-block:: python
+
+      import duckdb
+
+      with duckdb.connect("study.duckdb", read_only=True) as db:
+          print(db.sql("SELECT formKey, count(*) AS records FROM records GROUP BY formKey"))
+
+For your own Study, set your keys as in :ref:`Use your own data <connect-your-account>` and leave
+out ``--simulation``.
+
+* To use question text as column names, add ``--use-labels``.
+* To add only new and changed Records next time, add ``--incremental``.
+* Personal data is hidden. See :doc:`export_destinations`.
+
+Details and Python
+------------------
 
 This guide covers the DuckDB and Hive-partitioned Parquet export paths for analytical
 workloads.
@@ -13,7 +49,7 @@ For record-to-DataFrame mapping internals, see :doc:`record_mapping`.
 For workflow interaction patterns, see :doc:`/explanation/workflow_interactions`.
 
 `export_to_duckdb` quickstart
------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use :func:`imednet.integrations.export_to_duckdb` to export one study into one DuckDB
 table and query it immediately:
@@ -34,7 +70,7 @@ table and query it immediately:
    conn.close()
 
 `export_to_duckdb_by_form`
---------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use :func:`imednet.integrations.export_to_duckdb_by_form` when you want one table per
 form key:
@@ -55,7 +91,7 @@ form key:
    conn.close()
 
 Hive-partitioned Parquet for multi-study workloads
----------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use :func:`imednet.integrations.export_to_hive_parquet` when many studies are being
 extracted concurrently and you want each study/form stored independently on disk. In
@@ -115,7 +151,7 @@ You can also generate the query string via
    conn.close()
 
 `DuckDBIngestionWorkflow`
--------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 For incremental bronze/silver ``Record`` revision ingestion, use
 :class:`imednet_workflows.DuckDBIngestionWorkflow` (also registered under the
@@ -171,7 +207,7 @@ and ``change_type``—labeling initial ``record_revision == 1`` or unnumbered ro
 (or a ``with`` block) to release the DuckDB connection cleanly.
 
 Incremental checkpoints for DuckDB and Hive Parquet helpers
------------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :func:`imednet.integrations.export_to_duckdb`,
 :func:`imednet.integrations.export_to_duckdb_by_form`, and
@@ -229,7 +265,7 @@ orchestrating DuckDB refreshes from Apache Airflow:
        )
 
 CLI `duckdb` subcommand reference
----------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Inspect the full command and option reference:
 
@@ -251,7 +287,7 @@ Annotated examples:
    imednet export duckdb MY_STUDY study_records ./clinical.duckdb --use-labels
 
 Performance notes
------------------
+~~~~~~~~~~~~~~~~~
 
 ``TabularDuckDBSink`` behind :func:`imednet.integrations.export_to_duckdb` and
 :func:`imednet.integrations.export_to_duckdb_by_form` streams bounded ``batch_size``
@@ -274,7 +310,7 @@ avoids SQLite's 2000-column table ceiling by storing each ``Form`` independently
 allowing federated reads through DuckDB.
 
 Out of scope
-------------
+~~~~~~~~~~~~
 
 This guide does not cover MotherDuck/cloud DuckDB or multi-process orchestration
 patterns.

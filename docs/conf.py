@@ -1815,6 +1815,7 @@ exclude_patterns: list[str] = [
 html_static_path: list[str] = ["_static"]
 html_css_files: list[str] = ["custom.css"]
 html_js_files: list[str] = ["code_blocks.js", "navigation.js"]
+html_search_scorer: str = str(_DOCS_PATH / "_ext" / "search_scorer.js")
 
 doctest_global_setup = """
 import builtins

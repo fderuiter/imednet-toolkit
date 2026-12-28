@@ -378,6 +378,24 @@ def _split_shell_pipeline(cmd: str) -> list[list[str]]:
     return segments
 
 
+def _extract_captioned_csv_files(path: Path) -> dict[str, str]:
+    """Return the sample CSV files a page shows, keyed by their code-block caption."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    files: dict[str, str] = {}
+    for index, line in enumerate(lines):
+        match = re.match(r"^\s+:caption:\s+([\w-]+\.csv)\s*$", line)
+        if match is None:
+            continue
+        indent = len(line) - len(line.lstrip())
+        rows: list[str] = []
+        for row in lines[index + 1 :]:
+            if row.strip() and len(row) - len(row.lstrip()) < indent:
+                break
+            rows.append(row[indent:])
+        files[match.group(1)] = "\n".join(rows).strip() + "\n"
+    return files
+
+
 def check_cli_snippets(repo_root: Path | None = None) -> bool:
     """Parse documented `imednet ...` CLI invocations against imednet.cli.get_parser()."""
     print("Checking documented imednet CLI commands against CLI argument parser...")
@@ -435,6 +453,7 @@ def check_cli_snippets(repo_root: Path | None = None) -> bool:
         if any(part in _DOC_EXCLUDED_PARTS for part in rel_parts):
             continue
 
+        sample_files = _extract_captioned_csv_files(path)
         for start_line, block in _extract_shell_code_blocks(path):
             logical_lines: list[tuple[int, str]] = []
             acc = ""
@@ -518,6 +537,8 @@ def check_cli_snippets(repo_root: Path | None = None) -> bool:
                             try:
                                 with tempfile.TemporaryDirectory() as tmp_dir:
                                     os.chdir(tmp_dir)
+                                    for sample_name, sample_text in sample_files.items():
+                                        Path(sample_name).write_text(sample_text, encoding="utf-8")
                                     os.environ["IMEDNET_NON_INTERACTIVE"] = "1"
                                     os.environ["IMEDNET_TRIAGE_DB_PATH"] = triage_db_path
                                     with (
@@ -571,7 +592,7 @@ def check_packages_registered(repo_root: Path | None = None) -> bool:
     conf_py_path = root / "docs" / "conf.py"
     index_rst_path = root / "docs" / "index.rst"
     plugins_rst_path = root / "docs" / "explanation" / "plugins.rst"
-    cli_rst_path = root / "docs" / "how-to" / "cli.rst"
+    cli_rst_path = root / "docs" / "reference" / "cli_behavior.rst"
     pyproject_path = root / "pyproject.toml"
     readme_path = root / "README.md"
 
@@ -685,7 +706,7 @@ def check_packages_registered(repo_root: Path | None = None) -> bool:
             "--interactive",
         ):
             if required_token not in cli_rst_content:
-                print(f"Error: '{required_token}' is missing from docs/how-to/cli.rst.")
+                print(f"Error: '{required_token}' is missing from docs/reference/cli_behavior.rst.")
                 has_errors = True
 
     if not has_errors:
