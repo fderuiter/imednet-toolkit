@@ -2349,7 +2349,7 @@ def _mutate_symilar_check_fail_under(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["symilar-check"] = (
-        'uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code --fail-under=9.0 {args:packages}'
+        'uvx --from "pylint==4.2.1" pylint --rcfile=pyproject.toml --disable=all --enable=duplicate-code --fail-under=9.0 {args:packages}'
     )
 
 
@@ -2367,7 +2367,7 @@ def _mutate_ci_quality_reintroduces_similarities(
     pipeline["jobs"]["quality"]["steps"].append(
         {
             "run": (
-                'uvx --from "pylint==4.1.4" pylint --rcfile=pyproject.toml '
+                'uvx --from "pylint==4.2.1" pylint --rcfile=pyproject.toml '
                 "--disable=all --enable=similarities --min-similarity-lines=20 packages"
             )
         }

@@ -20,3 +20,5 @@ clos = "clos"
 ure = "ure"
 patname = "patname"
 PATNAME = "PATNAME"
+ges = "ges"  # Pygments CSS class
+tru = "tru"  # invalid email in a validator test
