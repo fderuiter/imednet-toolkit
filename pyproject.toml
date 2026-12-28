@@ -54,7 +54,7 @@ vulture = ["vulture==2.16"]
 pylint = ["pylint==4.1.4"]
 zizmor = ["zizmor==1.33.1"]
 release = ["twine==7.0.0"]
-playwright = ["playwright==1.65.2"]
+playwright = ["playwright==1.66.1"]
 
 [build-system]
 requires = ["hatchling>=1.27.0,<2.0.0"]
