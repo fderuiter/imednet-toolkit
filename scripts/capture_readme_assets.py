@@ -84,11 +84,10 @@ def _capture_with_playwright(
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
-        launch_kwargs: dict[str, object] = {"headless": True}
-        chrome_bin = _find_chrome_binary()
-        if chrome_bin:
-            launch_kwargs["executable_path"] = chrome_bin
-        browser = p.chromium.launch(**launch_kwargs)
+        browser = p.chromium.launch(
+            headless=True,
+            executable_path=_find_chrome_binary(),
+        )
         try:
             if capture_explorer:
                 for scheme in ("light", "dark"):
