@@ -157,6 +157,20 @@ If you installed from PyPI:
 If you installed from source, run ``git pull`` in the project folder. Then run the same
 ``pip install`` command as before.
 
+Read the guides for an older version
+------------------------------------
+
+This site describes the newest source version. The end of each page shows which one. To read the
+guides as they were at an earlier release:
+
+#. Run ``imednet --version`` to see what you have.
+#. Open the project's `list of tags <https://github.com/fderuiter/imednet-toolkit/tags>`__.
+#. Choose the ``imednet-v`` tag with your version, then open the ``docs`` folder.
+
+For example, here are the `guides for 2.1.0
+<https://github.com/fderuiter/imednet-toolkit/tree/imednet-v2.1.0/docs>`__. Older guides are not
+corrected after a release.
+
 Fix problems
 ------------
 

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from tests.utils.import_specs import fake_spec
 
 import imednet.cli as cli_mod
 from imednet.cli.export import setup_parser
@@ -325,7 +326,7 @@ def test_cli_export_all_11_handlers_emit_stderr_summary_with_zero_stdout(
     fake_sdk = SimpleNamespace(sinks=fake_sinks)
 
     monkeypatch.setattr("imednet.cli.utils.context.get_sdk", lambda: fake_sdk)
-    monkeypatch.setattr("importlib.util.find_spec", lambda _name: object())
+    monkeypatch.setattr("importlib.util.find_spec", fake_spec)
     monkeypatch.setenv(
         "IMEDNET_SQL_CONNECTION_STRING",
         "sqlite:///:memory:"

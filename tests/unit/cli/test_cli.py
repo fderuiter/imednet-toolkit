@@ -52,6 +52,8 @@ class CliRunner:
         return Result(exit_code, out.getvalue(), err.getvalue())
 
 
+from tests.utils.import_specs import fake_spec
+
 from imednet import cli
 from imednet.errors import ApiError
 from imednet.integrations import export as export_mod
@@ -620,7 +622,7 @@ def test_export_parquet_calls_helper(
     func = MagicMock()
     monkeypatch.setattr(export_mod, "export_to_parquet", func)
     monkeypatch.setattr(cli, "export_to_parquet", export_mod.export_to_parquet)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
     result = runner.invoke(cli.app, ["export", "parquet", "STUDY", "out.parquet"])
     assert result.exit_code == 0
     func.assert_called_once_with(sdk, "STUDY", "out.parquet", use_labels_as_columns=False)
@@ -671,7 +673,7 @@ def test_export_duckdb_calls_helper(
     func = MagicMock()
     monkeypatch.setattr(export_mod, "export_to_duckdb", func)
     monkeypatch.setattr(cli, "export_to_duckdb", export_mod.export_to_duckdb)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
     result = runner.invoke(
         cli.app,
         [
@@ -721,7 +723,7 @@ def test_export_sql_calls_helper_non_sqlite(
     monkeypatch.setattr(export_mod, "export_to_sql_by_form", form_func)
     monkeypatch.setattr(cli, "export_to_sql", export_mod.export_to_sql)
     monkeypatch.setattr(cli, "export_to_sql_by_form", export_mod.export_to_sql_by_form)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
     engine = MagicMock()
     engine.dialect.name = "postgres"
     sa_module = ModuleType("sqlalchemy")
@@ -762,7 +764,7 @@ def test_export_sql_sqlite_uses_by_form(
     monkeypatch.setattr(export_mod, "export_to_sql", sql_func)
     monkeypatch.setattr(cli, "export_to_sql_by_form", export_mod.export_to_sql_by_form)
     monkeypatch.setattr(cli, "export_to_sql", export_mod.export_to_sql)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
     engine = MagicMock()
     engine.dialect.name = "sqlite"
     sa_module = ModuleType("sqlalchemy")
@@ -803,7 +805,7 @@ def test_export_sql_sqlite_single_table(
     monkeypatch.setattr(export_mod, "export_to_sql", sql_func)
     monkeypatch.setattr(cli, "export_to_sql_by_form", export_mod.export_to_sql_by_form)
     monkeypatch.setattr(cli, "export_to_sql", export_mod.export_to_sql)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
     engine = MagicMock()
     engine.dialect.name = "sqlite"
     sa_module = ModuleType("sqlalchemy")
@@ -838,7 +840,7 @@ def test_export_sql_long_format(
     monkeypatch.setattr(cli, "export_to_long_sql", export_mod.export_to_long_sql)
     monkeypatch.setattr(cli, "export_to_sql_by_form", export_mod.export_to_sql_by_form)
     monkeypatch.setattr(cli, "export_to_sql", export_mod.export_to_sql)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
     engine = MagicMock()
     engine.dialect.name = "sqlite"
     sa_module = ModuleType("sqlalchemy")
@@ -867,7 +869,7 @@ def test_export_sql_long_format_overrides_single(
     monkeypatch.setattr(cli, "export_to_long_sql", export_mod.export_to_long_sql)
     monkeypatch.setattr(cli, "export_to_sql_by_form", export_mod.export_to_sql_by_form)
     monkeypatch.setattr(cli, "export_to_sql", export_mod.export_to_sql)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", fake_spec)
     engine = MagicMock()
     engine.dialect.name = "postgres"
     sa_module = ModuleType("sqlalchemy")
