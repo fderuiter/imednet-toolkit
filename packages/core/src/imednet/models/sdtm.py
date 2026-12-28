@@ -1455,15 +1455,18 @@ def prefix_colliding_variable_name(
 
 
 def _get_case_insensitive_sdtm_value(row: Mapping[str, Any], key_upper: str) -> Any:
-    """Return value for *key_upper* from *row* matching exact uppercase, lowercase, or case-insensitive key."""
+    """Return value for *key_upper* from *row* matching exact uppercase, lowercase, or case-insensitive key.
+
+    Null markers such as ``NaN`` (used by pandas 3 for missing text) are returned as ``None``.
+    """
     if key_upper in row:
-        return row[key_upper]
+        return _none_if_missing(row[key_upper])
     key_lower = key_upper.lower()
     if key_lower in row:
-        return row[key_lower]
+        return _none_if_missing(row[key_lower])
     for k, v in row.items():
         if isinstance(k, str) and k.upper() == key_upper:
-            return v
+            return _none_if_missing(v)
     return None
 
 
@@ -1523,6 +1526,11 @@ def _is_missing_sdtm_value(val: Any) -> bool:
         except (TypeError, ValueError):
             return False
     return False
+
+
+def _none_if_missing(val: Any) -> Any:
+    """Return ``None`` for null SDTM scalars, otherwise *val* unchanged."""
+    return None if _is_missing_sdtm_value(val) else val
 
 
 _STANDARD_DM_UPPER_KEYS: frozenset[str] = frozenset(
