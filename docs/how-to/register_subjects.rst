@@ -1,6 +1,8 @@
 Register Subjects Workflow
 ==========================
 
+.. include:: /_includes/source_install.rst
+
 The :class:`~imednet_workflows.register_subjects.RegisterSubjectsWorkflow`
 (available directly or via ``sdk.workflows.register_subjects``) validates that
 target ``Site`` names exist and are open for enrollment before submitting

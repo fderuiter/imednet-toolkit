@@ -1,6 +1,8 @@
 Record Update Workflow
 ======================
 
+.. include:: /_includes/source_install.rst
+
 The :class:`~imednet_workflows.record_update.RecordUpdateWorkflow` plugin
 (registered under ``imednet.workflows`` as ``record_update`` and accessible via
 ``sdk.workflows.record_update``) validates ``Form`` and ``Variable`` schemas once

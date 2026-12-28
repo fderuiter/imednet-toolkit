@@ -1,29 +1,34 @@
 Airflow Integration
 ===================
 
+.. include:: /_includes/source_install.rst
+
 Airflow support is provided via a standalone provider package.
 
 Installation
 ------------
 
-Install the provider package:
+From a :ref:`source checkout <install-from-source>`, run:
+
+.. code-block:: bash
+
+   pip install "./packages/core[export]" ./packages/plugins-workflows ./packages/providers-airflow
+
+This also installs Airflow 3.2 or later. To load Snowflake, MongoDB or Neo4j, add the sinks
+package and name the destinations you use:
+
+.. code-block:: bash
+
+   pip install "./packages/core[export]" ./packages/plugins-workflows ./packages/plugins-sinks "./packages/providers-airflow[snowflake]"
+
+The provider's other extras are ``duckdb``, ``mongodb``, ``neo4j``, ``openlineage`` and
+``amazon``.
 
 The current 2.x workflows, sinks, and Airflow provider require core
 ``imednet>=2.0.0,<3.0.0``, and ``apache-airflow-providers-imednet`` also
 requires ``imednet-workflows>=2.0.0,<3.0.0``. Install matching 2.x packages
 together (see :doc:`upgrading_to_v2` when upgrading from an earlier major
-release). Package versions remain managed by release-please.
-
-.. code-block:: bash
-
-   pip install "apache-airflow>=3.2.0,<4.0.0" apache-airflow-providers-imednet
-   # Optional destination, lineage, and cloud extras:
-   pip install "apache-airflow-providers-imednet[export]"
-   pip install "apache-airflow-providers-imednet[duckdb]"
-   pip install "apache-airflow-providers-imednet[sinks]"
-   pip install "apache-airflow-providers-imednet[snowflake,mongodb,neo4j]"
-   pip install "apache-airflow-providers-imednet[openlineage,amazon]"
-   pip install "apache-airflow-providers-imednet[all]"
+release).
 
 Production Reference DAG
 ------------------------

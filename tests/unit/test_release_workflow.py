@@ -2961,12 +2961,12 @@ def test_pypi_parity_workflows_and_script_contract(
         == "python3 scripts/verify_pypi_parity.py --workspace-path packages/core --core-extras-only"
     )
 
-    # README quick start and documented extras extraction
+    # README quick start and core extras
     snippet = vpp.extract_readme_quick_start(ROOT / "README.md")
     assert "ImednetSDK(simulation_mode=True)" in snippet.code
     assert snippet.expected_output == "DEMO-STUDY: 1 subjects, 3 records"
-    documented_extras = vpp.extract_documented_core_extras(ROOT / "README.md")
-    assert documented_extras == [
+    core_extras = vpp.extract_core_extras()
+    assert core_extras == [
         "cli",
         "crypto",
         "duckdb",
@@ -2975,6 +2975,7 @@ def test_pypi_parity_workflows_and_script_contract(
         "mongodb",
         "neo4j",
         "snowflake",
+        "tui",
     ]
     assert vpp.extract_standalone_core_extras() == ["cli", "crypto", "duckdb", "keyring"]
 

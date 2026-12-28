@@ -4,27 +4,15 @@ Apache Airflow provider for iMednet data workflows.
 
 ## Install
 
-### Published PyPI Releases
-
-Install the provider and published companion packages or destination extras from PyPI:
-
-```bash
-pip install "apache-airflow>=3.2.0,<4.0.0" apache-airflow-providers-imednet
-pip install "imednet[export]"
-pip install "imednet[duckdb]"
-pip install "imednet-plugins-sinks[snowflake,mongodb,neo4j]"
-```
-
-### Source Checkout (Pre-Release Provider Extras)
-
-Optional dependency extras on `apache-airflow-providers-imednet` (`export`, `duckdb`, `sinks`, `snowflake`, `mongodb`, `neo4j`, `openlineage`, `workflows`, `all`) were added after `apache-airflow-providers-imednet-v1.1.0` and can be installed from a source checkout until the next provider release tag is published:
+This package is not on PyPI yet. Install it from source:
 
 ```bash
 git clone https://github.com/fderuiter/imednet-toolkit.git
 cd imednet-toolkit
-pip install -e ./packages/providers-airflow
-pip install -e "./packages/providers-airflow[export,duckdb,sinks,openlineage,all]"
+pip install "./packages/core[export]" ./packages/plugins-workflows ./packages/providers-airflow
 ```
+
+See the [install guide](https://fderuiter.github.io/imednet-toolkit/how-to/install.html) for the other packages and for help.
 
 **Required Dependencies:**
 This package requires Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`), `imednet`, `imednet-workflows` (for incremental Airflow `Variable` checkpointing), and `apache-airflow>=3.2.0,<4.0.0`. Python 3.11 support has been dropped as a breaking change.

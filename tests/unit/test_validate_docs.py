@@ -47,7 +47,7 @@ from scripts.validate_docs import (
     check_no_duplicate_suppression,
     check_package_docs,
     check_packages_registered,
-    check_pypi_install_tags,
+    check_pypi_installs,
     check_readme_github_pages_routes,
     check_release_please_parity,
     check_rendered_api_reference,
@@ -1399,8 +1399,8 @@ def test_check_readme_github_pages_routes_resolves_pages_and_fragments(tmp_path:
     assert check_readme_github_pages_routes(None, repo_root=repo) is True
 
 
-def test_check_pypi_install_tags_enforces_git_release_tags(tmp_path: Path) -> None:
-    """check_pypi_install_tags allows published packages/extras in PyPI blocks and requires source checkout for untagged ones."""
+def test_check_pypi_installs_match_what_pypi_offers(tmp_path: Path) -> None:
+    """Documented PyPI installs must name packages and extras that PyPI has, whatever is tagged."""
     repo = tmp_path / "git_repo"
     core_dir = repo / "packages" / "core"
     tui_dir = repo / "packages" / "plugins-tui"
@@ -1417,24 +1417,17 @@ def test_check_pypi_install_tags_enforces_git_release_tags(tmp_path: Path) -> No
         encoding="utf-8",
     )
 
-    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(
-        ["git", "config", "user.email", "test@example.com"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
+    docs_dir = repo / "docs"
+    docs_dir.mkdir()
+    status_path = docs_dir / "pypi_status.json"
+    assert check_pypi_installs(repo) is True  # No status file
+    status_path.write_text('{"imednet": {"version": "1.1.0", "extras": ["export"]}}')
+    assert check_pypi_installs(repo) is True  # A package is not listed
+    status_path.write_text(
+        '{"imednet": {"version": "1.1.0", "extras": ["export"]}, "imednet-tui": null}'
     )
-    subprocess.run(
-        ["git", "config", "user.name", "Test User"],
-        cwd=repo,
-        check=True,
-        capture_output=True,
-    )
-    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "tag", "imednet-v1.1.0"], cwd=repo, check=True, capture_output=True)
 
-    # Add unreleased extra 'tui' on HEAD after imednet-v1.1.0 tag
+    # The workspace declares 'tui', but PyPI does not offer it
     (core_dir / "pyproject.toml").write_text(
         '[project]\nname = "imednet"\nversion = "1.1.0"\n'
         "[project.optional-dependencies]\nexport = []\ntui = []\n",
@@ -1447,21 +1440,21 @@ def test_check_pypi_install_tags_enforces_git_release_tags(tmp_path: Path) -> No
         '```bash\npip install -e ./packages/plugins-tui -e "./packages/core[tui]"\n```\n',
         encoding="utf-8",
     )
-    assert check_pypi_install_tags(repo) is False
+    assert check_pypi_installs(repo) is False
 
     # Advertising unreleased imednet[tui] in PyPI block fails
     (repo / "README.md").write_text(
         '## Installation\n\n```bash\npip install "imednet[tui]"\n```\n',
         encoding="utf-8",
     )
-    assert check_pypi_install_tags(repo) is True
+    assert check_pypi_installs(repo) is True
 
-    # Advertising untagged imednet-tui in PyPI block fails
+    # Advertising unpublished imednet-tui in PyPI block fails
     (repo / "README.md").write_text(
         "## Installation\n\n```bash\npip install imednet-tui\n```\n",
         encoding="utf-8",
     )
-    assert check_pypi_install_tags(repo) is True
+    assert check_pypi_installs(repo) is True
 
     # Reset README to valid state and verify docs/ RST and tui_stub checks
     (repo / "README.md").write_text(
@@ -1475,14 +1468,14 @@ def test_check_pypi_install_tags_enforces_git_release_tags(tmp_path: Path) -> No
         'CLI\n===\n\n.. code-block:: bash\n\n   pip install "imednet[tui]"\n',
         encoding="utf-8",
     )
-    assert check_pypi_install_tags(repo) is True
+    assert check_pypi_installs(repo) is True
 
     cli_rst.write_text(
         "CLI\n===\n\n.. code-block:: bash\n\n"
         '   pip install -e ./packages/plugins-tui -e "./packages/core[tui]"\n',
         encoding="utf-8",
     )
-    assert check_pypi_install_tags(repo) is False
+    assert check_pypi_installs(repo) is False
 
     # Advertising unreleased imednet[tui] in tui_stub fails
     cli_init = repo / "packages" / "core" / "src" / "imednet" / "cli" / "__init__.py"
@@ -1491,14 +1484,21 @@ def test_check_pypi_install_tags_enforces_git_release_tags(tmp_path: Path) -> No
         "def tui_stub(args):\n    print(\"Run: pip install 'imednet[tui]'\")\n",
         encoding="utf-8",
     )
-    assert check_pypi_install_tags(repo) is True
+    assert check_pypi_installs(repo) is True
 
     cli_init.write_text(
         "def tui_stub(args):\n"
         '    print(\'Install from source: pip install -e ./packages/plugins-tui -e "./packages/core[tui]"\')\n',
         encoding="utf-8",
     )
-    assert check_pypi_install_tags(repo) is False
+    assert check_pypi_installs(repo) is False
+
+    # The install page must name the published version
+    install_page = docs_howto / "install.rst"
+    install_page.write_text("PyPI has ``imednet`` 1.0.0.\n", encoding="utf-8")
+    assert check_pypi_installs(repo) is True
+    install_page.write_text("PyPI has ``imednet`` 1.1.0.\n", encoding="utf-8")
+    assert check_pypi_installs(repo) is False
 
 
 def test_validate_docs_checks_pass_outside_repo_root_and_fail_fast_on_missing_dirs(
@@ -1512,7 +1512,7 @@ def test_validate_docs_checks_pass_outside_repo_root_and_fail_fast_on_missing_di
     assert check_packages_registered() is False
     assert check_package_docs() is False
     assert check_governance_and_issue_templates() is False
-    assert check_pypi_install_tags() is False
+    assert check_pypi_installs() is False
     assert check_readme_github_pages_routes(None) is False
     assert check_release_please_parity() is False
     assert check_examples_index_parity() is False
@@ -1531,7 +1531,7 @@ def test_validate_docs_checks_pass_outside_repo_root_and_fail_fast_on_missing_di
     assert check_packages_registered(empty_root) is True
     assert check_package_docs(empty_root) is True
     assert check_governance_and_issue_templates(empty_root) is True
-    assert check_pypi_install_tags(empty_root) is True
+    assert check_pypi_installs(empty_root) is True
     assert check_readme_github_pages_routes(None, repo_root=empty_root) is True
     assert check_release_please_parity(empty_root) is True
     assert check_examples_index_parity(empty_root) is True

@@ -1,6 +1,8 @@
 Subject Data Workflow
 =====================
 
+.. include:: /_includes/source_install.rst
+
 The :class:`~imednet_workflows.subject_data.SubjectDataWorkflow` plugin
 (registered under ``imednet.workflows`` as ``subject_data`` and accessible via
 ``sdk.workflows.subject_data``) retrieves a complete clinical dossier for a

@@ -1,0 +1,13 @@
+{
+  "apache-airflow-providers-imednet": null,
+  "imednet": {
+    "version": "2.1.0",
+    "extras": [
+      "cli",
+      "duckdb"
+    ]
+  },
+  "imednet-plugins-sinks": null,
+  "imednet-tui": null,
+  "imednet-workflows": null
+}

@@ -1,6 +1,8 @@
 Query Management Workflow
 =========================
 
+.. include:: /_includes/source_install.rst
+
 The :class:`~imednet_workflows.query_management.QueryManagementWorkflow` plugin
 (registered under ``imednet.workflows`` as ``query_management`` and accessible via
 ``sdk.workflows.query_management``) streamlines ``Query`` monitoring across a

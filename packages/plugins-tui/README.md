@@ -10,15 +10,15 @@ Requires Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`). Python 3.11 support has be
 
 ## Installation
 
-### Source Checkout (Pre-Release Package & Extra)
-
-`imednet-tui` and the `imednet[tui]` extra are not yet published on PyPI (awaiting the first `imednet-tui-v*` release tag). Install them from a repository source checkout:
+This package is not on PyPI yet. Install it from source:
 
 ```bash
 git clone https://github.com/fderuiter/imednet-toolkit.git
 cd imednet-toolkit
-pip install -e ./packages/plugins-tui -e "./packages/core[tui]"
+pip install "./packages/core[tui]" ./packages/plugins-tui
 ```
+
+See the [install guide](https://fderuiter.github.io/imednet-toolkit/how-to/install.html) for the other packages and for help.
 
 For full monorepo development with `uv`:
 

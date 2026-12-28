@@ -10,7 +10,8 @@ For full CLI syntax, see :doc:`/how-to/cli`.
 Installation
 ------------
 
-.. include:: /_includes/install_extensions.rst
+CDISC ODM and Dataset-JSON exports work with ``pip install imednet``. Every other destination
+on this page needs the :ref:`source install <install-from-source>`.
 
 Choosing a Python Record API
 ----------------------------

@@ -1,6 +1,8 @@
 Snowflake Export
 ================
 
+.. include:: /_includes/source_install.rst
+
 This guide covers the warehouse-native Snowflake export path introduced as the first
 implementation of the staged warehouse export framework.
 
@@ -54,7 +56,8 @@ Installation
 
 .. code-block:: bash
 
-   pip install 'imednet[snowflake]'
+   # In your source checkout
+   pip install "./packages/core[snowflake]" ./packages/plugins-sinks ./packages/plugins-workflows
 
 This installs ``snowflake-connector-python`` (≥ 3.0) and ``pyarrow`` (included
 transitively).

@@ -438,6 +438,8 @@ When hydrated from the REST ``/forms`` and ``/variables`` endpoints, :class:`~im
 
 Pass ``schema=data_dictionary`` to :meth:`~imednet.endpoints.records.RecordsEndpoint.create`, :meth:`~imednet.endpoints.records.RecordsEndpoint.create_batch`, :class:`~imednet_workflows.record_update.RecordUpdateWorkflow`, or :class:`~imednet_workflows.register_subjects.RegisterSubjectsWorkflow` (see :doc:`/explanation/schema_validation`, :doc:`/how-to/register_subjects`, and :doc:`/how-to/workflows/bulk_submission`):
 
+``imednet_workflows`` needs the :ref:`source install <install-from-source>`.
+
 .. testcode::
 
    from imednet.errors import ValidationError

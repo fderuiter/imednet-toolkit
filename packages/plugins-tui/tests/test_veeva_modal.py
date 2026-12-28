@@ -196,7 +196,7 @@ async def test_missing_plugin_and_missing_study(
         await settle_pilot(pilot)
         await pilot.press("v")
         await settle_pilot(pilot)
-        assert "pip install imednet-workflows" in text(app, "veeva-status")
+        assert "how-to/install.html" in text(app, "veeva-status")
         await pilot.press("r", "escape")
         await settle_pilot(pilot)
         dashboard = app.screen

@@ -613,9 +613,8 @@ Each sink module calls
 * The error is raised when the first sink instance is created.
 * The error message tells the user which ``imednet[<extra>]`` to install.
 
-Extras naming:
-
-.. include:: /_includes/install_extensions.rst
+Extras are named after their destination, such as ``imednet[snowflake]``. See
+:doc:`/how-to/install` for the commands that work today.
 
 Public API exposure
 ~~~~~~~~~~~~~~~~~~~

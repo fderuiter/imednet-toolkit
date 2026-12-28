@@ -52,7 +52,9 @@ Running the CLI in Simulation Mode
 
 Pass ``--simulation`` on the root ``imednet`` command or any API-backed subcommand
 (or set ``IMEDNET_SIMULATION_MODE=true``) to exercise CLI tables, JSON envelopes,
-exports, write commands, workflows, and the Textual TUI offline without API keys:
+exports, write commands, workflows, and the Textual TUI offline without API keys.
+``export json``, ``subject-data`` and ``tui`` need the
+:ref:`source install <install-from-source>`:
 
 .. code-block:: bash
 

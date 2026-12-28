@@ -1,6 +1,8 @@
 Bulk Submission Guide
 =====================
 
+.. include:: /_includes/source_install.rst
+
 The Bulk Record Submission Workflow manages the complexity of uploading large volumes of data by orchestrating a two-phase ingestion process. It ensures that required subject registrations complete before any subsequent data is uploaded.
 
 Two-Phase Process

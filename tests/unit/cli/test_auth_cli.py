@@ -633,8 +633,7 @@ def test_auth_cli_auto_mode_vault_path_preserves_keyring_entries(
             "logout",
             "--vault-path",
             str(vault_path),
-            "--vault-key",
-            fernet_key,
+            f"--vault-key={fernet_key}",  # A random key can start with "-"
             "--format",
             "json",
         ]
@@ -1136,8 +1135,7 @@ def test_auth_logout_cli_unlock_flags_and_secret_redaction(
             "vault",
             "--vault-path",
             str(key_vault),
-            "--vault-key",
-            fernet_key,
+            f"--vault-key={fernet_key}",  # A random key can start with "-"
         ]
     )
     assert res_key.exit_code == 0, res_key.stderr
@@ -1212,8 +1210,7 @@ def test_auth_logout_cli_unlock_flags_and_secret_redaction(
             "vault",
             "--vault-path",
             str(key_vault),
-            "--vault-key",
-            leaked_key,
+            f"--vault-key={leaked_key}",  # A random key can start with "-"
         ]
     )
     assert res_err_key.exit_code == 1
