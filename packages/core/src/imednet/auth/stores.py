@@ -12,14 +12,20 @@ import stat
 import sys
 import threading
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 if sys.platform == "win32":  # pragma: no cover - Windows-only advisory locking
     import msvcrt
 else:
     import fcntl
 
+from imednet._profile_resolution import (
+    NormalizedAuthMode,
+    filter_credentials_for_auth_mode,
+    normalize_auth_mode,
+)
 from imednet.auth.credentials import Credentials, CredentialStore
 from imednet.errors.validation import ConfigurationError
 from imednet.profiles import _validate_profile_name
@@ -46,11 +52,27 @@ __all__ = [
     "VAULT_KEY_ENV",
     "VAULT_PASSPHRASE_ENV",
     "VAULT_PATH_ENV",
+    "CredentialStoreState",
+    "CredentialStoreStatus",
     "EncryptedFileCredentialStore",
     "KeyringCredentialStore",
     "default_vault_path",
+    "inspect_credential_store",
     "resolve_credential_store",
 ]
+
+CredentialStoreState = Literal["configured", "locked", "empty", "unconfigured", "error"]
+
+
+@dataclass(frozen=True)
+class CredentialStoreStatus:
+    """Non-secret inspection snapshot for a persistent :class:`CredentialStore`."""
+
+    backend: str
+    state: CredentialStoreState
+    source: str
+    auth_mode: str | None = None
+    vault_permissions: str | None = None
 
 
 def _default_vault_dir() -> Path:
@@ -824,3 +846,130 @@ def resolve_credential_store(
         normalized_profile=normalized_profile,
         for_write=for_write,
     )
+
+
+def _describe_store_backend(store: CredentialStore | None) -> str:
+    """Return a human-readable backend identifier without exposing secrets."""
+    if isinstance(store, KeyringCredentialStore):
+        return "keyring"
+    if isinstance(store, EncryptedFileCredentialStore):
+        return "vault"
+    return "none"
+
+
+def _select_credentials_auth_mode(
+    api_key: str | None,
+    security_key: str | None,
+    oidc_token: str | None,
+) -> str | None:
+    """Return ``'oidc'``, ``'api-key'``, or ``None`` for a single credential tier."""
+    if oidc_token:
+        return "oidc"
+    if api_key and security_key:
+        return "api-key"
+    return None
+
+
+def _inspect_resolved_store(
+    store: CredentialStore,
+    *,
+    normalized_mode: NormalizedAuthMode | None,
+) -> CredentialStoreStatus:
+    """Inspect a resolved non-None credential store without prompting or exposing secrets."""
+    backend_name = _describe_store_backend(store)
+    vault_permissions: str | None = None
+    if isinstance(store, EncryptedFileCredentialStore):
+        try:
+            if not store.path.exists():
+                return CredentialStoreStatus(backend=backend_name, state="empty", source="none")
+            vault_permissions = store.file_mode_octal()
+        except OSError:
+            return CredentialStoreStatus(backend=backend_name, state="error", source="none")
+        if not store.has_unlock_material():
+            return CredentialStoreStatus(
+                backend=backend_name,
+                state="locked",
+                source="none",
+                vault_permissions=vault_permissions,
+            )
+
+    try:
+        snapshot = store.get_credentials()
+    except Exception:
+        return CredentialStoreStatus(
+            backend=backend_name,
+            state="error",
+            source="none",
+            vault_permissions=vault_permissions,
+        )
+
+    if snapshot is None:
+        return CredentialStoreStatus(
+            backend=backend_name,
+            state="empty",
+            source="none",
+            vault_permissions=vault_permissions,
+        )
+
+    filtered_api, filtered_sec, filtered_oidc = filter_credentials_for_auth_mode(
+        snapshot.api_key,
+        snapshot.security_key,
+        snapshot.oidc_token,
+        auth_mode=normalized_mode,
+    )
+    resolved_auth_mode = _select_credentials_auth_mode(
+        filtered_api,
+        filtered_sec,
+        filtered_oidc,
+    )
+    source = backend_name if resolved_auth_mode is not None else "none"
+    return CredentialStoreStatus(
+        backend=backend_name,
+        state="configured",
+        source=source,
+        auth_mode=resolved_auth_mode,
+        vault_permissions=vault_permissions,
+    )
+
+
+def inspect_credential_store(
+    backend: str | None = None,
+    *,
+    vault_path: Path | str | None = None,
+    vault_key: str | bytes | None = None,
+    vault_passphrase: str | None = None,
+    service_name: str = DEFAULT_KEYRING_SERVICE,
+    account: str = DEFAULT_KEYRING_ACCOUNT,
+    profile: str | None = None,
+    auth_mode: NormalizedAuthMode | str | None = None,
+    raise_on_config_error: bool = False,
+) -> CredentialStoreStatus:
+    """Inspect a persistent credential store read-only without prompting or exposing secrets.
+
+    Resolves the backend via :func:`resolve_credential_store` with ``for_write=False``.
+    For an existing :class:`EncryptedFileCredentialStore` without unlock material, reports
+    ``state="locked"`` without prompting. On backend/keyring read errors (or
+    :class:`ConfigurationError` when *raise_on_config_error* is ``False``), reports
+    ``state="error"``.
+    """
+    try:
+        normalized_mode = normalize_auth_mode(auth_mode) if auth_mode is not None else None
+        store = resolve_credential_store(
+            backend=backend,
+            vault_path=vault_path,
+            vault_key=vault_key,
+            vault_passphrase=vault_passphrase,
+            service_name=service_name,
+            account=account,
+            profile=profile,
+            for_write=False,
+        )
+    except ConfigurationError:
+        if raise_on_config_error:
+            raise
+        return CredentialStoreStatus(backend="none", state="error", source="none")
+
+    if store is None:
+        return CredentialStoreStatus(backend="none", state="unconfigured", source="none")
+
+    return _inspect_resolved_store(store, normalized_mode=normalized_mode)

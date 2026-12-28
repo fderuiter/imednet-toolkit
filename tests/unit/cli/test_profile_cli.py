@@ -1924,3 +1924,311 @@ def test_profile_list_and_show_display_explicit_and_inferred_environment_with_re
     assert "********" in res_show_inferred_table.stdout
     assert "legacy-raw-api-secret" not in res_show_inferred_table.stdout
     assert "legacy-raw-sec-secret" not in res_show_inferred_table.stdout
+
+
+def test_profile_show_and_list_surface_unlocked_vault_credentials_without_leaking_secrets(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile show and list display credential_backend, credential_state, credential_source, and auth_mode across table, CSV, and JSON."""
+    import csv
+    import io
+
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "profile_status_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    api_secret = "vault-show-uat-api-secret"  # pragma: allowlist secret
+    sec_secret = "vault-show-uat-sec-secret"  # pragma: allowlist secret
+    oidc_secret = "vault-show-prod-oidc-secret"  # pragma: allowlist secret
+
+    assert (
+        runner.invoke(
+            cli.app,
+            [
+                "profile",
+                "add",
+                "uat",
+                "--base-url",
+                "https://edc.uat.imednetapi.com",
+                "--use",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            cli.app,
+            [
+                "profile",
+                "add",
+                "prod",
+                "--base-url",
+                "https://edc.prod.imednetapi.com",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            cli.app,
+            [
+                "profile",
+                "add",
+                "empty-prof",
+                "--base-url",
+                "https://edc.staging.imednetapi.com",
+            ],
+        ).exit_code
+        == 0
+    )
+
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat").set_credentials(
+        Credentials(api_key=api_secret, security_key=sec_secret)
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="prod").set_credentials(
+        Credentials(oidc_token=oidc_secret)
+    )
+
+    # ProfileConfig.to_redacted_dict() remains free of store I/O
+    uat_cfg = load_config_registry(cfg_path).get("uat")
+    assert uat_cfg is not None
+    raw_redacted = uat_cfg.to_redacted_dict(active=True)
+    assert "credential_backend" not in raw_redacted
+    assert "credential_state" not in raw_redacted
+    assert "credential_source" not in raw_redacted
+
+    # 1. profile show JSON for api-key profile
+    res_show_uat_json = runner.invoke(cli.app, ["profile", "show", "uat", "--format", "json"])
+    assert res_show_uat_json.exit_code == 0, res_show_uat_json.stderr
+    shown_uat = json.loads(res_show_uat_json.stdout)
+    assert shown_uat["credential_backend"] == "vault"
+    assert shown_uat["credential_state"] == "configured"
+    assert shown_uat["credential_source"] == "vault"
+    assert shown_uat["auth_mode"] == "api-key"
+    assert shown_uat["environment"] == "UAT"
+    assert shown_uat["environment_source"] == "inferred"
+    assert api_secret not in res_show_uat_json.stdout
+    assert sec_secret not in res_show_uat_json.stdout
+
+    # 2. profile show table for api-key profile
+    res_show_uat_table = runner.invoke(cli.app, ["profile", "show", "uat", "--format", "table"])
+    assert res_show_uat_table.exit_code == 0, res_show_uat_table.stderr
+    assert "credential_backend" in res_show_uat_table.stdout
+    assert "credential_state" in res_show_uat_table.stdout
+    assert "credential_source" in res_show_uat_table.stdout
+    assert "configured" in res_show_uat_table.stdout
+    assert "api-key" in res_show_uat_table.stdout
+    assert api_secret not in res_show_uat_table.stdout
+    assert sec_secret not in res_show_uat_table.stdout
+
+    # 3. profile show JSON for oidc profile
+    res_show_prod_json = runner.invoke(cli.app, ["profile", "show", "prod", "--format", "json"])
+    assert res_show_prod_json.exit_code == 0, res_show_prod_json.stderr
+    shown_prod = json.loads(res_show_prod_json.stdout)
+    assert shown_prod["credential_backend"] == "vault"
+    assert shown_prod["credential_state"] == "configured"
+    assert shown_prod["credential_source"] == "vault"
+    assert shown_prod["auth_mode"] == "oidc"
+    assert oidc_secret not in res_show_prod_json.stdout
+
+    # 4. profile list JSON
+    res_list_json = runner.invoke(cli.app, ["profile", "list", "--format", "json"])
+    assert res_list_json.exit_code == 0, res_list_json.stderr
+    by_name = {row["name"]: row for row in json.loads(res_list_json.stdout)["items"]}
+    assert by_name["uat"]["credential_backend"] == "vault"
+    assert by_name["uat"]["credential_state"] == "configured"
+    assert by_name["uat"]["credential_source"] == "vault"
+    assert by_name["prod"]["credential_backend"] == "vault"
+    assert by_name["prod"]["credential_state"] == "configured"
+    assert by_name["prod"]["credential_source"] == "vault"
+    assert by_name["empty-prof"]["credential_backend"] == "vault"
+    assert by_name["empty-prof"]["credential_state"] == "empty"
+    assert by_name["empty-prof"]["credential_source"] == "none"
+    for secret in (api_secret, sec_secret, oidc_secret, fernet_key):
+        assert secret not in res_list_json.stdout
+
+    # 5. profile list CSV
+    res_list_csv = runner.invoke(cli.app, ["profile", "list", "--format", "csv"])
+    assert res_list_csv.exit_code == 0, res_list_csv.stderr
+    csv_by_name = {row["name"]: row for row in csv.DictReader(io.StringIO(res_list_csv.stdout))}
+    assert csv_by_name["uat"]["credential_backend"] == "vault"
+    assert csv_by_name["uat"]["credential_state"] == "configured"
+    assert csv_by_name["uat"]["credential_source"] == "vault"
+    assert csv_by_name["empty-prof"]["credential_state"] == "empty"
+    assert csv_by_name["empty-prof"]["credential_source"] == "none"
+    for secret in (api_secret, sec_secret, oidc_secret, fernet_key):
+        assert secret not in res_list_csv.stdout
+
+    # 6. profile list table
+    res_list_table = runner.invoke(cli.app, ["profile", "list", "--format", "table"])
+    assert res_list_table.exit_code == 0, res_list_table.stderr
+    assert "Credential Backend" in res_list_table.stdout
+    assert "Credential State" in res_list_table.stdout
+    assert "Credential Source" in res_list_table.stdout
+    assert "configured" in res_list_table.stdout
+    assert "empty" in res_list_table.stdout
+    for secret in (api_secret, sec_secret, oidc_secret, fernet_key):
+        assert secret not in res_list_table.stdout
+
+
+def test_profile_show_and_list_locked_vault_disabled_backend_and_errors(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile show and list handle locked vaults without prompting, disabled backends, and per-profile errors."""
+    import csv
+    import io
+
+    from cryptography.fernet import Fernet
+
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import EncryptedFileCredentialStore, KeyringCredentialStore
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    vault_path = tmp_path / "locked_vault.enc"
+    fernet_key = Fernet.generate_key().decode("ascii")
+    wrong_key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_PATH", str(vault_path))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", fernet_key)
+
+    locked_secret = "locked-vault-secret-token"  # pragma: allowlist secret
+    assert (
+        runner.invoke(
+            cli.app,
+            [
+                "profile",
+                "add",
+                "uat",
+                "--base-url",
+                "https://edc.uat.imednetapi.com",
+                "--use",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            cli.app,
+            [
+                "profile",
+                "add",
+                "prod",
+                "--base-url",
+                "https://edc.prod.imednetapi.com",
+            ],
+        ).exit_code
+        == 0
+    )
+    EncryptedFileCredentialStore(path=vault_path, key=fernet_key, profile="uat").set_credentials(
+        Credentials(oidc_token=locked_secret)
+    )
+
+    # 1. Locked vault: remove unlock key, ensure getpass is never invoked
+    monkeypatch.delenv("IMEDNET_VAULT_KEY", raising=False)
+    monkeypatch.delenv("IMEDNET_VAULT_PASSPHRASE", raising=False)
+
+    def _forbid_prompt(_prompt: str = "") -> str:
+        raise AssertionError("profile show/list must never prompt to unlock a vault")
+
+    monkeypatch.setattr("getpass.getpass", _forbid_prompt)
+
+    res_locked_show = runner.invoke(cli.app, ["profile", "show", "uat", "--format", "json"])
+    assert res_locked_show.exit_code == 0, res_locked_show.stderr
+    locked_show = json.loads(res_locked_show.stdout)
+    assert locked_show["credential_backend"] == "vault"
+    assert locked_show["credential_state"] == "locked"
+    assert locked_show["credential_source"] == "none"
+    assert locked_show["auth_mode"] is None
+    assert locked_secret not in res_locked_show.stdout
+
+    res_locked_list_json = runner.invoke(cli.app, ["profile", "list", "--format", "json"])
+    assert res_locked_list_json.exit_code == 0, res_locked_list_json.stderr
+    locked_rows = {row["name"]: row for row in json.loads(res_locked_list_json.stdout)["items"]}
+    assert locked_rows["uat"]["credential_backend"] == "vault"
+    assert locked_rows["uat"]["credential_state"] == "locked"
+    assert locked_rows["uat"]["credential_source"] == "none"
+    assert locked_secret not in res_locked_list_json.stdout
+
+    res_locked_list_table = runner.invoke(cli.app, ["profile", "list", "--format", "table"])
+    assert res_locked_list_table.exit_code == 0, res_locked_list_table.stderr
+    assert "locked" in res_locked_list_table.stdout
+
+    res_locked_list_csv = runner.invoke(cli.app, ["profile", "list", "--format", "csv"])
+    assert res_locked_list_csv.exit_code == 0, res_locked_list_csv.stderr
+    locked_csv = {
+        row["name"]: row for row in csv.DictReader(io.StringIO(res_locked_list_csv.stdout))
+    }
+    assert locked_csv["uat"]["credential_state"] == "locked"
+
+    # 2. Disabled backend -> unconfigured
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+    res_disabled_show = runner.invoke(cli.app, ["profile", "show", "uat", "--format", "json"])
+    assert res_disabled_show.exit_code == 0, res_disabled_show.stderr
+    disabled_show = json.loads(res_disabled_show.stdout)
+    assert disabled_show["credential_backend"] == "none"
+    assert disabled_show["credential_state"] == "unconfigured"
+    assert disabled_show["credential_source"] == "none"
+
+    res_disabled_list = runner.invoke(cli.app, ["profile", "list", "--format", "json"])
+    assert res_disabled_list.exit_code == 0, res_disabled_list.stderr
+    disabled_rows = {row["name"]: row for row in json.loads(res_disabled_list.stdout)["items"]}
+    assert disabled_rows["uat"]["credential_backend"] == "none"
+    assert disabled_rows["uat"]["credential_state"] == "unconfigured"
+    assert disabled_rows["uat"]["credential_source"] == "none"
+
+    # 3. Vault read error (wrong key) -> credential_state == "error", command succeeds
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", wrong_key)
+    res_wrong_key_show = runner.invoke(cli.app, ["profile", "show", "uat", "--format", "json"])
+    assert res_wrong_key_show.exit_code == 0, res_wrong_key_show.stderr
+    wrong_key_show = json.loads(res_wrong_key_show.stdout)
+    assert wrong_key_show["credential_backend"] == "vault"
+    assert wrong_key_show["credential_state"] == "error"
+    assert wrong_key_show["credential_source"] == "none"
+
+    # 4. ConfigurationError from invalid backend -> credential_state == "error" per profile
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "invalid-backend")
+    res_bad_backend_list = runner.invoke(cli.app, ["profile", "list", "--format", "json"])
+    assert res_bad_backend_list.exit_code == 0, res_bad_backend_list.stderr
+    bad_rows = {row["name"]: row for row in json.loads(res_bad_backend_list.stdout)["items"]}
+    assert bad_rows["uat"]["credential_backend"] == "none"
+    assert bad_rows["uat"]["credential_state"] == "error"
+    assert bad_rows["uat"]["credential_source"] == "none"
+    assert bad_rows["prod"]["credential_state"] == "error"
+
+    # 5. Per-profile keyring read error isolates failing profile without failing healthy profile
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "keyring")
+    monkeypatch.setattr(KeyringCredentialStore, "is_available", classmethod(lambda cls, **kw: True))
+
+    def _per_profile_keyring_read(self: KeyringCredentialStore) -> Credentials | None:
+        if self.profile == "prod":
+            raise RuntimeError("keyring entry unreadable")
+        return Credentials(
+            api_key="kr-uat-api-secret",  # pragma: allowlist secret
+            security_key="kr-uat-sec-secret",  # pragma: allowlist secret
+        )
+
+    monkeypatch.setattr(KeyringCredentialStore, "get_credentials", _per_profile_keyring_read)
+    res_partial_err = runner.invoke(cli.app, ["profile", "list", "--format", "json"])
+    assert res_partial_err.exit_code == 0, res_partial_err.stderr
+    partial_rows = {row["name"]: row for row in json.loads(res_partial_err.stdout)["items"]}
+    assert partial_rows["uat"]["credential_backend"] == "keyring"
+    assert partial_rows["uat"]["credential_state"] == "configured"
+    assert partial_rows["uat"]["credential_source"] == "keyring"
+    assert partial_rows["prod"]["credential_backend"] == "keyring"
+    assert partial_rows["prod"]["credential_state"] == "error"
+    assert partial_rows["prod"]["credential_source"] == "none"
+    assert "kr-uat-api-secret" not in res_partial_err.stdout
+    assert "kr-uat-sec-secret" not in res_partial_err.stdout

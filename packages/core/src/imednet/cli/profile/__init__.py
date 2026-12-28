@@ -10,12 +10,20 @@ import sys
 from contextlib import ExitStack
 from typing import Literal
 
-from imednet._profile_resolution import canonical_auth_mode_cli_value, normalize_auth_mode
+from imednet._profile_resolution import (
+    canonical_auth_mode_cli_value,
+    filter_credentials_for_auth_mode,
+    normalize_auth_mode,
+)
 from imednet.auth.credentials import Credentials
 from imednet.auth.stores import (
     VAULT_KEY_ENV,
     VAULT_PASSPHRASE_ENV,
+    CredentialStoreStatus,
     EncryptedFileCredentialStore,
+    _describe_store_backend,
+    _select_credentials_auth_mode,
+    inspect_credential_store,
     resolve_credential_store,
 )
 from imednet.config import ResultResolutionPolicy, parse_result_resolution_policy
@@ -34,7 +42,6 @@ from imednet.profiles import (
 from ..auth import (
     _add_credential_store_clear_args,
     _clear_credential_store_entry,
-    _describe_store_backend,
     _resolve_cli_secret,
     _SecretInputSpec,
     _validate_secret_stdin_args,
@@ -103,6 +110,35 @@ def _format_environment_display(
     return tier if source == "explicit" else f"{tier} (inferred)"
 
 
+def _resolve_profile_credential_status(
+    profile: ProfileConfig,
+) -> tuple[CredentialStoreStatus, str, str | None]:
+    """Inspect non-secret credential store metadata and effective source/auth mode for *profile*."""
+    store_status = inspect_credential_store(
+        profile=profile.name,
+        auth_mode=profile.auth_mode,
+        raise_on_config_error=False,
+    )
+    try:
+        normalized_mode = normalize_auth_mode(profile.auth_mode) if profile.auth_mode else None
+    except ConfigurationError:
+        normalized_mode = None
+
+    plaintext_mode = _select_credentials_auth_mode(
+        *filter_credentials_for_auth_mode(
+            profile.api_key,
+            profile.security_key,
+            profile.oidc_token,
+            auth_mode=normalized_mode,
+        )
+    )
+    if plaintext_mode is not None:
+        return store_status, "profile", plaintext_mode
+    if store_status.source != "none":
+        return store_status, store_status.source, store_status.auth_mode
+    return store_status, "none", profile.auth_mode
+
+
 def _handle_list(args: argparse.Namespace) -> None:
     """List all configured profiles in config.toml."""
     try:
@@ -116,6 +152,7 @@ def _handle_list(args: argparse.Namespace) -> None:
     for name in registry.names():
         profile = registry.profiles[name]
         effective_tier, env_source = _resolve_profile_environment(profile)
+        store_status, credential_source, _ = _resolve_profile_credential_status(profile)
         if resolved_format == "json":
             rows.append(
                 {
@@ -126,6 +163,9 @@ def _handle_list(args: argparse.Namespace) -> None:
                     "base_url": profile.base_url or "",
                     "study_key": profile.study_key or "",
                     "simulation_mode": profile.simulation_mode,
+                    "credential_backend": store_status.backend,
+                    "credential_state": store_status.state,
+                    "credential_source": credential_source,
                 }
             )
         else:
@@ -137,13 +177,26 @@ def _handle_list(args: argparse.Namespace) -> None:
                     "base_url": profile.base_url or "",
                     "study_key": profile.study_key or "",
                     "simulation_mode": profile.simulation_mode,
+                    "credential_backend": store_status.backend,
+                    "credential_state": store_status.state,
+                    "credential_source": credential_source,
                 }
             )
     display_list(
         rows,
         "profiles",
         "No profiles configured.",
-        fields=["name", "active", "environment", "base_url", "study_key", "simulation_mode"],
+        fields=[
+            "name",
+            "active",
+            "environment",
+            "base_url",
+            "study_key",
+            "simulation_mode",
+            "credential_backend",
+            "credential_state",
+            "credential_source",
+        ],
         output_format=resolved_format,
         interactive=False,
     )
@@ -170,8 +223,15 @@ def _handle_show(args: argparse.Namespace) -> None:
     assert profile is not None
     redacted = profile.to_redacted_dict(active=(resolved_name == registry.active_profile))
     effective_tier, env_source = _resolve_profile_environment(profile)
+    store_status, credential_source, resolved_auth_mode = _resolve_profile_credential_status(
+        profile
+    )
     redacted["environment"] = effective_tier
     redacted["environment_source"] = env_source
+    redacted["credential_backend"] = store_status.backend
+    redacted["credential_state"] = store_status.state
+    redacted["credential_source"] = credential_source
+    redacted["auth_mode"] = resolved_auth_mode
     resolved_format = resolve_output_format(getattr(args, "output_format", None), allow_csv=False)
     if resolved_format == "json":
         print(json.dumps(redacted, indent=2, sort_keys=True))
