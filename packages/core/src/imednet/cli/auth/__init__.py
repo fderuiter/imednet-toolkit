@@ -317,6 +317,61 @@ def _describe_store_backend(store: CredentialStore | None) -> str:
     return "none"
 
 
+def _clear_credential_store_entry(
+    store: CredentialStore | None,
+    *,
+    profile: str | None,
+    secret_stack: ExitStack,
+    non_interactive_error: str,
+) -> CredentialStore | None:
+    """Clear a single credential slot, prompting once for a locked vault on an interactive TTY."""
+    if store is None:
+        return None
+    if (
+        isinstance(store, EncryptedFileCredentialStore)
+        and store.path.exists()
+        and not store.has_unlock_material()
+    ):
+        if not supports_interactive_stdin():
+            raise ConfigurationError(non_interactive_error)
+        passphrase = _prompt_secret("Vault passphrase: ")
+        secret_stack.enter_context(cli_secret_context(passphrase))
+        if not passphrase:
+            raise ConfigurationError("Vault passphrase cannot be empty.")
+        store = EncryptedFileCredentialStore(
+            path=store.path,
+            passphrase=passphrase,
+            profile=profile,
+        )
+    store.clear()
+    return store
+
+
+def _add_credential_store_clear_args(parser: argparse.ArgumentParser) -> None:
+    """Register credential backend and vault unlock flags for clearing stored credentials."""
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "keyring", "vault"),
+        default=None,
+        help="Credential store backend to clear (default: IMEDNET_CREDENTIAL_BACKEND or auto).",
+    )
+    parser.add_argument(
+        "--vault-path",
+        default=None,
+        help="Override path for the encrypted local credential vault.",
+    )
+    parser.add_argument(
+        "--vault-key",
+        default=None,
+        help=f"Fernet key for unlocking the local vault (or set {VAULT_KEY_ENV}).",
+    )
+    parser.add_argument(
+        "--vault-passphrase",
+        default=None,
+        help=f"Passphrase for unlocking the local vault (or set {VAULT_PASSPHRASE_ENV}).",
+    )
+
+
 def _infer_login_auth_mode(args: argparse.Namespace) -> str:
     """Infer login auth mode from explicit flag, credential flags, or environment."""
     auth_mode: str | None = getattr(args, "auth_mode", None)
@@ -485,30 +540,18 @@ def _cmd_logout(args: argparse.Namespace) -> None:
                         "--all-profiles is only supported for the encrypted vault backend; "
                         "pass --profile <name> to clear individual OS keyring entries."
                     )
-            elif (
-                isinstance(store, EncryptedFileCredentialStore)
-                and store.path.exists()
-                and not store.has_unlock_material()
-            ):
-                if not supports_interactive_stdin():
-                    raise ConfigurationError(
+            else:
+                store = _clear_credential_store_entry(
+                    store,
+                    profile=target_profile,
+                    secret_stack=secret_stack,
+                    non_interactive_error=(
                         "Encrypted vault requires unlock material to clear stored credentials "
                         "in non-interactive sessions. Pass --vault-key/--vault-passphrase, set "
                         f"{VAULT_KEY_ENV}/{VAULT_PASSPHRASE_ENV}, or pass --all-profiles to "
                         "delete the entire vault file."
-                    )
-                passphrase = _prompt_secret("Vault passphrase: ")
-                secret_stack.enter_context(cli_secret_context(passphrase))
-                if not passphrase:
-                    raise ConfigurationError("Vault passphrase cannot be empty.")
-                store = EncryptedFileCredentialStore(
-                    path=store.path,
-                    passphrase=passphrase,
-                    profile=target_profile,
+                    ),
                 )
-                store.clear()
-            elif store is not None:
-                store.clear()
 
             scope = "all-profiles" if all_profiles else ("profile" if target_profile else "default")
             item: dict[str, Any] = {
@@ -833,27 +876,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         "logout",
         help="Remove stored credentials from the OS keyring or encrypted local vault.",
     )
-    logout_parser.add_argument(
-        "--backend",
-        choices=("auto", "keyring", "vault"),
-        default=None,
-        help="Credential store backend to clear (default: IMEDNET_CREDENTIAL_BACKEND or auto).",
-    )
-    logout_parser.add_argument(
-        "--vault-path",
-        default=None,
-        help="Override path for the encrypted local credential vault.",
-    )
-    logout_parser.add_argument(
-        "--vault-key",
-        default=None,
-        help=f"Fernet key for unlocking the local vault (or set {VAULT_KEY_ENV}).",
-    )
-    logout_parser.add_argument(
-        "--vault-passphrase",
-        default=None,
-        help=f"Passphrase for unlocking the local vault (or set {VAULT_PASSPHRASE_ENV}).",
-    )
+    _add_credential_store_clear_args(logout_parser)
     logout_parser.add_argument(
         "--all-profiles",
         action="store_true",
