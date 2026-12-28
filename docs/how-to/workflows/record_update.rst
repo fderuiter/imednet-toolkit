@@ -1,7 +1,41 @@
-Record Update Workflow
-======================
+Change a Record
+===============
 
-.. include:: /_includes/source_install.rst
+Correct a value in a Record that is already in iMednet.
+
+1. Find the Record. Note its **ID** in the list, and its **Visit ID** in the details (press
+   ``Enter`` on the row):
+
+   .. code-block:: bash
+
+      imednet records list DEMO-STUDY -f formKey==F_VS --simulation
+
+2. Check the change. ``--dry-run`` changes nothing in the Study:
+
+   .. code-block:: bash
+
+      imednet records update DEMO-STUDY --record-id 602 --visit-id 401 -d V_WEIGHT=72.5 --reason-for-change "Typing error" --dry-run --simulation
+
+3. Make the change, and wait for iMednet to finish:
+
+   .. code-block:: bash
+
+      imednet records update DEMO-STUDY --record-id 602 --visit-id 401 -d V_WEIGHT=72.5 --reason-for-change "Typing error" --wait --simulation
+
+   It worked if **State** is ``COMPLETED`` and **Failed Records** is ``0``.
+
+Repeat ``-d`` to change more than one Variable. The reason is saved in the
+:doc:`audit trail </how-to/audit_compliance>`.
+
+For your own Study, set your keys as in :ref:`Use your own data <connect-your-account>` and leave
+out ``--simulation``.
+
+To add many new Records at once, see :doc:`bulk_submission`.
+
+Use it from Python
+------------------
+
+This part needs the :ref:`source install <install-from-source>`.
 
 The :class:`~imednet_workflows.record_update.RecordUpdateWorkflow` plugin
 (registered under ``imednet.workflows`` as ``record_update`` and accessible via
@@ -10,7 +44,7 @@ before submitting single or chunked ``Record`` payloads and polling resulting
 ``Job`` executions.
 
 Chunked Batch Writes (``create_or_update_records_batch``)
----------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.create_or_update_records_batch`
 (or :meth:`~imednet_workflows.record_update.AsyncRecordUpdateWorkflow.create_or_update_records_batch`
@@ -93,7 +127,7 @@ and omits ``None`` defaults when serialized:
    reset_default_simulation_state()
 
 Single-Record Convenience Helpers
----------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :meth:`~imednet_workflows.record_update.RecordUpdateWorkflow.create_or_update_records`
 (and :meth:`~imednet_workflows.record_update.AsyncRecordUpdateWorkflow.create_or_update_records`

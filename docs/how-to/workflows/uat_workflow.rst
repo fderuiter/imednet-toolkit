@@ -1,12 +1,52 @@
-UAT Workflow Guide
-==================
+Test a Study before it goes live
+================================
+
+Fill a Study with made-up Subjects and Records, and see which Forms accept them. This is a quick
+check for user acceptance testing (UAT).
+
+.. warning::
+
+   This adds test Subjects and Records. Run it only in a test copy of your Study, never in the live
+   one.
 
 .. include:: /_includes/source_install.rst
+
+1. See what it would send. ``--dry-run`` adds nothing to the Study:
+
+   .. code-block:: bash
+
+      imednet workflows uat run DEMO-STUDY --dry-run --simulation
+
+2. Run the test with two Subjects:
+
+   .. code-block:: bash
+
+      imednet workflows uat run DEMO-STUDY --subject-count 2 --simulation
+
+   The end of the report looks like this:
+
+   .. code-block:: text
+
+      Forms tested: 3
+      Records submitted: 6
+      Jobs monitored: 3
+      Overall: PASS
+
+For your own Study, set your keys for the test copy as in
+:ref:`Use your own data <connect-your-account>` and leave out ``--simulation``.
+
+* To test one Form, add ``--form-key F_VS``.
+* To use answers that your Study allows, add ``--data-dictionary`` with the Data Dictionary files
+  from iMednet. See :doc:`/how-to/data_dictionary`.
+* ``PASS`` means that iMednet accepted the Records. It does not replace your own test plan.
+
+Details and Python
+------------------
 
 The UAT (User Acceptance Testing) workflow (:class:`~imednet_workflows.uat.UATWorkflow`, also registered under ``imednet.workflows`` as ``uat`` via ``sdk.workflows.uat``) automates the end-to-end process of inspecting a ``Study``, generating a test specification, producing synthetic test ``Record`` payloads, submitting them to the API, and monitoring asynchronous ``Job`` batches until completion.
 
 Visual Workflow
----------------
+~~~~~~~~~~~~~~~
 
 The following diagram illustrates the internal orchestration logic of the UAT workflow:
 
@@ -37,7 +77,7 @@ The following diagram illustrates the internal orchestration logic of the UAT wo
         Orchestrator-->>User: UATRunResult
 
 Usage Example
--------------
+~~~~~~~~~~~~~
 
 The following code demonstrates how to use the ``UATWorkflow`` to automate test validation:
 
@@ -45,7 +85,7 @@ The following code demonstrates how to use the ``UATWorkflow`` to automate test 
    :language: python
 
 Detailed Steps
---------------
+~~~~~~~~~~~~~~
 
 1. **Inspection:** The workflow starts by fetching the current Study design (Forms, Variables, Sites, and Intervals) to build a ``StudySnapshot``.
 2. **Specification Building:** :class:`~imednet_workflows.uat.UATSpecificationBuilder` creates a :class:`~imednet_workflows.uat.UATSpecification` mapping which tests (``REGISTER_SUBJECT``, ``UPDATE_SCHEDULED_RECORD``, ``CREATE_NEW_RECORD``) run against each Form.
@@ -54,7 +94,7 @@ Detailed Steps
 5. **Monitoring:** Finally, the orchestrator polls Job endpoints until all batches reach ``COMPLETED`` or ``FAILED``, producing a :class:`~imednet_workflows.uat.UATRunResult` summary.
 
 Enriching Synthetic Data with a Data Dictionary
------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 REST ``/variables`` metadata exposes basic Variable types (such as ``Number``, ``Float``, and ``Coded``) without Choice codelists, numeric ranges, text length limits, or required-field policies. Passing a :class:`~imednet.datadict.models.DataDictionary` via ``data_dictionary=...`` to :class:`~imednet_workflows.uat.UATWorkflow`, :class:`~imednet_workflows.uat.UATSpecificationBuilder`, or :class:`~imednet_workflows.uat.SyntheticRecordGenerator` enriches each :class:`~imednet_workflows.uat.UATVariableSpec` with:
 
@@ -142,7 +182,7 @@ REST ``/variables`` metadata exposes basic Variable types (such as ``Number``, `
         assert uat_result.overall_success is True
 
 Stateful Dry Runs, Saved Specifications, and CLI Safeguards
------------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 To preview constrained UAT payloads before writing ``Record`` batches to an active ``Site``, pass ``dry_run=True`` to :meth:`~imednet_workflows.uat.UATWorkflow.run` (or ``--dry-run`` on the CLI). Dry-run execution runs ``INSPECTING``, ``BUILDING_SPEC``, and ``GENERATING``, validates every generated payload locally via :func:`~imednet.spi.validation.validate_records_batch` against the supplied ``schema`` / ``data_dictionary`` (or ``StudySnapshot`` variables), transitions ``GENERATING -> COMPLETED`` with zero API writes, and attaches a :class:`~imednet.spi.validation.BatchValidationReport` to :attr:`~imednet_workflows.uat.UATRunResult.validation_report`.
 
@@ -178,7 +218,7 @@ From the terminal, export a customizable ``UATSpecification`` plan with ``build-
    imednet workflows uat run STUDY --site-name SITE --form-key F_DM --subject-count 2 --email-notify ops@example.com
 
 Automated Edit Check Verification (``UATExecutionEngine``)
-----------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 While ``UATWorkflow`` verifies positive Record submission across Study Forms, :class:`~imednet_workflows.uat.UATExecutionEngine` verifies active :class:`~imednet.datadict.models.BusinessLogicRule` definitions by synthesizing **negative** Record payloads designed to trigger server-side edit checks:
 
@@ -258,7 +298,7 @@ While ``UATWorkflow`` verifies positive Record submission across Study Forms, :c
 See :doc:`/how-to/data_dictionary` for loading Study Data Dictionaries and evaluating XML business logic offline before UAT runs.
 
 Path and Partition Validation in UAT and Config Stores
-------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Workflow engines enforce dynamic URL and filesystem path boundaries via
 :func:`~imednet.utils.validate_path_segment`, :func:`~imednet.utils.build_safe_path`,

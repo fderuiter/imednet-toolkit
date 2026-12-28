@@ -1,5 +1,52 @@
-Job Polling Mechanism
-=====================
+Check an upload
+===============
+
+iMednet handles uploads in the background. Each upload is a Job with a **batch ID**, which
+``imednet`` shows when it sends your data.
+
+See how an upload is going
+--------------------------
+
+.. code-block:: bash
+
+   imednet jobs status STUDY BATCH --simulation
+
+``STUDY`` is the Study Key and ``BATCH`` is the batch ID. **State** is ``COMPLETED`` when iMednet
+has finished.
+
+Wait for it, and see what failed
+--------------------------------
+
+.. code-block:: bash
+
+   imednet jobs wait STUDY BATCH --simulation
+
+This stops when the Job ends, or after 5 minutes. Add ``--timeout 900`` to wait up to 15 minutes.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - You see
+     - It means
+   * - ``COMPLETED`` and **Failed Records** is ``0``
+     - Every Record was accepted.
+   * - ``COMPLETED`` and **Failed Records** is more than ``0``
+     - Some Records were not accepted. The reasons are listed below the table. Fix those rows and
+       upload only them.
+   * - ``FAILED``
+     - The upload was not accepted. Read any reasons below the table, fix the file and try again.
+   * - ``Not Found``
+     - Check the Study Key and the batch ID.
+
+To wait as part of the upload itself, add ``--wait`` to the upload command. See
+:doc:`workflows/bulk_submission`.
+
+For your own Study, set your keys as in :ref:`Use your own data <connect-your-account>` and leave
+out ``--simulation``.
+
+Use it from Python
+------------------
 
 :class:`~imednet.utils.job_poller.JobPoller` and
 :class:`~imednet.utils.job_poller.AsyncJobPoller` wait for background ``Job``
@@ -8,7 +55,7 @@ executions to reach a terminal state or raise on timeout.
 .. mermaid:: /diagrams/job_polling_2.mmd
 
 Single-Job Polling
-------------------
+~~~~~~~~~~~~~~~~~~
 
 ``ImednetSDK`` provides a convenience method ``poll_job`` that blocks until a
 single ``Job`` finishes. ``AsyncImednetSDK`` exposes ``poll_job`` as an
@@ -28,7 +75,7 @@ awaitable coroutine for asynchronous callers:
            await async_sdk.poll_job("STUDY", "BATCH", interval=0.05, timeout=10)
 
 Chunked Batch Submission and Multi-Job Polling
-----------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Large ``Record`` writes should be split into bounded chunks so a single payload
 never exceeds API request limits and schema validation runs once across the full
@@ -124,7 +171,7 @@ submission:
    reset_default_simulation_state()
 
 Inspecting ``JobStatus`` Record Counts and Partial Failures
------------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 In the iMednet REST API, a batch ``Job`` can report a top-level ``state`` of
 ``COMPLETED`` even when individual ``Record`` items inside the batch failed
@@ -169,7 +216,7 @@ and partial-failure predicates:
    assert partial_failure.is_successful is False
 
 Mid-Batch Errors, Sibling Settlement, and Validation Modes
-----------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Chunked write helpers (:meth:`~imednet.endpoints.records.RecordsEndpoint.create_batch`,
 :class:`~imednet.utils.batch_coordinator.BatchCoordinator`, and
@@ -198,7 +245,7 @@ state when partial progress occurs before an error:
   batches never claim valid ``Record`` counts.
 
 Typed Endpoint Interface and Terminal Semantics
------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``sdk.jobs.poll(study_key, batch_id, on_progress=callback, resolve_results=False)`` and
 ``sdk.jobs.poll_many(study_key, batch_ids, resolve_results=False)`` use the core pollers

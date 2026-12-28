@@ -1,7 +1,38 @@
-Triage Store Guide
-==================
+Track Query reviews
+===================
+
+Keep a list of open Queries on your computer, and note who is looking at each one. Nothing you do
+here changes the Queries in iMednet.
 
 .. include:: /_includes/source_install.rst
+
+1. Copy the unresolved Queries to your list:
+
+   .. code-block:: bash
+
+      imednet workflows triage sync DEMO-STUDY --unresolved --simulation
+      imednet workflows triage list DEMO-STUDY --simulation
+
+2. Assign one, with its **Item ID** from the list:
+
+   .. code-block:: bash
+
+      imednet workflows triage assign DEMO-STUDY:701 maria --status UNDER_REVIEW --simulation
+
+3. When it is done, mark it as resolved. Then answer the Query in iMednet:
+
+   .. code-block:: bash
+
+      imednet workflows triage resolve DEMO-STUDY:701 --user maria --comment "Checked with the Site" --simulation
+
+``imednet workflows triage history DEMO-STUDY:701 --simulation`` shows who did what. Do not put
+patient details in comments.
+
+For your own Study, set your keys as in :ref:`Use your own data <connect-your-account>` and leave
+out ``--simulation``.
+
+Details and Python
+------------------
 
 :class:`~imednet_workflows.triage_store.TriageStore` provides a thread-safe,
 SQLite-backed local review queue for clinical ``Record`` and ``Query`` triage
@@ -16,7 +47,7 @@ annotations, and status transition notes against global and study-configured
 ``phi_fields`` sensitivity rules.
 
 Managing a Local Triage Queue
------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 * :meth:`~imednet_workflows.triage_store.TriageStore.upsert_item` inserts or
   updates a :class:`~imednet.models.triage.TriageItem` (enforcing valid status
@@ -71,7 +102,7 @@ Managing a Local Triage Queue
        print(resolved_queue[0].item_id, resolved_queue[0].status.value)
 
 CLI Triage Queue Commands
--------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Reviewers can synchronize ``Query`` queues into ``TriageStore``, inspect status
 counts, assign ownership, record scrubbed reviewer notes, and inspect audit
@@ -87,20 +118,20 @@ transition history directly from the CLI via ``imednet workflows triage``:
    imednet workflows triage list DEMO-STUDY --status NEW --simulation
    imednet workflows triage counts DEMO-STUDY --simulation --format json
 
-   # Claim DEMO-STUDY:701 (V_AGE demographic query) and start review in one step
-   imednet workflows triage assign DEMO-STUDY:701 cdm_reviewer_1 \
+   # Claim DEMO-STUDY:702 (V_WEIGHT query) and start review in one step
+   imednet workflows triage assign DEMO-STUDY:702 cdm_reviewer_1 \
        --status UNDER_REVIEW \
-       --comment "Reviewing V_AGE demographic details" \
+       --comment "Reviewing V_WEIGHT measurement" \
        --simulation
 
    # Append a standalone PHI-scrubbed reviewer note without changing ownership
-   imednet workflows triage annotate DEMO-STUDY:701 \
+   imednet workflows triage annotate DEMO-STUDY:702 \
        --user cdm_reviewer_1 \
-       --comment "Confirmed V_AGE source document with site" \
+       --comment "Confirmed V_WEIGHT source document with site" \
        --simulation
 
    # Resolve the item and inspect its ordered audit transition history
-   imednet workflows triage resolve DEMO-STUDY:701 --user cdm_reviewer_1 \
-       --comment "Verified updated V_AGE demographic record value" \
+   imednet workflows triage resolve DEMO-STUDY:702 --user cdm_reviewer_1 \
+       --comment "Verified updated V_WEIGHT value" \
        --simulation
-   imednet workflows triage history DEMO-STUDY:701 --simulation --format json
+   imednet workflows triage history DEMO-STUDY:702 --simulation --format json

@@ -1,5 +1,7 @@
-Schema Profiler Guide
-=====================
+See how complete each Form is
+=============================
+
+Count how often each Variable has a value, and see what type of values it holds. This uses Python.
 
 .. include:: /_includes/source_install.rst
 

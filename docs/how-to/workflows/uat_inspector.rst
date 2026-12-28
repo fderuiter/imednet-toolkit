@@ -1,5 +1,8 @@
-Study Schema Inspector
-======================
+Look up the setup of a Study
+============================
+
+Get the Forms, Variables, Intervals and Sites of a Study in one Python object. To list them in the
+terminal instead, use ``imednet forms list`` and the other :doc:`list commands </how-to/cli>`.
 
 .. include:: /_includes/source_install.rst
 

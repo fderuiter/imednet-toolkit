@@ -1,7 +1,38 @@
-Snowflake Export
-================
+Load Records into Snowflake
+===========================
+
+Copy the Records of a Study into a Snowflake table. Running it again updates the same rows.
 
 .. include:: /_includes/source_install.rst
+
+What you need
+-------------
+
+* A Snowflake user that can write to the schema, and an **internal** stage in it. External stages
+  on S3, Google Cloud or Azure do not work.
+* The Snowflake packages. In your source checkout, run:
+
+  .. code-block:: bash
+
+     pip install "./packages/core[snowflake]" ./packages/plugins-sinks ./packages/plugins-workflows
+
+* Your iMednet keys, as in :ref:`Use your own data <connect-your-account>`.
+
+Load the Records
+----------------
+
+Give the password through ``IMEDNET_SNOWFLAKE_PASSWORD``, so that it is not part of the command.
+Then name the account, user, database, schema, warehouse, stage and table, in that order:
+
+.. code-block:: bash
+
+   imednet export snowflake YOUR_STUDY_KEY myorg-myaccount LOADER IMEDNET_DB PUBLIC COMPUTE_WH MY_STAGE RECORDS
+
+The table is created if it does not exist. Personal data is hidden. See
+:doc:`export_destinations`.
+
+Details and Python
+------------------
 
 This guide covers the warehouse-native Snowflake export path introduced as the first
 implementation of the staged warehouse export framework.
@@ -10,7 +41,7 @@ For the DuckDB / local-analytical path see :doc:`/how-to/duckdb_integration`.
 For general architecture context see :doc:`/explanation/architecture`.
 
 Overview
---------
+~~~~~~~~
 
 The Snowflake export path uses a staged-loading and merge approach:
 
@@ -52,7 +83,7 @@ uses SQLAlchemy ``DataFrame.to_sql()`` and is appropriate for transactional SQL 
    stages only, you will need to wait for a future release.
 
 Installation
-------------
+~~~~~~~~~~~~
 
 .. code-block:: bash
 
@@ -63,7 +94,7 @@ This installs ``snowflake-connector-python`` (≥ 3.0) and ``pyarrow`` (included
 transitively).
 
 Quickstart — ``export_to_snowflake``
--------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The :func:`~imednet_sinks.warehouse.export_to_snowflake` convenience function handles
 batching, staging, and cleanup automatically:
@@ -95,7 +126,7 @@ batching, staging, and cleanup automatically:
    print(f"Loaded {rows_loaded} rows")
 
 Advanced usage — ``SnowflakeExportSink`` directly
---------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use :class:`~imednet_sinks.warehouse.SnowflakeExportSink` directly when you need
 per-batch control, custom ``batch_id`` keys, or integration with a workflow engine:
@@ -135,7 +166,7 @@ per-batch control, custom ``batch_id`` keys, or integration with a workflow engi
            print(f"  batch {i}: {rows} rows")
 
 Manifest output
----------------
+~~~~~~~~~~~~~~~
 
 Pass ``manifest_path`` to record every loaded batch in a JSON-lines file for audit
 purposes or replay:
@@ -166,7 +197,7 @@ Each entry contains:
    }
 
 Idempotency and delete semantics
---------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 When ``SnowflakeSinkConfig.idempotent`` is ``True`` (default), each batch upload runs
 ``PUT ... AUTO_COMPRESS = FALSE OVERWRITE = TRUE`` so refreshed Parquet files replace stale
@@ -194,7 +225,7 @@ CLI) on non-incremental runs to bypass staging-table merges and append directly 
 target table via ``COPY INTO ... FORCE = TRUE``.
 
 Incremental checkpoints with ``ExtractionStateLedger`` and ``AirflowStateProvider``
------------------------------------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 ``SnowflakeSinkConfig`` inherits all eight streaming checkpoint options from
 :class:`~imednet.spi.sink_base.SinkConfig` (``incremental``, ``stream_name``,
@@ -256,7 +287,7 @@ enabled by default.
        assert sf_rows >= 0
 
 Error handling and retries
---------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Every ``write_batch`` call retries up to ``SinkConfig.max_retries`` times (default 3)
 with exponential back-off (``retry_backoff * 2 ** attempt``, default base 1 s).  After
@@ -265,7 +296,7 @@ failing ``batch_id``.  Connection failures during ``__init__`` raise
 :class:`~imednet.errors.ExportConfigurationError`.
 
 Stage lifecycle and cleanup
----------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 * **Temporary staging directory** – When ``local_staging_dir`` is not set, a
   :class:`tempfile.TemporaryDirectory` is created automatically and removed when the
@@ -278,7 +309,7 @@ Stage lifecycle and cleanup
   session to purge them when they are no longer needed.
 
 CLI reference
--------------
+~~~~~~~~~~~~~
 
 .. code-block:: bash
 
@@ -305,7 +336,7 @@ With options:
        --force-reload
 
 Configuration reference
------------------------
+~~~~~~~~~~~~~~~~~~~~~~~
 
 .. autoclass:: imednet_sinks.warehouse.SnowflakeSinkConfig
    :members:
@@ -320,7 +351,7 @@ Configuration reference
    :noindex:
 
 Out of scope
-------------
+~~~~~~~~~~~~
 
 * Object-storage (S3/GCS/Azure) staging — planned for a future release.
 * Snowpark / Python connector Pandas integration — not used; Parquet staging is the
