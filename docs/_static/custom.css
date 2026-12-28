@@ -401,7 +401,6 @@ button.drawer-close-btn:hover {
     #__toc:not(:checked) ~ .page .toc-drawer,
     .role-card,
     .role-card:hover,
-    .role-card-launch-btn,
     .showcase-persona-tab,
     .mode-pill-btn,
     .explorer-run-btn,
@@ -556,32 +555,6 @@ body[data-theme="dark"] .role-card:hover {
     margin-bottom: 0.75rem;
 }
 
-.role-card-launch-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0.4rem;
-    width: 100%;
-    padding: 0.5rem 0.85rem;
-    font-size: 0.875rem;
-    font-weight: 600;
-    color: var(--color-brand-primary);
-    background-color: var(--color-background-primary);
-    border: 1px solid var(--color-brand-primary);
-    border-radius: 6px;
-    cursor: pointer;
-    text-decoration: none;
-    transition: all 0.2s ease;
-}
-
-.role-card-launch-btn:hover,
-.role-card-launch-btn:focus-visible {
-    background-color: var(--color-brand-primary);
-    color: var(--color-brand-btn-text, var(--color-brand-button-text, #ffffff));
-    outline: 2px solid var(--color-brand-primary);
-    outline-offset: 2px;
-}
-
 .role-card ul {
     margin-top: auto;
     margin-bottom: 0;
@@ -600,6 +573,49 @@ body[data-theme="dark"] .role-card:hover {
 
 .role-card ul li a:hover {
     text-decoration: underline;
+}
+
+/* Docutils resets the side padding of containers, so set it with a stronger selector */
+.role-card.docutils.container {
+    padding: 1.25rem 1.5rem;
+}
+
+.landing-hero.docutils.container {
+    padding: 1.25rem 1.5rem;
+}
+
+/* Task cards: the title link covers the whole card */
+.role-card .role-card-title > a {
+    color: inherit;
+    text-decoration: none;
+}
+
+.role-card:hover .role-card-title > a {
+    text-decoration: underline;
+}
+
+.role-card .role-card-title > a::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 8px;
+}
+
+.role-card .role-card-title > a:focus-visible {
+    outline: none;
+}
+
+.role-card .role-card-title > a:focus-visible::after {
+    outline: 2px solid var(--color-brand-primary);
+    outline-offset: 2px;
+}
+
+.role-card > p:last-child {
+    margin-bottom: 0;
+}
+
+.landing-hero-summary p + p {
+    margin-top: 0.75rem;
 }
 
 /* Interactive Pyodide Cells & Output Styles */
@@ -2350,8 +2366,7 @@ pre.mermaid > svg[width="100%"],
     .thebelab-button,
     .explorer-run-btn,
     .explorer-snippet-copy-btn,
-    .explorer-copy-btn,
-    .role-card-launch-btn {
+    .explorer-copy-btn {
         border: 2px solid currentColor;
     }
 
@@ -2575,7 +2590,6 @@ pre.mermaid > svg[width="100%"],
     .explorer-run-btn,
     .explorer-snippet-copy-btn,
     .explorer-copy-btn,
-    .role-card-launch-btn,
     .showcase-persona-tab,
     .explorer-output-tab,
     .mode-pill-btn {
@@ -2592,7 +2606,6 @@ pre.mermaid > svg[width="100%"],
     .explorer-run-btn:hover:not(:disabled),
     .explorer-snippet-copy-btn:hover:not(:disabled),
     .explorer-copy-btn:hover:not(:disabled),
-    .role-card-launch-btn:hover,
     .showcase-persona-tab.active,
     .showcase-persona-tab[aria-selected="true"],
     .explorer-output-tab.active,
@@ -2716,7 +2729,6 @@ pre.mermaid > svg[width="100%"],
     .explorer-run-btn:focus-visible,
     .explorer-snippet-copy-btn:focus-visible,
     .explorer-copy-btn:focus-visible,
-    .role-card-launch-btn:focus-visible,
     .showcase-persona-tab:focus-visible,
     .explorer-output-tab:focus-visible,
     .mode-pill-btn:focus-visible,
@@ -2833,7 +2845,7 @@ pre.mermaid > svg[width="100%"],
 
 .landing-hero {
     display: grid;
-    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
     gap: 1.25rem;
     align-items: center;
     background-color: var(--color-background-secondary);

@@ -1727,18 +1727,34 @@ def test_check_release_please_parity_detects_version_drift_and_missing_extra_fil
     assert check_release_please_parity(tmp_path, html_dir=built_html_dir, require_html=True) is True
 
 
-def test_check_diataxis_sidebar_isolation_rejects_internal_leak_and_duplicate_toctree(
+def test_check_diataxis_sidebar_isolation_keeps_maintainer_docs_under_contributing(
     tmp_path: Path,
 ) -> None:
-    """check_diataxis_sidebar_isolation fails when maintainer files leak into Reference or Explanation."""
-    docs_dir = tmp_path / "docs" / "reference"
-    docs_dir.mkdir(parents=True)
-    (tmp_path / "docs" / "index.rst").write_text(
-        "Docs\n====\n\n"
-        ".. toctree::\n   :caption: Reference:\n\n   reference/changelogs/index\n   reference/agent_rules\n",
-        encoding="utf-8",
-    )
-    (docs_dir / "contributing.rst").write_text("Contributing\n============\n", encoding="utf-8")
+    """Maintainer docs belong in the Contributing toctree, not in the index or the guides."""
+    from scripts.validate_docs import _INTERNAL_MAINTAINER_DOCS
+
+    docs = tmp_path / "docs"
+    (docs / "reference").mkdir(parents=True)
+    (docs / "guides").mkdir()
+    index, guide = docs / "index.rst", docs / "guides" / "python.rst"
+    contributing = docs / "reference" / "contributing.rst"
+    toctree = ".. toctree::\n   :hidden:\n\n"
+    good_index = f"{toctree}   reference/changelogs/index\n   reference/contributing\n"
+    index.write_text(good_index)
+    guide.write_text(f"{toctree}   /how-to/caching\n")
+    maintainer = sorted(_INTERNAL_MAINTAINER_DOCS - {"reference/contributing"})
+    contributing.write_text(toctree + "".join(f"   /{doc}\n" for doc in maintainer))
+    assert check_diataxis_sidebar_isolation(tmp_path) is False
+
+    index.write_text(good_index + "   reference/agent_rules\n")
+    assert check_diataxis_sidebar_isolation(tmp_path) is True
+    index.write_text(f"{toctree}   reference/contributing\n")
+    assert check_diataxis_sidebar_isolation(tmp_path) is True
+    index.write_text(good_index)
+    guide.write_text(f"{toctree}   /reference/live_tests\n")
+    assert check_diataxis_sidebar_isolation(tmp_path) is True
+    guide.write_text(f"{toctree}   /how-to/caching\n")
+    contributing.write_text(f"{toctree}   agent_rules\n")
     assert check_diataxis_sidebar_isolation(tmp_path) is True
 
 

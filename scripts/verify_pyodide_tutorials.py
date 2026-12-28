@@ -49,7 +49,7 @@ EXPECTED_REQUIREMENTS: tuple[str, ...] = (
     "filelock",
 )
 TUTORIAL_PAGES: tuple[str, ...] = (
-    "tutorials/quick_start.html",
+    "tutorials/python_quick_start.html",
     "tutorials/async_quick_start.html",
 )
 
@@ -532,7 +532,7 @@ def verify_tutorials_in_browser(
 
     try:
         with _single_cpu_affinity_guard(), sync_playwright() as playwright_instance:
-            # 1. Verify synchronous + mixed tutorial cells on tutorials/quick_start.html
+            # 1. Verify synchronous + mixed tutorial cells on tutorials/python_quick_start.html
             def _verify_quick_start(
                 qs_page: Any,
                 qs_wheel_responses: dict[str, int],
@@ -557,19 +557,19 @@ def verify_tutorials_in_browser(
                 initial_label = (launch_btn.text_content() or "").strip()
                 if LEGACY_BINDER_LABEL_PATTERN.search(initial_label):
                     page_errors.append(
-                        f"quick_start.html: Launch button showed Binder label: '{initial_label}'"
+                        f"python_quick_start.html: Launch button showed Binder label: '{initial_label}'"
                     )
 
                 launch_btn.click()
-                _wait_for_pyodide_ready(qs_page, timeout_ms, "quick_start.html")
+                _wait_for_pyodide_ready(qs_page, timeout_ms, "python_quick_start.html")
                 ready_label = (launch_btn.text_content() or "").strip()
                 if LEGACY_BINDER_LABEL_PATTERN.search(ready_label):
                     page_errors.append(
-                        f"quick_start.html: Ready button showed Binder label: '{ready_label}'"
+                        f"python_quick_start.html: Ready button showed Binder label: '{ready_label}'"
                     )
                 if ready_label not in ("Pyodide (WebAssembly): ready", "Pyodide Ready"):
                     page_errors.append(
-                        f"quick_start.html: Unexpected ready button text '{ready_label}'"
+                        f"python_quick_start.html: Unexpected ready button text '{ready_label}'"
                     )
 
                 post_launch_scroll_height = int(
@@ -578,7 +578,7 @@ def verify_tutorials_in_browser(
                 height_drop = pre_launch_scroll_height - post_launch_scroll_height
                 if height_drop > 150:
                     page_errors.append(
-                        f"quick_start.html: Page scrollHeight dropped by {height_drop}px "
+                        f"python_quick_start.html: Page scrollHeight dropped by {height_drop}px "
                         f"({pre_launch_scroll_height} -> {post_launch_scroll_height})"
                     )
 
@@ -613,31 +613,31 @@ def verify_tutorials_in_browser(
                 for g_item in geometry_audit:
                     if g_item["display"] != "block":
                         page_errors.append(
-                            f"quick_start.html cell {g_item['idx']}: Expected display:block, got {g_item['display']!r}"
+                            f"python_quick_start.html cell {g_item['idx']}: Expected display:block, got {g_item['display']!r}"
                         )
                     if not g_item["highlightHidden"]:
                         page_errors.append(
-                            f"quick_start.html cell {g_item['idx']}: Static .highlight remained visible"
+                            f"python_quick_start.html cell {g_item['idx']}: Static .highlight remained visible"
                         )
                     if (
                         g_item["editorWidth"] < g_item["innerWidth"] - 4
                         or g_item["editorWidth"] < 400
                     ):
                         page_errors.append(
-                            f"quick_start.html cell {g_item['idx']}: Editor collapsed to "
+                            f"python_quick_start.html cell {g_item['idx']}: Editor collapsed to "
                             f"{g_item['editorWidth']:.1f}px (innerWidth={g_item['innerWidth']:.1f}px)"
                         )
                     if not g_item["controlsBelowEditor"]:
                         page_errors.append(
-                            f"quick_start.html cell {g_item['idx']}: Controls did not stack below editor"
+                            f"python_quick_start.html cell {g_item['idx']}: Controls did not stack below editor"
                         )
                     if not g_item["hasReset"] or not g_item["hasCopy"]:
                         page_errors.append(
-                            f"quick_start.html cell {g_item['idx']}: Missing Reset or Copy toolbar button"
+                            f"python_quick_start.html cell {g_item['idx']}: Missing Reset or Copy toolbar button"
                         )
                     if g_item["flexWrap"] != "wrap":
                         page_errors.append(
-                            f"quick_start.html cell {g_item['idx']}: Expected flex-wrap:wrap on .thebelab-controls, got {g_item['flexWrap']!r}"
+                            f"python_quick_start.html cell {g_item['idx']}: Expected flex-wrap:wrap on .thebelab-controls, got {g_item['flexWrap']!r}"
                         )
 
                 cell0_pre_output_width = (
@@ -652,36 +652,36 @@ def verify_tutorials_in_browser(
                     ]
                     if not matched_statuses or matched_statuses[-1] != 200:
                         page_errors.append(
-                            f"quick_start.html: Expected HTTP 200 for wheel '{prefix}*', "
+                            f"python_quick_start.html: Expected HTTP 200 for wheel '{prefix}*', "
                             f"observed {qs_wheel_responses}"
                         )
 
                 cell_count = qs_page.locator(".thebelab-cell").count()
                 if cell_count != 3:
                     page_errors.append(
-                        f"quick_start.html: Expected 3 interactive Python cells, found {cell_count}"
+                        f"python_quick_start.html: Expected 3 interactive Python cells, found {cell_count}"
                     )
 
                 for idx in range(cell_count):
                     outcome = _run_cell_and_wait(qs_page, idx, timeout_ms)
                     if outcome["status"] != "Execution completed.":
                         page_errors.append(
-                            f"quick_start.html cell {idx}: Expected 'Execution completed.', "
+                            f"python_quick_start.html cell {idx}: Expected 'Execution completed.', "
                             f"got '{outcome['status']}' (stderr: {outcome['stderr']!r})"
                         )
                     if "Traceback (most recent call last)" in outcome["stderr"]:
                         page_errors.append(
-                            f"quick_start.html cell {idx}: Unexpected traceback in stderr:\n"
+                            f"python_quick_start.html cell {idx}: Unexpected traceback in stderr:\n"
                             f"{outcome['stderr']}"
                         )
                     if idx == 0:
                         if "http_request" not in outcome["log"]:
                             page_errors.append(
-                                f"quick_start.html cell 0: Expected http_request JSON telemetry in pre.thebe-log, got {outcome['log']!r}"
+                                f"python_quick_start.html cell 0: Expected http_request JSON telemetry in pre.thebe-log, got {outcome['log']!r}"
                             )
                         if outcome["stderr"].strip():
                             page_errors.append(
-                                f"quick_start.html cell 0: Non-error telemetry leaked into danger pre.thebe-stderr: {outcome['stderr']!r}"
+                                f"python_quick_start.html cell 0: Non-error telemetry leaked into danger pre.thebe-stderr: {outcome['stderr']!r}"
                             )
 
                 cell0_post_output = qs_page.evaluate(
@@ -706,16 +706,16 @@ def verify_tutorials_in_browser(
                 )
                 if abs(cell0_post_output["editorWidth"] - cell0_pre_output_width) > 2:
                     page_errors.append(
-                        "quick_start.html cell 0: Editor width changed after output rendered "
+                        "python_quick_start.html cell 0: Editor width changed after output rendered "
                         f"({cell0_pre_output_width:.1f}px -> {cell0_post_output['editorWidth']:.1f}px)"
                     )
                 if not cell0_post_output["outputBelowControls"]:
                     page_errors.append(
-                        "quick_start.html cell 0: Output container did not stack below controls"
+                        "python_quick_start.html cell 0: Output container did not stack below controls"
                     )
                 if not cell0_post_output["logAboveStdout"]:
                     page_errors.append(
-                        "quick_start.html cell 0: Expected neutral pre.thebe-log above pre.thebe-stdout"
+                        "python_quick_start.html cell 0: Expected neutral pre.thebe-log above pre.thebe-stdout"
                     )
 
                 if screenshot_dir is not None:
@@ -742,7 +742,7 @@ def verify_tutorials_in_browser(
                         or "PLUGINS_READY True True" not in plugin_outcome["stdout"]
                     ):
                         page_errors.append(
-                            f"quick_start.html plugin check failed: {plugin_outcome}"
+                            f"python_quick_start.html plugin check failed: {plugin_outcome}"
                         )
 
                     editor.fill(
@@ -755,18 +755,18 @@ def verify_tutorials_in_browser(
                     mixed_outcome = _run_cell_and_wait(qs_page, 2, timeout_ms)
                     if mixed_outcome["status"] != "Execution completed with errors.":
                         page_errors.append(
-                            f"quick_start.html mixed INFO+traceback status mismatch: {mixed_outcome}"
+                            f"python_quick_start.html mixed INFO+traceback status mismatch: {mixed_outcome}"
                         )
                     if "mixed_telemetry_event" not in mixed_outcome["log"]:
                         page_errors.append(
-                            f"quick_start.html mixed INFO+traceback lost neutral log: {mixed_outcome}"
+                            f"python_quick_start.html mixed INFO+traceback lost neutral log: {mixed_outcome}"
                         )
                     if (
                         "mixed_telemetry_event" in mixed_outcome["stderr"]
                         or "ValueError: mixed_failure_boom" not in mixed_outcome["stderr"]
                     ):
                         page_errors.append(
-                            f"quick_start.html mixed INFO+traceback misclassified stderr: {mixed_outcome}"
+                            f"python_quick_start.html mixed INFO+traceback misclassified stderr: {mixed_outcome}"
                         )
 
                     colors_cmp = qs_page.evaluate(
@@ -784,7 +784,7 @@ def verify_tutorials_in_browser(
                         or colors_cmp["logColor"] == colors_cmp["errColor"]
                     ):
                         page_errors.append(
-                            f"quick_start.html: Neutral pre.thebe-log color matched danger pre.thebe-stderr ({colors_cmp})"
+                            f"python_quick_start.html: Neutral pre.thebe-log color matched danger pre.thebe-stderr ({colors_cmp})"
                         )
 
                     editor.fill(
@@ -796,18 +796,18 @@ def verify_tutorials_in_browser(
                     exit_outcome = _run_cell_and_wait(qs_page, 2, timeout_ms)
                     if exit_outcome["status"] != "Execution completed with errors.":
                         page_errors.append(
-                            f"quick_start.html SystemExit(1) status mismatch: {exit_outcome}"
+                            f"python_quick_start.html SystemExit(1) status mismatch: {exit_outcome}"
                         )
                     if "BUFFERED_STDOUT" not in exit_outcome["stdout"]:
                         page_errors.append(
-                            f"quick_start.html SystemExit(1) lost buffered stdout: {exit_outcome}"
+                            f"python_quick_start.html SystemExit(1) lost buffered stdout: {exit_outcome}"
                         )
                     if (
                         "Error: missing credentials" not in exit_outcome["stderr"]
                         or "SystemExit: 1" not in exit_outcome["stderr"]
                     ):
                         page_errors.append(
-                            f"quick_start.html SystemExit(1) lost stderr/exit status: {exit_outcome}"
+                            f"python_quick_start.html SystemExit(1) lost stderr/exit status: {exit_outcome}"
                         )
 
                     # Verify Copy success and clipboard write denial fallback without unhandled rejections
@@ -832,7 +832,7 @@ def verify_tutorials_in_browser(
                     copied_payloads = qs_page.evaluate("() => window.__copiedPayloads")
                     if not copied_payloads or "sys.exit(1)" not in copied_payloads[-1]:
                         page_errors.append(
-                            f"quick_start.html Copy button did not copy active editor code: {copied_payloads}"
+                            f"python_quick_start.html Copy button did not copy active editor code: {copied_payloads}"
                         )
 
                     qs_page.evaluate(
@@ -863,19 +863,19 @@ def verify_tutorials_in_browser(
                     )
                     if reset_state["value"] != original_cell2_code:
                         page_errors.append(
-                            "quick_start.html Reset button did not restore original code"
+                            "python_quick_start.html Reset button did not restore original code"
                         )
                     if reset_state["outputHtml"] != "":
                         page_errors.append(
-                            f"quick_start.html Reset button did not clear output: {reset_state['outputHtml']!r}"
+                            f"python_quick_start.html Reset button did not clear output: {reset_state['outputHtml']!r}"
                         )
                     if reset_state["status"] != "Cell reset to original code.":
                         page_errors.append(
-                            f"quick_start.html Reset button unexpected status: {reset_state['status']!r}"
+                            f"python_quick_start.html Reset button unexpected status: {reset_state['status']!r}"
                         )
                     if reset_state["unhandled"]:
                         page_errors.append(
-                            f"quick_start.html observed unhandled promise rejections: {reset_state['unhandled']}"
+                            f"python_quick_start.html observed unhandled promise rejections: {reset_state['unhandled']}"
                         )
 
                     # Verify 320px narrow viewport wraps toolbar controls cleanly without horizontal squeeze
@@ -903,18 +903,18 @@ def verify_tutorials_in_browser(
                         or narrow_audit["editorWidth"] < 200
                     ):
                         page_errors.append(
-                            f"quick_start.html 320px viewport squeezed editor: {narrow_audit}"
+                            f"python_quick_start.html 320px viewport squeezed editor: {narrow_audit}"
                         )
                     if narrow_audit["controlsOverflow"] or narrow_audit["flexWrap"] != "wrap":
                         page_errors.append(
-                            f"quick_start.html 320px viewport overflowed .thebelab-controls: {narrow_audit}"
+                            f"python_quick_start.html 320px viewport overflowed .thebelab-controls: {narrow_audit}"
                         )
                     qs_page.set_viewport_size({"width": 1440, "height": 1100})
 
             errors.extend(
                 _run_tutorial_page_with_retry(
                     playwright_instance,
-                    url=f"http://127.0.0.1:{port}/tutorials/quick_start.html",
+                    url=f"http://127.0.0.1:{port}/tutorials/python_quick_start.html",
                     timeout_ms=timeout_ms,
                     upstream_cache=upstream_cache,
                     upstream_cache_lock=upstream_cache_lock,

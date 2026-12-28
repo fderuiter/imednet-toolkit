@@ -14,7 +14,7 @@ integration, endpoint wrappers, Data Dictionary utilities, and the base CLI comm
 Full project documentation: <https://fderuiter.github.io/imednet-toolkit/>
 
 - **Live Executable Pyodide Tutorials** *(edit and execute Python cells in WebAssembly via `Activate Interactive Runtime`)*:
-  - [Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/quick_start.html) — Synchronous `ImednetSDK` exploration
+  - [Python Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/python_quick_start.html) — Synchronous `ImednetSDK` exploration
   - [Async Quick Start](https://fderuiter.github.io/imednet-toolkit/tutorials/async_quick_start.html) — Concurrent `AsyncImednetSDK` exploration
 - **Read-Only Offline Fixture Explorer** *(instant precomputed Study, Form, Record, Variable, and Query previews without starting a Python runtime)*:
   - [Simulation Scenario Explorer](https://fderuiter.github.io/imednet-toolkit/#interactive-showcase) ([Integration Engineer Live Console](https://fderuiter.github.io/imednet-toolkit/#panel-integration), [Clinical Data Manager Form Validator](https://fderuiter.github.io/imednet-toolkit/#panel-datamanager), [Regulatory Compliance Auditor Verification](https://fderuiter.github.io/imednet-toolkit/#panel-auditor))

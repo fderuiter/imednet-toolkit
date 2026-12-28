@@ -5,6 +5,23 @@ This guide summarizes how to set up your environment, validate changes, and subm
 pull requests. Please review our `Code of Conduct <https://github.com/fderuiter/imednet-toolkit/blob/main/CODE_OF_CONDUCT.md>`__ and
 see `CONTRIBUTING.md <https://github.com/fderuiter/imednet-toolkit/blob/main/CONTRIBUTING.md>`__ for complete details.
 
+.. toctree::
+   :hidden:
+
+   /how-to/verification
+   project_standards
+   issue_management
+   triage_playbook
+   agent_rules
+   /explanation/refactoring_patterns
+   refactoring_roadmaps
+   test_skip_conditions
+   live_test_charter
+   live_test_plan
+   live_tests
+   verification_reports
+   security_exceptions
+
 Related contributor references:
 
 * :doc:`issue_management`
