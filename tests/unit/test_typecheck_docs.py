@@ -144,7 +144,7 @@ def test_typecheck_docs_uses_persistent_mypy_cache_dir(tmp_path: Path) -> None:
     custom_cache = tmp_path / "custom_mypy_cache"
     assert main(["--root-dir", str(tmp_path), "--mypy-cache-dir", str(custom_cache)]) == 0
     assert custom_cache.is_dir()
-    assert any(custom_cache.rglob("*.meta.json"))
+    assert any(custom_cache.rglob("cache*.db"))
 
     # Default cache location under <root-dir>/.mypy_cache/docs is also created and populated
     count, errors = typecheck_documentation(tmp_path)
@@ -152,4 +152,4 @@ def test_typecheck_docs_uses_persistent_mypy_cache_dir(tmp_path: Path) -> None:
     assert not errors
     default_cache = tmp_path / ".mypy_cache" / "docs"
     assert default_cache.is_dir()
-    assert any(default_cache.rglob("*.meta.json"))
+    assert any(default_cache.rglob("cache*.db"))
