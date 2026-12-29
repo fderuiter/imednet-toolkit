@@ -2400,6 +2400,49 @@ def _merge_pool_entries(
     return tuple(merged)
 
 
+def _merge_annotation_entries(
+    prior_entries: Sequence[OdmAnnotation],
+    delta_entries: Sequence[OdmAnnotation],
+) -> tuple[OdmAnnotation, ...]:
+    """Union ``OdmAnnotation`` entries and assign unique 1-based ``seq_num`` values."""
+    merged = _merge_pool_entries(prior_entries, delta_entries)
+    return tuple(
+        ann if ann.seq_num == idx else ann.model_copy(update={"seq_num": idx})
+        for idx, ann in enumerate(merged, start=1)
+    )
+
+
+def _merge_item_group_entry(
+    prior_ig: OdmItemGroupData,
+    delta_ig: OdmItemGroupData,
+) -> OdmItemGroupData:
+    """Merge a matching delta ``OdmItemGroupData`` onto *prior_ig*, preserving omitted metadata."""
+    return prior_ig.model_copy(
+        update={
+            "transaction_type": (
+                delta_ig.transaction_type
+                if delta_ig.transaction_type is not None
+                else prior_ig.transaction_type
+            ),
+            "signature_id": (
+                delta_ig.signature_id
+                if delta_ig.signature_id is not None
+                else prior_ig.signature_id
+            ),
+            "audit_record": (
+                delta_ig.audit_record
+                if delta_ig.audit_record is not None
+                else prior_ig.audit_record
+            ),
+            "signature": (
+                delta_ig.signature if delta_ig.signature is not None else prior_ig.signature
+            ),
+            "annotations": _merge_annotation_entries(prior_ig.annotations, delta_ig.annotations),
+            "items": delta_ig.items,
+        }
+    )
+
+
 def _is_excluded_item_group(
     ig: OdmItemGroupData,
     excluded_ids: set[str],
@@ -2460,10 +2503,9 @@ def _merge_item_group_lists(
     }
     for d_ig in delta_igs:
         key = (d_ig.item_group_oid, d_ig.item_group_repeat_key)
-        if d_ig.item_group_repeat_key is not None and key in idx_by_key:
-            merged[idx_by_key[key]] = d_ig
-        elif d_ig.item_group_repeat_key is None and d_ig in merged:
-            continue
+        if key in idx_by_key:
+            idx = idx_by_key[key]
+            merged[idx] = _merge_item_group_entry(merged[idx], d_ig)
         else:
             idx_by_key[key] = len(merged)
             merged.append(d_ig)
@@ -2515,7 +2557,9 @@ def _merge_form_lists(
                         "signature": (
                             d_fd.signature if d_fd.signature is not None else p_fd.signature
                         ),
-                        "annotations": _merge_pool_entries(p_fd.annotations, d_fd.annotations),
+                        "annotations": _merge_annotation_entries(
+                            p_fd.annotations, d_fd.annotations
+                        ),
                         "item_groups": new_igs,
                     }
                 )
@@ -2582,7 +2626,9 @@ def _merge_study_event_lists(
                         "signature": (
                             d_se.signature if d_se.signature is not None else p_se.signature
                         ),
-                        "annotations": _merge_pool_entries(p_se.annotations, d_se.annotations),
+                        "annotations": _merge_annotation_entries(
+                            p_se.annotations, d_se.annotations
+                        ),
                         "forms": new_forms,
                     }
                 )
@@ -2662,7 +2708,9 @@ def _merge_subject_lists(
                         "signature": (
                             d_subj.signature if d_subj.signature is not None else p_subj.signature
                         ),
-                        "annotations": _merge_pool_entries(p_subj.annotations, d_subj.annotations),
+                        "annotations": _merge_annotation_entries(
+                            p_subj.annotations, d_subj.annotations
+                        ),
                         "study_events": new_events,
                         "forms": new_forms,
                     }
@@ -2721,7 +2769,9 @@ def _merge_clinical_data(
                             p_cd.audit_records, d_cd.audit_records
                         ),
                         "signatures": _merge_pool_entries(p_cd.signatures, d_cd.signatures),
-                        "annotations": _merge_pool_entries(p_cd.annotations, d_cd.annotations),
+                        "annotations": _merge_annotation_entries(
+                            p_cd.annotations, d_cd.annotations
+                        ),
                     }
                 )
             )
@@ -2793,10 +2843,9 @@ def _merge_reference_data(
         }
         for d_ig in d_igs:
             key = (d_ig.item_group_oid, d_ig.item_group_repeat_key)
-            if d_ig.item_group_repeat_key is not None and key in idx_by_key:
-                kept[idx_by_key[key]] = d_ig
-            elif d_ig.item_group_repeat_key is None and d_ig in kept:
-                continue
+            if key in idx_by_key:
+                idx = idx_by_key[key]
+                kept[idx] = _merge_item_group_entry(kept[idx], d_ig)
             else:
                 idx_by_key[key] = len(kept)
                 kept.append(d_ig)
@@ -2815,7 +2864,9 @@ def _merge_reference_data(
                             p_ref.audit_records, d_ref.audit_records
                         ),
                         "signatures": _merge_pool_entries(p_ref.signatures, d_ref.signatures),
-                        "annotations": _merge_pool_entries(p_ref.annotations, d_ref.annotations),
+                        "annotations": _merge_annotation_entries(
+                            p_ref.annotations, d_ref.annotations
+                        ),
                     }
                 )
             )
