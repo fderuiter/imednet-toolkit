@@ -39,7 +39,22 @@ _MASKED_SENTINEL = "***MASKED***"
 _SDTM_RECORDS_SORT = "subjectKey,asc;recordId,asc"
 _ISO_YEAR_RE = re.compile(r"^\d{4}$")
 _ISO_YEAR_MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
-_PARTIAL_UNKNOWN_YEAR_RE = re.compile(r"^(\d{4})-(?:UN|UNK|-)", re.IGNORECASE)
+_PARTIAL_UNKNOWN_YEAR_RE = re.compile(
+    r"^(\d{4})-(?:"
+    r"(?:UN|UNK)(?:-(?:UN|UNK|-|0[1-9]|[12]\d|3[01]))?"
+    r"|-(?:-|0[1-9]|[12]\d|3[01])?"
+    r"|(?:0[1-9]|1[0-2])-(?:UN|UNK|-)"
+    r")$",
+    re.IGNORECASE,
+)
+_MONTH_NAME_PATTERN = (
+    r"JAN(?:UARY)?|FEB(?:RUARY)?|MAR(?:CH)?|APR(?:IL)?|MAY|JUN(?:E)?|"
+    r"JUL(?:Y)?|AUG(?:UST)?|SEP(?:TEMBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|DEC(?:EMBER)?"
+)
+_PARTIAL_DMY_YEAR_RE = re.compile(
+    rf"^(?:(?:UN|UNK)-(?:UN|UNK|{_MONTH_NAME_PATTERN})|(?:0?[1-9]|[12]\d|3[01])-(?:UN|UNK))-(\d{{4}})$",
+    re.IGNORECASE,
+)
 _MM_DD_YYYY_PATTERN = re.compile(
     r"^(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])-([0-9]{4})"
     r"(?:[ T]([0-2][0-9]):([0-5][0-9]):([0-5][0-9])(?:\.[0-9]+)?)?"
@@ -160,6 +175,9 @@ def _parse_dtc_string(val_str: str) -> tuple[str, int | None]:
     unk_match = _PARTIAL_UNKNOWN_YEAR_RE.match(val_str)
     if unk_match:
         return val_str, int(unk_match.group(1))
+    dmy_unk_match = _PARTIAL_DMY_YEAR_RE.match(val_str)
+    if dmy_unk_match:
+        return val_str, int(dmy_unk_match.group(1))
 
     return val_str, None
 
@@ -1616,6 +1634,52 @@ def coalesce_sdtm_dm_row(
     return merged
 
 
+def _normalize_sdtm_dedup_token(val: Any, *, uppercase: bool = False) -> str | None:
+    """Normalize an SDTM deduplication key component, rejecting null, boolean, NaN, or blank values."""
+    if _is_missing_sdtm_value(val) or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        text = str(val)
+    elif isinstance(val, float):
+        if math.isnan(val) or math.isinf(val):
+            return None
+        text = str(int(val)) if val.is_integer() else str(val)
+    elif isinstance(val, str):
+        text = val.strip()
+    else:
+        text = str(val).strip()
+    if not text:
+        return None
+    return text.upper() if uppercase else text
+
+
+def _build_non_dm_record_dedup_key(row: Mapping[str, Any]) -> tuple[Any, ...] | None:
+    """Build a normalized ``prefer_record_id`` deduplication key for a non-DM SDTM row."""
+    rec_id_val = _normalize_sdtm_dedup_token(_get_case_insensitive_sdtm_value(row, "RECORD_ID"))
+    if rec_id_val is None:
+        return None
+    study_val = _normalize_sdtm_dedup_token(_get_case_insensitive_sdtm_value(row, "STUDYID"))
+    domain_val = _normalize_sdtm_dedup_token(
+        _get_case_insensitive_sdtm_value(row, "DOMAIN"),
+        uppercase=True,
+    )
+    if domain_val is None:
+        rdomain_val = _normalize_sdtm_dedup_token(
+            _get_case_insensitive_sdtm_value(row, "RDOMAIN"),
+            uppercase=True,
+        )
+        if rdomain_val is not None:
+            domain_val = f"SUPP{rdomain_val}"
+    qualifier_val: str | None = None
+    if domain_val is not None:
+        qualifier_col = "QNAM" if domain_val.startswith("SUPP") else f"{domain_val}TESTCD"
+        qualifier_val = _normalize_sdtm_dedup_token(
+            _get_case_insensitive_sdtm_value(row, qualifier_col),
+            uppercase=True,
+        )
+    return ("__REC__", study_val, domain_val, rec_id_val, qualifier_val)
+
+
 def deduplicate_sdtm_rows(
     rows: Sequence[dict[str, Any]],
     *,
@@ -1668,12 +1732,8 @@ def deduplicate_sdtm_rows(
                 dedup_index[dm_key] = len(ordered_rows)
                 ordered_rows.append(norm_dm)
             continue
-        rec_id_val = (
-            _get_case_insensitive_sdtm_value(row, "RECORD_ID") if prefer_record_id else None
-        )
-        if prefer_record_id and rec_id_val is not None:
-            study_val = _get_case_insensitive_sdtm_value(row, "STUDYID")
-            rec_key: tuple[Any, ...] = ("__REC__", study_val, rec_id_val)
+        rec_key = _build_non_dm_record_dedup_key(row) if prefer_record_id else None
+        if rec_key is not None:
             if rec_key in dedup_index:
                 ordered_rows[dedup_index[rec_key]] = None
             dedup_index[rec_key] = len(ordered_rows)
