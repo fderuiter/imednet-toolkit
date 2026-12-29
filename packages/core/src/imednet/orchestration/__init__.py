@@ -48,6 +48,8 @@ Errors
 - :exc:`~imednet.errors.OrchestratorError` — base orchestration error
 - :exc:`~imednet.errors.FilterConflictError` — raised when both whitelist
   and blacklist are provided simultaneously
+- :exc:`~imednet.errors.OriginMismatchError` — raised when a target's
+  ``base_url`` disagrees with the resolved SDK origin
 """
 
 from __future__ import annotations

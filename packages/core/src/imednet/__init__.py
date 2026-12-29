@@ -17,7 +17,11 @@ if TYPE_CHECKING:
     from .core.base_client import BaseClient
     from .core.retry import DefaultRetryPolicy, RetryPolicy, RetryState
     from .errors import ApiError, ImednetError, NotFoundError, PluginLoadError
-    from .errors.orchestration import FilterConflictError, OrchestratorError
+    from .errors.orchestration import (
+        FilterConflictError,
+        OrchestratorError,
+        OriginMismatchError,
+    )
     from .orchestration import (
         AsyncMultiStudyOrchestrator,
         AsyncStudyWorkerCallable,
@@ -75,6 +79,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "OIDCVerificationConfig": ("imednet.config", "OIDCVerificationConfig"),
     "OrchestratorError": ("imednet.errors.orchestration", "OrchestratorError"),
     "OrchestratorResult": ("imednet.orchestration", "OrchestratorResult"),
+    "OriginMismatchError": ("imednet.errors.orchestration", "OriginMismatchError"),
     "PluginLoadError": ("imednet.errors", "PluginLoadError"),
     "PluginProtocol": ("imednet.plugins", "PluginProtocol"),
     "RecordsInput": ("imednet.utils.typing", "RecordsInput"),
@@ -136,6 +141,7 @@ __all__ = [
     "OIDCVerificationConfig",
     "OrchestratorError",
     "OrchestratorResult",
+    "OriginMismatchError",
     "PluginLoadError",
     "PluginProtocol",
     "RecordsInput",

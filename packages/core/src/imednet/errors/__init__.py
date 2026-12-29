@@ -21,7 +21,7 @@ from .export import (
 )
 from .hints import resolve_recovery_hint
 from .network import CircuitBreakerError, RequestError
-from .orchestration import FilterConflictError, OrchestratorError
+from .orchestration import FilterConflictError, OrchestratorError, OriginMismatchError
 from .plugin import PluginLoadError
 from .registry import get_error_class
 from .validation import (
@@ -53,6 +53,7 @@ __all__ = [
     "ImednetError",
     "NotFoundError",
     "OrchestratorError",
+    "OriginMismatchError",
     "PaginationError",
     "PathTraversalValidationError",
     "PluginLoadError",

@@ -42,19 +42,22 @@ import logging
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 from unittest.mock import NonCallableMock
 
 from imednet.core.context import (
     extract_sdk_base_url,
+    extract_sdk_profile,
     get_base_url_context,
+    get_profile_context,
     reset_base_url_context,
     set_base_url_context,
 )
 from imednet.core.context import profile_context as _profile_context
 from imednet.core.context import sdk_governance_context as _sdk_governance_context
 from imednet.core.context import study_context as _study_context
-from imednet.errors.orchestration import FilterConflictError
+from imednet.errors.orchestration import FilterConflictError, OriginMismatchError
 from imednet.orchestration.logging import StudyContextLogAdapter, make_study_logger
 from imednet.orchestration.types import (
     AsyncStudyWorkerCallable,
@@ -71,6 +74,7 @@ from imednet.utils.async_bridge import (
     run_sync_over_async,
 )
 from imednet.utils.security import validate_profile_name
+from imednet.utils.url import normalize_cache_origin
 
 if TYPE_CHECKING:
     from imednet.spi.facade import AsyncImednetFacade, ImednetFacade
@@ -280,6 +284,75 @@ def _build_orchestrator_result(
     return result
 
 
+async def _close_resolved_sdk(profile: str, resolved_sdk: AsyncImednetFacade) -> None:
+    """Close a resolver-created SDK client without masking pipeline outcomes."""
+    try:
+        if isinstance(resolved_sdk, SyncToAsyncFacadeAdapter):
+            close_fn = getattr(resolved_sdk.sync_sdk, "close", None)
+            if callable(close_fn):
+                close_fn()
+            return
+        aclose_fn = getattr(resolved_sdk, "aclose", None)
+        if callable(aclose_fn):
+            maybe_awaitable = aclose_fn()
+            if inspect.isawaitable(maybe_awaitable):
+                await maybe_awaitable
+            return
+        close_fn = getattr(resolved_sdk, "close", None)
+        if callable(close_fn):
+            close_fn()
+    except Exception as exc:
+        logger.warning(
+            "Failed to close resolver-created SDK for profile %r: %s",
+            profile,
+            repr(exc),
+            exc_info=exc,
+        )
+
+
+async def _abort_pending_tasks(
+    pending: set[asyncio.Task[Any]],
+    task_to_meta: Mapping[asyncio.Task[Any], tuple[StudyTarget, str | None]],
+    start_times: Mapping[asyncio.Task[Any], float],
+    results: dict[str, OrchestratorResult],
+    timeout_seconds: float,
+) -> None:
+    """Cancel timed-out tasks, record timeout failures, and await cancellation."""
+    logger.error(
+        "Global orchestration timeout (%.2fs) reached. Aborting pending studies.",
+        timeout_seconds,
+    )
+    for task in pending:
+        task.cancel()
+        target, resolved_base_url = task_to_meta[task]
+        duration = time.monotonic() - start_times[task]
+        results[target.result_key] = _build_orchestrator_result(
+            status="FAILED",
+            data=None,
+            error="TimeoutError: Global orchestration timeout reached.",
+            duration=duration,
+            target=target,
+            resolved_base_url=resolved_base_url,
+        )
+    await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def _close_resolved_sdks(resolved_sdks: Mapping[str, AsyncImednetFacade]) -> None:
+    """Close each unique resolver-created SDK client in *resolved_sdks*."""
+    closed_ids: set[int] = set()
+    for profile, resolved_sdk in resolved_sdks.items():
+        close_target: Any = (
+            resolved_sdk.sync_sdk
+            if isinstance(resolved_sdk, SyncToAsyncFacadeAdapter)
+            else resolved_sdk
+        )
+        target_id = id(close_target)
+        if target_id in closed_ids:
+            continue
+        closed_ids.add(target_id)
+        await _close_resolved_sdk(profile, resolved_sdk)
+
+
 class AsyncMultiStudyOrchestrator:
     """Canonical asynchronous multi-study pipeline engine.
 
@@ -296,6 +369,7 @@ class AsyncMultiStudyOrchestrator:
         *,
         sdks: Mapping[str, AsyncImednetFacade] | None = None,
         profile_resolver: Callable[[str], AsyncImednetFacade] | None = None,
+        close_resolved_sdks: bool = True,
     ) -> None:
         """Initialize the asynchronous multi-study orchestrator.
 
@@ -305,6 +379,10 @@ class AsyncMultiStudyOrchestrator:
             max_workers: Maximum number of concurrent study tasks. Defaults to 4.
             sdks: Optional mapping of ``profile -> AsyncImednetFacade``.
             profile_resolver: Optional callable resolving a profile name to an async SDK facade.
+            close_resolved_sdks: Whether to automatically close SDKs created by
+                ``profile_resolver`` at the end of each :meth:`execute_pipeline` run.
+                Defaults to ``True``. Caller-owned SDKs passed via ``sdk`` or ``sdks``
+                are never closed.
         """
         if max_workers < 1:
             raise ValueError(f"max_workers must be >= 1, got {max_workers}")
@@ -337,6 +415,7 @@ class AsyncMultiStudyOrchestrator:
         self._sdk: AsyncImednetFacade | None = single_sdk
         self._profile_sdks: dict[str, AsyncImednetFacade] | None = validated_profile_sdks
         self._profile_resolver: Callable[[str], AsyncImednetFacade] | None = profile_resolver
+        self._close_resolved_sdks = close_resolved_sdks
         self._max_workers = max_workers
 
     @property
@@ -358,7 +437,12 @@ class AsyncMultiStudyOrchestrator:
         """Maximum number of concurrent study tasks."""
         return self._max_workers
 
-    def _resolve_sdk_for_target(self, target: StudyTarget) -> AsyncImednetFacade:
+    def _resolve_sdk_for_target(
+        self,
+        target: StudyTarget,
+        *,
+        resolved_cache: dict[str, AsyncImednetFacade] | None = None,
+    ) -> AsyncImednetFacade:
         """Return the asynchronous SDK facade bound to *target*."""
         if target.profile is None:
             if self._sdk is None:
@@ -368,8 +452,13 @@ class AsyncMultiStudyOrchestrator:
             return self._sdk
         if self._profile_sdks is not None and target.profile in self._profile_sdks:
             return self._profile_sdks[target.profile]
+        if resolved_cache is not None and target.profile in resolved_cache:
+            return resolved_cache[target.profile]
         if self._profile_resolver is not None:
-            return _validate_async_sdk(self._profile_resolver(target.profile))
+            resolved = _validate_async_sdk(self._profile_resolver(target.profile))
+            if resolved_cache is not None:
+                resolved_cache[target.profile] = resolved
+            return resolved
         raise KeyError(f"Unknown profile {target.profile!r} for study {target.study_key!r}.")
 
     async def resolve_active_studies(
@@ -455,6 +544,48 @@ class AsyncMultiStudyOrchestrator:
 
         return []
 
+    def _prepare_target_execution(
+        self,
+        target: StudyTarget,
+        *,
+        resolved_cache: dict[str, AsyncImednetFacade],
+    ) -> tuple[StudyTarget, AsyncImednetFacade, Any, str | None, StudyContextLogAdapter]:
+        """Resolve SDK, validate normalized origin, and build logger for *target*."""
+        target_sdk = self._resolve_sdk_for_target(
+            target,
+            resolved_cache=resolved_cache,
+        )
+        gov_target: Any = (
+            target_sdk.sync_sdk if isinstance(target_sdk, SyncToAsyncFacadeAdapter) else target_sdk
+        )
+        sdk_base_url = extract_sdk_base_url(gov_target)
+        if (
+            target.base_url is not None
+            and sdk_base_url is not None
+            and normalize_cache_origin(target.base_url) != normalize_cache_origin(sdk_base_url)
+        ):
+            raise OriginMismatchError(
+                study_key=target.study_key,
+                profile=target.profile,
+                target_base_url=target.base_url,
+                sdk_base_url=sdk_base_url,
+            )
+        resolved_base_url = target.base_url or sdk_base_url
+        effective_profile = (
+            target.profile or extract_sdk_profile(gov_target) or get_profile_context()
+        )
+        log_base_url = (
+            resolved_base_url
+            if (target.profile is not None or target.base_url is not None)
+            else None
+        )
+        study_logger = make_study_logger(
+            target.study_key,
+            profile=effective_profile,
+            base_url=log_base_url,
+        )
+        return (target, target_sdk, gov_target, resolved_base_url, study_logger)
+
     async def execute_pipeline(
         self,
         pipeline_func: (AsyncStudyWorkerCallable[T_Output] | Callable[..., Awaitable[T_Output]]),
@@ -484,6 +615,7 @@ class AsyncMultiStudyOrchestrator:
         results: dict[str, OrchestratorResult] = {}
         start_times: dict[asyncio.Task[Any], float] = {}
         task_to_meta: dict[asyncio.Task[Any], tuple[StudyTarget, str | None]] = {}
+        resolved_profile_sdks: dict[str, AsyncImednetFacade] = {}
         limiter = AdaptiveConcurrencyLimiter(self._max_workers)
         timeout_seconds = 300.0
 
@@ -499,7 +631,9 @@ class AsyncMultiStudyOrchestrator:
                 with (
                     _sdk_governance_context(gov_target),
                     _study_context(target.study_key),
-                    _profile_context(target.profile),
+                    _profile_context(target.profile)
+                    if target.profile is not None
+                    else nullcontext(),
                 ):
                     base_token = (
                         set_base_url_context(resolved_base_url)
@@ -521,99 +655,86 @@ class AsyncMultiStudyOrchestrator:
             finally:
                 await limiter.release_async()
 
-        for target in target_studies:
-            target_sdk = self._resolve_sdk_for_target(target)
-            gov_target = (
-                target_sdk.sync_sdk
-                if isinstance(target_sdk, SyncToAsyncFacadeAdapter)
-                else target_sdk
-            )
-            resolved_base_url = target.base_url or extract_sdk_base_url(gov_target)
-            log_base_url = (
-                resolved_base_url
-                if (target.profile is not None or target.base_url is not None)
-                else None
-            )
-            study_logger = make_study_logger(
-                target.study_key,
-                profile=target.profile,
-                base_url=log_base_url,
-            )
-            task: asyncio.Task[Any] = asyncio.create_task(
-                _run_study_task(
-                    target,
-                    target_sdk,
-                    gov_target,
-                    resolved_base_url,
-                    study_logger,
-                )
-            )
-            task_to_meta[task] = (target, resolved_base_url)
-            start_times[task] = time.monotonic()
+        try:
+            prepared_targets = [
+                self._prepare_target_execution(target, resolved_cache=resolved_profile_sdks)
+                for target in target_studies
+            ]
 
-        done, pending = await asyncio.wait(
-            task_to_meta.keys(),
-            timeout=timeout_seconds,
-        )
+            for (
+                target,
+                target_sdk,
+                gov_target,
+                resolved_base_url,
+                study_logger,
+            ) in prepared_targets:
+                task: asyncio.Task[Any] = asyncio.create_task(
+                    _run_study_task(
+                        target,
+                        target_sdk,
+                        gov_target,
+                        resolved_base_url,
+                        study_logger,
+                    )
+                )
+                task_to_meta[task] = (target, resolved_base_url)
+                start_times[task] = time.monotonic()
 
-        for task in done:
-            target, resolved_base_url = task_to_meta[task]
-            result_key = target.result_key
-            duration = time.monotonic() - start_times[task]
-            limiter.record_latency(duration)
-            try:
-                data = task.result()
-                results[result_key] = _build_orchestrator_result(
-                    status="SUCCESS",
-                    data=data,
-                    error=None,
-                    duration=duration,
-                    target=target,
-                    resolved_base_url=resolved_base_url,
-                )
-                logger.info(
-                    "[%s] Pipeline completed successfully in %.2fs.",
-                    result_key,
-                    duration,
-                )
-            except Exception as exc:
-                results[result_key] = _build_orchestrator_result(
-                    status="FAILED",
-                    data=None,
-                    error=repr(exc),
-                    duration=duration,
-                    target=target,
-                    resolved_base_url=resolved_base_url,
-                )
-                logger.error(
-                    "[%s] Pipeline execution failed after %.2fs: %s",
-                    result_key,
-                    duration,
-                    repr(exc),
-                    exc_info=exc,
-                )
-
-        if pending:
-            logger.error(
-                "Global orchestration timeout (%.2fs) reached. Aborting pending studies.",
-                timeout_seconds,
+            done, pending = await asyncio.wait(
+                task_to_meta.keys(),
+                timeout=timeout_seconds,
             )
-            for task in pending:
-                task.cancel()
+
+            for task in done:
                 target, resolved_base_url = task_to_meta[task]
                 result_key = target.result_key
                 duration = time.monotonic() - start_times[task]
-                results[result_key] = _build_orchestrator_result(
-                    status="FAILED",
-                    data=None,
-                    error="TimeoutError: Global orchestration timeout reached.",
-                    duration=duration,
-                    target=target,
-                    resolved_base_url=resolved_base_url,
-                )
-            await asyncio.gather(*pending, return_exceptions=True)
+                limiter.record_latency(duration)
+                try:
+                    data = task.result()
+                    results[result_key] = _build_orchestrator_result(
+                        status="SUCCESS",
+                        data=data,
+                        error=None,
+                        duration=duration,
+                        target=target,
+                        resolved_base_url=resolved_base_url,
+                    )
+                    logger.info(
+                        "[%s] Pipeline completed successfully in %.2fs.",
+                        result_key,
+                        duration,
+                    )
+                except Exception as exc:
+                    results[result_key] = _build_orchestrator_result(
+                        status="FAILED",
+                        data=None,
+                        error=repr(exc),
+                        duration=duration,
+                        target=target,
+                        resolved_base_url=resolved_base_url,
+                    )
+                    logger.error(
+                        "[%s] Pipeline execution failed after %.2fs: %s",
+                        result_key,
+                        duration,
+                        repr(exc),
+                        exc_info=exc,
+                    )
 
-        return results
+            if pending:
+                await _abort_pending_tasks(
+                    pending,
+                    task_to_meta,
+                    start_times,
+                    results,
+                    timeout_seconds,
+                )
+
+            return results
+        finally:
+            if self._close_resolved_sdks and resolved_profile_sdks:
+                await _close_resolved_sdks(resolved_profile_sdks)
 
 
 class MultiStudyOrchestrator:
@@ -632,6 +753,7 @@ class MultiStudyOrchestrator:
         *,
         sdks: Mapping[str, ImednetFacade] | None = None,
         profile_resolver: Callable[[str], ImednetFacade] | None = None,
+        close_resolved_sdks: bool = True,
     ) -> None:
         """Initialize the multi-study orchestrator.
 
@@ -641,6 +763,10 @@ class MultiStudyOrchestrator:
             max_workers: Maximum number of concurrent worker threads. Defaults to 4.
             sdks: Optional mapping of ``profile -> ImednetFacade``.
             profile_resolver: Optional callable resolving a profile name to a sync SDK facade.
+            close_resolved_sdks: Whether to automatically close SDKs created by
+                ``profile_resolver`` at the end of each :meth:`execute_pipeline` run.
+                Defaults to ``True``. Caller-owned SDKs passed via ``sdk`` or ``sdks``
+                are never closed.
 
         Raises:
             ValueError: If ``max_workers < 1`` or SDK configuration is invalid.
@@ -701,6 +827,7 @@ class MultiStudyOrchestrator:
             max_workers=max_workers,
             sdks=adapted_sdks,
             profile_resolver=adapted_resolver,
+            close_resolved_sdks=close_resolved_sdks,
         )
 
     @property
