@@ -5358,3 +5358,73 @@ def test_validate_odm_xml_rejects_unknown_typed_item_data_tag() -> None:
     errors = validate_odm_xml(bad_xml)
     assert errors
     assert any("ItemDataBogus" in err for err in errors)
+
+
+def test_dataset_json_date_coercion_strict_truncation_flag() -> None:
+    """_normalize_dataset_json_date and _try_coerce_dataset_json_cell respect allow_datetime_truncation."""
+    from datetime import UTC, date, datetime
+
+    from imednet.datadict.cdisc_builders import (
+        _normalize_dataset_json_date,
+        _try_coerce_dataset_json_cell,
+    )
+
+    dt_obj = datetime(2026, 1, 15, 14, 30, 0, tzinfo=UTC)
+    iso_dt_str = "2026-01-15T14:30:00Z"
+    iso_space_dt_str = "2026-01-15 14:30:00"
+    mdy_dt_str = "01/15/2026 14:30:00"
+    dmy_dt_str = "15-01-2026 14:30:00"
+
+    # Default (allow_datetime_truncation=True) preserves existing single-batch truncation
+    assert _normalize_dataset_json_date(dt_obj) == "2026-01-15"
+    assert _normalize_dataset_json_date(iso_dt_str) == "2026-01-15"
+    assert _normalize_dataset_json_date(iso_space_dt_str) == "2026-01-15"
+    assert _normalize_dataset_json_date(mdy_dt_str) == "2026-01-15"
+    assert _normalize_dataset_json_date(dmy_dt_str, date_order="DMY") == "2026-01-15"
+    assert _try_coerce_dataset_json_cell(iso_dt_str, "date") == ("2026-01-15", True)
+
+    # Strict mode (allow_datetime_truncation=False) rejects datetime values while keeping pure dates
+    assert _normalize_dataset_json_date(dt_obj, allow_datetime_truncation=False) is None
+    assert _normalize_dataset_json_date(iso_dt_str, allow_datetime_truncation=False) is None
+    assert _normalize_dataset_json_date(iso_space_dt_str, allow_datetime_truncation=False) is None
+    assert _normalize_dataset_json_date(mdy_dt_str, allow_datetime_truncation=False) is None
+    assert (
+        _normalize_dataset_json_date(dmy_dt_str, date_order="DMY", allow_datetime_truncation=False)
+        is None
+    )
+    assert _try_coerce_dataset_json_cell(dt_obj, "date", allow_datetime_truncation=False) == (
+        None,
+        False,
+    )
+    assert _try_coerce_dataset_json_cell(iso_dt_str, "date", allow_datetime_truncation=False) == (
+        None,
+        False,
+    )
+    assert _try_coerce_dataset_json_cell(mdy_dt_str, "date", allow_datetime_truncation=False) == (
+        None,
+        False,
+    )
+
+    # Pure dates still succeed in strict mode
+    assert _normalize_dataset_json_date(date(2026, 1, 15), allow_datetime_truncation=False) == (
+        "2026-01-15"
+    )
+    assert _normalize_dataset_json_date("2026-01-15", allow_datetime_truncation=False) == (
+        "2026-01-15"
+    )
+    assert _normalize_dataset_json_date("01/15/2026", allow_datetime_truncation=False) == (
+        "2026-01-15"
+    )
+    assert (
+        _normalize_dataset_json_date(
+            "15-01-2026", date_order="DMY", allow_datetime_truncation=False
+        )
+        == "2026-01-15"
+    )
+    assert _try_coerce_dataset_json_cell("2026-01-15", "date", allow_datetime_truncation=False) == (
+        "2026-01-15",
+        True,
+    )
+    assert _try_coerce_dataset_json_cell(
+        iso_dt_str, "datetime", allow_datetime_truncation=False
+    ) == ("2026-01-15T14:30:00Z", True)

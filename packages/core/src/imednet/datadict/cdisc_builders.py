@@ -2979,10 +2979,13 @@ def _normalize_dataset_json_date(
     val: Any,
     *,
     date_order: Literal["MDY", "DMY"] = "MDY",
+    allow_datetime_truncation: bool = True,
 ) -> str | None:
     if isinstance(val, bool):
         return None
     if isinstance(val, datetime):
+        if not allow_datetime_truncation:
+            return None
         dt_utc = val.astimezone(UTC) if val.tzinfo is not None else val
         return dt_utc.date().isoformat()
     if isinstance(val, date):
@@ -3008,6 +3011,8 @@ def _normalize_dataset_json_date(
             return None
     m_mdy_dt = _MDY_OR_YMD_DT_RE.fullmatch(s)
     if m_mdy_dt:
+        if not allow_datetime_truncation:
+            return None
         first_s, second_s, yr_s, _, _ = m_mdy_dt.groups()
         mo_s, day_s = (second_s, first_s) if date_order == "DMY" else (first_s, second_s)
         try:
@@ -3016,6 +3021,8 @@ def _normalize_dataset_json_date(
             return None
     m_iso_dt = _ISO_DT_CANDIDATE_RE.fullmatch(s)
     if m_iso_dt:
+        if not allow_datetime_truncation:
+            return None
         try:
             return date.fromisoformat(m_iso_dt.group(1)).isoformat()
         except ValueError:
@@ -3064,6 +3071,7 @@ def _try_coerce_dataset_json_cell(
     target_type: DatasetJsonItemType,
     *,
     date_order: Literal["MDY", "DMY"] = "MDY",
+    allow_datetime_truncation: bool = True,
 ) -> tuple[DatasetJsonScalar, bool]:
     """Attempt to coerce *val* to *target_type*, returning ``(coerced_value, succeeded)``."""
     if val is None:
@@ -3169,7 +3177,11 @@ def _try_coerce_dataset_json_cell(
         return None, False
 
     if target_type == "date":
-        norm_d = _normalize_dataset_json_date(val, date_order=date_order)
+        norm_d = _normalize_dataset_json_date(
+            val,
+            date_order=date_order,
+            allow_datetime_truncation=allow_datetime_truncation,
+        )
         return (norm_d, True) if norm_d is not None else (None, False)
 
     if target_type == "datetime":
