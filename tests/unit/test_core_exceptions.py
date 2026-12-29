@@ -61,9 +61,11 @@ def test_origin_mismatch_error_exports_and_attributes() -> None:
     assert err.profile == "sponsor_a"
     assert err.target_base_url == "https://wrong.example.com"
     assert err.sdk_base_url == "https://a.imednetapi.com"
-    assert "sponsor_a:STUDY-001" in str(err)
-    assert "https://wrong.example.com" in str(err)
-    assert "https://a.imednetapi.com" in str(err)
+    assert str(err) == (
+        "Origin mismatch for study target 'sponsor_a:STUDY-001': "
+        "target base_url 'https://wrong.example.com' does not match resolved SDK "
+        "base_url 'https://a.imednetapi.com'."
+    )
 
     unprofiled_err = errors.OriginMismatchError(
         study_key="STUDY-002",
@@ -71,4 +73,8 @@ def test_origin_mismatch_error_exports_and_attributes() -> None:
         sdk_base_url="https://a.imednetapi.com",
     )
     assert unprofiled_err.profile is None
-    assert "'STUDY-002'" in str(unprofiled_err)
+    assert str(unprofiled_err) == (
+        "Origin mismatch for study target 'STUDY-002': "
+        "target base_url 'https://wrong.example.com' does not match resolved SDK "
+        "base_url 'https://a.imednetapi.com'."
+    )
