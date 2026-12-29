@@ -274,7 +274,10 @@ without mutating ``os.environ``. Ambient ``.env`` credentials and
 supplies credentials. Other scripts can call ``dotenv.load_dotenv()`` or
 :func:`imednet.config.dotenv_fallback_context` to mimic this behaviour.
 
-Alternatively, run the interactive setup wizard to configure your ``.env`` file:
+Alternatively, run the interactive setup wizard to store live credentials in the
+persistent :class:`~imednet.auth.CredentialStore` via ``imednet auth login``
+(with ``.env`` ``0600`` fallback), optionally create an active named profile via
+``imednet profile add``, or configure offline simulation mode:
 
 .. code-block:: bash
 

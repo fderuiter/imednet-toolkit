@@ -37,7 +37,7 @@ We recommend using our interactive setup wizard to configure your environment, c
 
    bash scripts/wizards/setup-imednet-env.sh
 
-The wizard configures UTF-8 encoding (preventing Windows console errors), validates your ``uv`` installation, synchronizes all 5 packages in editable mode (``uv sync --locked --all-packages --all-extras``), and configures ``.env`` with EDC credentials and safety flags.
+The wizard configures UTF-8 encoding (preventing Windows console errors), validates your ``uv`` installation, synchronizes all 5 packages in editable mode (``uv sync --locked --all-packages --all-extras``), stores live EDC credentials in the persistent credential store via ``imednet auth login`` (with a ``0600`` ``.env`` fallback), optionally creates a named profile via ``imednet profile add``, and configures safety flags.
 
 For manual setup:
 
