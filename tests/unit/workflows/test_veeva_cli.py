@@ -263,7 +263,7 @@ def test_setup_asks_for_what_is_missing(
     monkeypatch.setattr(veeva_cli.VeevaConnector, "suggest_status_map", _no_suggestions)
     questions = answer(
         monkeypatch, "y", SIMULATED_DNS, str(SIMULATED_VAULT_ID), "Nope", "Simulated Study",
-        "Wrong", "enrolled",
+        "Wrong", "enrolled", "",
     )  # fmt: skip
 
     code, out, err = run("setup", "--config", mapping, "--no-visits")
@@ -331,3 +331,214 @@ def test_vault_errors_do_not_leak_the_token(
     assert code == 1
     assert "Bad token" in err
     assert "abc123" not in out + err
+
+
+# --- inspect and map -------------------------------------------------------------------------
+
+
+def test_inspect_shows_objects_fields_and_matches(run: Run, tmp_path: Path) -> None:
+    code, out, _ = run("inspect")
+    assert code == 0
+    assert "Written to" in out
+    assert "This Vault has 8 objects" in out
+    assert "milestone__v" in run("inspect", "--all")[1]
+
+    code, out, _ = run("inspect", "--object", "Subject")
+    assert code == 0
+    assert "enrollment_start_date" in out
+    assert "Choices: Pre Screening" in out
+    assert "visit_date__v" not in out
+
+    out = run("inspect", "--search", "withdrawn")[1]
+    assert "subject_status__clin" in out
+    assert "enrolled_date__v" not in out
+    assert "No field matches" in run("inspect", "--search", "zzz")[1]
+
+
+def test_inspect_json_and_csv(run: Run, tmp_path: Path) -> None:
+    objects = json.loads(run("inspect", "--format", "json")[1])
+    assert (objects["resource"], objects["count"]) == ("veeva_objects", 6)
+    assert objects["items"][0]["access"] == ["read", "edit", "create"]
+    assert json.loads(run("inspect", "--all", "--format", "json")[1])["count"] == 8
+
+    code, out, err = run("inspect", "--all", "--output", "fields.csv")
+    assert code == 0, err
+    assert out == ""
+    assert "Saved" in err
+    lines = (tmp_path / "fields.csv").read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("object,objectLabel,field")
+    assert any("enrolled__v = Enrolled" in line for line in lines)
+
+    out = run("inspect", "--search", "zzz", "--output", "none.csv", "--format", "json")[1]
+    assert json.loads(out)["items"] == []
+
+
+def test_inspect_explains_unknown_objects_and_flags(run: Run) -> None:
+    code, _, err = run("inspect", "--object", "subject__clinn")
+    assert code == 1
+    assert "Did you mean: subject__clin" in err
+    code, _, err = run("inspect", "--vault-dns", SIMULATED_DNS)
+    assert code == 1
+    assert "together" in err
+
+
+def test_inspect_a_vault_before_setup(run: Run, real_vault: SimulatedVault, mapping: str) -> None:
+    flags = ("--vault-dns", SIMULATED_DNS, "--vault-id", str(SIMULATED_VAULT_ID))
+    code, out, err = run("inspect", *flags, "--format", "json", "--object", "subject__clin")
+    assert code == 0, err
+    assert all(row["mappedFrom"] is None for row in json.loads(out)["items"])
+
+    out = run("inspect", *flags, "--config", mapping, "--search", "enrolled date")[1]
+    assert "enrollment_start_date" in out
+    config = load_config(Path(mapping))
+    config.vault_id = 1
+    save_config(config, Path(mapping))
+    out = run("inspect", *flags, "--config", mapping, "--search", "enrolled date")[1]
+    assert "enrollment_start_date" not in out
+    assert real_vault.writes == []
+
+
+def test_inspect_reports_what_it_cannot_read(
+    run: Run, real_vault: SimulatedVault, mapping: str
+) -> None:
+    del real_vault.schema["visit_def__v"]
+    code, _, err = run("inspect", "--config", mapping)
+    assert code == 0
+    assert "Not available: visit_def__v" in err
+
+
+def test_map_reviews_and_changes_in_simulation(run: Run) -> None:
+    code, out, _ = run("map")
+    assert code == 0
+    assert "Suggested: Subject OID (subject_oid__c), same label." in out
+    assert "Sites matched: 1 of 1" in out
+    assert "--edit" in out
+    assert "North Site" not in out
+    assert "North Site" in run("map", "--all")[1]
+
+    change = ("--set", "subjects.subject_oid__c=subject_oid")
+    assert "not saved" in run("map", *change)[2]
+    code, out, _ = run("map", *change, "--format", "json")
+    assert code == 0
+    items = {(i["section"], i["key"]): i for i in json.loads(out)["items"]}
+    assert items["subjects", "subject_oid"]["vault"] == "subject_oid__c"
+    assert items["visits", "end_date"]["suggestion"] == "visit_end_date__c"
+
+
+def test_map_flags_save_only_valid_changes(
+    run: Run, real_vault: SimulatedVault, mapping: str
+) -> None:
+    before = Path(mapping).read_text(encoding="utf-8")
+    code, _, err = run(
+        "map", "--config", mapping, "--remove", "status.Withdrawn", "--set", "site.102=Nowhere"
+    )
+    assert code == 1
+    assert "no 'Nowhere'" in err
+    assert Path(mapping).read_text(encoding="utf-8") == before
+
+    code, _, err = run(
+        "map", "--config", mapping, "--remove", "status.Withdrawn",
+        "--set", "status.Closed=complete", "--constant", "subjects.screened_date__v=2026-01-01",
+    )  # fmt: skip
+    assert code == 0, err
+    assert "Saved" in err
+    config = load_config(Path(mapping))
+    assert config.status_map["Closed"] == "complete__v"
+    assert "Withdrawn" not in config.status_map
+    assert config.subjects.constants == {"screened_date__v": "2026-01-01"}
+    assert real_vault.writes == []
+
+
+def test_map_edit_asks_and_saves_after_confirming(
+    run: Run, real_vault: SimulatedVault, mapping: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "needs a terminal" in run("map", "--edit", "--config", mapping)[2]
+    answer(monkeypatch, "1", "", "n")
+    assert "Nothing was saved" in run("map", "--edit", "--config", mapping)[2]
+    assert "subject_oid__c" not in load_config(Path(mapping)).subjects.fields
+
+    questions = answer(monkeypatch, "99", "1", "visit end date", "y")
+    code, out, err = run("map", "--edit", "--config", mapping)
+    assert code == 0, out + err
+    assert "no '99' that fits" in err
+    assert questions[-1].startswith("Save the changes")
+    config = load_config(Path(mapping))
+    assert config.subjects.fields["subject_oid__c"] == "subject_oid"
+    assert config.visits is not None
+    assert config.visits.fields["visit_end_date__c"] == "end_date"
+
+    assert "Everything is matched" in run("map", "--edit", "--config", mapping)[1]
+
+
+def test_map_edit_can_clear_and_shows_long_lists(
+    run: Run, real_vault: SimulatedVault, mapping: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(Path(mapping))
+    config.status_map = {"Enrolled": "gone__v"}
+    save_config(config, Path(mapping))
+    for number in range(20):
+        real_vault.add("site__v", name__v=f"Extra {number}", study__v="0ST000000000001")
+    rows = real_vault.records["site__v"]
+    next(row for row in rows.values() if row["name__v"] == "North Site")["name__v"] = "Site 9"
+    # Subject OID, end date, status, then the Site.
+    answer(monkeypatch, "", "", "-", "Extra 3", "y")
+
+    code, out, err = run("map", "--edit", "--config", mapping)
+
+    assert code == 0, err
+    assert "Now: gone__v" in out
+    assert "more. Type a name" in out
+    assert "(left alone)" in out
+    config = load_config(Path(mapping))
+    assert config.status_map == {"Enrolled": ""}
+    assert rows[config.site_map["102"]]["name__v"] == "Extra 3"
+    assert run("sync", "--config", mapping)[0] == 0
+
+
+def test_setup_finds_older_object_names_and_clear_replacements(
+    run: Run, real_vault: SimulatedVault, mapping: str
+) -> None:
+    schema = real_vault.schema
+    schema["subject__v"] = schema.pop("subject__clin")
+    real_vault.records["subject__v"] = {}
+    for reference in schema["visit__v"]["relationships"]:
+        if reference["object"]["name"] == "subject__clin":
+            reference["object"]["name"] = "subject__v"
+    enrolled = next(f for f in schema["subject__v"]["fields"] if f["name"] == "enrolled_date__v")
+    enrolled.update(name="enrollment__c", label="Enrollment Date")
+
+    flags = (*FLAGS, "--vault-study", "Simulated Study", "--config", mapping, "--replace")
+    code, out, err = run("setup", *flags)
+    assert code == 0, out + err
+    assert "Using enrollment__c instead of enrolled_date__v" in err
+    assert "more to look at" in err
+    config = load_config(Path(mapping))
+    assert config.subjects.object_name == "subject__v"
+    assert config.subjects.fields["enrollment__c"] == "enrollment_start_date"
+
+    del schema["visit__v"]
+    assert "Visits are left out" in run("setup", *flags)[2]
+    assert load_config(Path(mapping)).visits is None
+    schema["custom__c"] = schema.pop("subject__v")
+    code, _, err = run("setup", *flags)
+    assert code == 1
+    assert "--subject-object" in err
+    real_vault.records["custom__c"] = {}
+    code, _, err = run("setup", *flags, "--subject-object", "custom__c", "--visit-object", "Site")
+    assert code == 1
+    assert "no single object called 'Site'" in err
+    assert run("setup", *flags, "--subject-object", "custom__c")[0] == 0
+
+
+def test_setup_works_without_permission_to_list_objects(
+    run: Run, real_vault: SimulatedVault, monkeypatch: pytest.MonkeyPatch, mapping: str
+) -> None:
+    def refuse(_self: Any) -> Any:
+        raise VeevaApiError("INSUFFICIENT_ACCESS", "No access.")
+
+    monkeypatch.setattr(veeva_cli.VeevaClient, "objects", refuse, raising=False)
+    monkeypatch.setattr("imednet_workflows.veeva.client.VeevaClient.objects", refuse)
+    flags = (*FLAGS, "--vault-study", "Simulated Study", "--config", mapping, "--replace")
+    code, _, err = run("setup", *flags)
+    assert code == 0
+    assert "Could not list this Vault's objects: No access." in err

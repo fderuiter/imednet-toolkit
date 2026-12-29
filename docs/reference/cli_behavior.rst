@@ -113,6 +113,8 @@ previews by default and writes only with ``--apply``. It is experimental and nee
 
 .. code-block:: bash
 
+   imednet veeva inspect DEMO-STUDY --simulation
+   imednet veeva map DEMO-STUDY --simulation
    imednet veeva sync DEMO-STUDY --simulation
    imednet veeva dashboard DEMO-STUDY --simulation --open
    imednet veeva export DEMO-STUDY --simulation --output-dir vault-data

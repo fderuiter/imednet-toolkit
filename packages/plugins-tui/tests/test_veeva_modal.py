@@ -7,13 +7,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from textual.widgets import Button, DataTable, Input, Static
+from textual.widgets import Button, DataTable, Input, OptionList, Static
 
 from imednet import AsyncImednetSDK, ImednetSDK
 from imednet.errors import ImednetError
 from imednet.spi.utils import SensitivityRegistry
 from imednet_tui import veeva_modal
 from imednet_tui.app import DashboardScreen, ImednetTuiApp
+from imednet_tui.veeva_mapping_modal import VeevaMappingModal
 from imednet_tui.veeva_modal import VeevaSyncModal
 from imednet_workflows import veeva
 from imednet_workflows.veeva import connector as connector_module
@@ -182,6 +183,162 @@ async def test_masks_study_configured_phi(settle_pilot: Settle) -> None:
         assert rows(app)[1][3] == "***MASKED***"  # type: ignore[arg-type]
         assert "enrolled__v" not in text(app, "veeva-detail-text")  # type: ignore[arg-type]
         assert "hidden" in modal._safe_reason("Status 'Active' has no mapping.")
+
+
+# --- mapping screen --------------------------------------------------------------------------
+
+
+async def open_mapping(pilot: Any, settle_pilot: Settle) -> None:
+    await settle_pilot(pilot)
+    await pilot.press("v")
+    await settle_pilot(pilot)
+    await pilot.press("m")
+    await settle_pilot(pilot)
+    assert isinstance(pilot.app.screen, VeevaMappingModal)
+
+
+async def test_mapping_can_be_changed_and_the_preview_follows(settle_pilot: Settle) -> None:
+    app = make_app()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await open_mapping(pilot, settle_pilot)
+        assert "Review: 2" in text(app, "mapping-status")
+        assert rows(app)[0] == ["Review", "Subject", "Subject OID", ""]
+        assert "Suggested: Subject OID. Same label." in text(app, "mapping-detail-text")
+
+        await pilot.press("enter", "escape")
+        assert app.screen.query_one("#mapping-detail").display
+        await pilot.press("enter", "f", "enter")
+        await settle_pilot(pilot)
+        assert "Review: 1" in text(app, "mapping-status")
+        assert "not saved" in text(app, "mapping-status")
+        assert ["OK", "Subject", "Subject OID", "Subject OID"] in rows(app)
+
+        await pilot.press("enter", "end", "enter")
+        await settle_pilot(pilot)
+        assert "Review: 1" in text(app, "mapping-status")
+        await pilot.press("escape")
+        await settle_pilot(pilot)
+        assert isinstance(app.screen, VeevaSyncModal)
+        assert text(app, "veeva-status").startswith("Simulation")
+        await pilot.click("#veeva-mapping")
+        await settle_pilot(pilot)
+        await pilot.click("#mapping-close")
+        assert isinstance(app.screen, VeevaSyncModal)
+
+
+async def test_vault_fields_can_be_browsed_and_filtered(settle_pilot: Settle) -> None:
+    app = make_app(high_contrast=True)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await open_mapping(pilot, settle_pilot)
+        assert app.screen.has_class("high-contrast")
+        await pilot.press("slash", "f")
+        await settle_pilot(pilot)
+        total = len(rows(app))
+        assert total > 20
+        await pilot.press("slash", *"withdrawn", "enter")
+        assert len(rows(app)) == 1
+        assert "enrolled__v: Enrolled" in text(app, "mapping-detail-text")
+        await pilot.press("enter")
+        assert not app.screen.query_one("#mapping-choices").has_class("visible")
+        await pilot.press("slash", "z", "enter")
+        assert "No Vault field matches." in text(app, "mapping-detail-text")
+        await pilot.press("escape")
+        assert rows(app)[0][0] == "Review"
+        await pilot.press("f")
+        assert rows(app) == []
+
+
+async def test_a_broken_mapping_can_be_fixed_here(
+    settle_pilot: Settle, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with ImednetSDK(simulation_mode=True) as sdk:
+        vault = SimulatedVault.for_source(veeva.fetch_source(sdk, "DEMO-STUDY"))
+    for field in vault.schema["subject__clin"]["fields"]:
+        if field["name"] == "subject_oid__c":
+            field.update(name="code__c", label="Code", required=True, help_content="A code.")
+    config = simulated_config("DEMO-STUDY")
+    config.subjects.fields["gone__c"] = "enrollment_start_date"
+    path = tmp_path / "map.json"
+    veeva.save_config(config, path)
+    monkeypatch.setenv("IMEDNET_VEEVA_ACCESS_TOKEN", "token")
+    monkeypatch.setattr(session_module, "is_simulation_mode_active", lambda _sdk: False)
+    monkeypatch.setattr(session_module, "resolve_config_path", lambda *_a, **_k: path)
+    monkeypatch.setattr(session_module, "VeevaClient", lambda *_a, **_k: vault.client())
+    app = make_app()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle_pilot(pilot)
+        await pilot.press("v")
+        await settle_pilot(pilot)
+        assert "Press m to fix the mapping." in text(app, "veeva-status")
+        await pilot.press("m")
+        await settle_pilot(pilot)
+        table = app.screen.query_one(DataTable)
+        states = {row[2]: index for index, row in enumerate(rows(app)) if row[0] != "OK"}
+        table.move_cursor(row=states["Code"])
+        await pilot.pause()
+        assert "--constant subjects.code__c=VALUE" in text(app, "mapping-detail-text")
+        await pilot.press("enter")
+        assert not app.screen.query_one("#mapping-choices").has_class("visible")
+        table.move_cursor(row=states["Enrollment start date"])
+        await pilot.press("enter", "end", "enter")
+        await settle_pilot(pilot)
+        assert "Saved." in text(app, "mapping-status")
+        assert "gone__c" not in veeva.load_config(path).subjects.fields
+        await pilot.press("escape")
+        await settle_pilot(pilot)
+        assert "Link existing: 1" in text(app, "veeva-status")
+    assert vault.writes == []
+
+
+async def test_mapping_errors_are_shown(
+    settle_pilot: Settle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise ImednetError("Vault is down.")
+
+    app = make_app()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await open_mapping(pilot, settle_pilot)
+        with monkeypatch.context() as patch:
+            patch.setattr(veeva.MappingEditor, "choose", fail)
+            await pilot.press("enter", "enter")
+            await settle_pilot(pilot)
+            assert "Not saved: Vault is down." in text(app, "mapping-status")
+        with monkeypatch.context() as patch:
+            patch.setattr("imednet_workflows.veeva.discovery.inspect_vault", fail)
+            await pilot.press("f")
+            await settle_pilot(pilot)
+            assert "Could not read the fields" in text(app, "mapping-detail-text")
+            await pilot.press("f", "escape")
+        with monkeypatch.context() as patch:
+            patch.setattr(veeva.MappingEditor, "review", fail)
+            await pilot.press("m")
+            await settle_pilot(pilot)
+            assert "Could not read the setup" in text(app, "mapping-status")
+            await pilot.press("enter")
+
+
+async def test_mapping_masks_study_configured_phi(settle_pilot: Settle) -> None:
+    registry = SensitivityRegistry()
+    registry.add_sensitive_key("site_name")
+    registry.add_sensitive_key("subject_status")
+    app = make_app()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle_pilot(pilot)
+        app.push_screen(VeevaSyncModal(app.sdk, "DEMO-STUDY", registry=registry))
+        await settle_pilot(pilot)
+        await pilot.press("m")
+        await settle_pilot(pilot)
+        shown = {(row[1], row[2]) for row in rows(app)}
+        assert ("Site", "***MASKED***") in shown
+        assert ("Interval", "Baseline") in shown
+        table = app.screen.query_one(DataTable)
+        table.move_cursor(row=[row[1] for row in rows(app)].index("Status"))
+        await pilot.press("enter")
+        choices = app.screen.query_one(OptionList)
+        labels = [str(choices.get_option_at_index(n).prompt) for n in range(choices.option_count)]
+        assert labels[-1] == "Leave the Vault status alone"
+        assert all(label.startswith("***MASKED***") for label in labels[:-1])
 
 
 async def test_missing_plugin_and_missing_study(

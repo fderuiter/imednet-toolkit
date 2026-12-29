@@ -36,6 +36,10 @@ Scope at a glance
    * - Visit Definitions
      - Link only
      - Must already exist in Vault. Never created or changed.
+   * - Vault setup
+     - Read only
+     - Objects, fields, object types, picklists and your permissions are shown and used to
+       suggest matches. The connector never changes how a Vault is configured.
    * - Dashboard
      - Yes
      - Compares both systems for one Study. Read-only.
@@ -44,7 +48,7 @@ Scope at a glance
      - Reads 14 kinds of Vault record for one Study. Read-only.
    * - Terminal UI
      - Yes
-     - Preview and sync. Setup, dashboard and export are CLI only.
+     - Preview, sync, and match iMednet to Vault. Setup, dashboard and export are CLI only.
    * - Vault to iMednet
      - No
      - iMednet is the source of truth and is never changed.
@@ -181,10 +185,16 @@ For your Vault administrator. All calls use HTTPS and send the client ID
      - Used for
    * - ``POST /auth``, ``DELETE /session``
      - Signing in and out. Not used with an access token.
+   * - ``GET /metadata/vobjects``
+     - Listing the Vault's objects.
    * - ``GET /metadata/vobjects/{object}``
      - Reading field definitions.
+   * - ``GET /configuration/Objecttype``
+     - Reading object types and the fields each one uses. Skipped if the user may not.
+   * - ``GET /objects/users/me/permissions``
+     - Showing what the user may do with an object. Used by ``inspect`` only.
    * - ``GET /objects/picklists/{name}``
-     - Reading the Subject statuses.
+     - Reading the choices of picklist fields, such as the Subject status.
    * - ``POST /query``
      - Reading records with VQL.
    * - ``POST /vobjects/{object}?idParam=edc_id__v``

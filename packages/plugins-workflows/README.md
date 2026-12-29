@@ -70,13 +70,16 @@ imednet subject-data <STUDY_KEY> --subject-key <SUBJECT_KEY>
 ## Veeva Vault (experimental)
 
 Send Subjects and Visits to Veeva Vault Clinical Operations, compare both systems in an HTML
-dashboard, and export Vault records as CSV for BI tools. `sync` previews by default and writes
+dashboard, and export Vault records as CSV for BI tools. `inspect` shows how a Vault is set up,
+and `map` suggests how to match it to your Study. `sync` previews by default and writes
 only with `--apply`.
 
 ```bash
 imednet veeva sync DEMO-STUDY --simulation
 imednet veeva dashboard DEMO-STUDY --simulation --open
 imednet veeva setup <STUDY_KEY>
+imednet veeva inspect <STUDY_KEY>
+imednet veeva map <STUDY_KEY> --edit
 imednet veeva sync <STUDY_KEY> --apply
 ```
 

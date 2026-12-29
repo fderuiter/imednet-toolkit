@@ -17,6 +17,14 @@ imednet\_workflows.veeva.cli module
    :members:
    :show-inheritance:
 
+imednet\_workflows.veeva.cli\_mapping module
+--------------------------------------------
+
+.. automodule:: imednet_workflows.veeva.cli_mapping
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet\_workflows.veeva.client module
 --------------------------------------
 
@@ -49,10 +57,26 @@ imednet\_workflows.veeva.dashboard module
    :members:
    :show-inheritance:
 
+imednet\_workflows.veeva.discovery module
+-----------------------------------------
+
+.. automodule:: imednet_workflows.veeva.discovery
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
 imednet\_workflows.veeva.export module
 --------------------------------------
 
 .. automodule:: imednet_workflows.veeva.export
+   :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
+   :members:
+   :show-inheritance:
+
+imednet\_workflows.veeva.mapping module
+---------------------------------------
+
+.. automodule:: imednet_workflows.veeva.mapping
    :inherited-members: BaseModel, ImednetBaseModel, RootModel, Enum, str, int, Exception, BaseException, object
    :members:
    :show-inheritance:

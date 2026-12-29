@@ -245,9 +245,11 @@ These iMednet values can be mapped:
    * - For
      - Values
    * - Subjects
-     - ``subject_key``, ``subject_status``, ``enrollment_start_date``
+     - ``subject_key``, ``subject_status``, ``enrollment_start_date``, ``subject_id``,
+       ``subject_oid``, ``site_name``
    * - Visits
-     - ``interval_name``, ``visit_date``, ``start_date``, ``end_date``, ``due_date``
+     - ``interval_name``, ``visit_date``, ``due_date``, ``start_date``, ``end_date``,
+       ``visit_id``, ``interval_id``, ``subject_key``
 
 Dates need a Vault Date field, the status needs a Picklist field, and the rest need a text
 field. Study, Study Country, Study Site, Subject and Visit Definition references are filled in
@@ -255,6 +257,9 @@ automatically from the Vault's own configuration.
 
 Changing the mapping
 ~~~~~~~~~~~~~~~~~~~~
+
+``imednet veeva map STUDY --edit`` shows the choices in your Vault and updates the file for
+you. See :ref:`veeva-map`. You can also edit the file by hand.
 
 **Use a field your company added.** Replace the Vault field name on the left. For example, to
 store the enrollment date in ``enrollment_date__c``:
@@ -270,12 +275,110 @@ a fixed value:
 
    {"constants": {"source_system__c": "iMednet"}}
 
-**Find a Vault record ID** for ``site_map`` or ``visit_definition_map``. Run
-``imednet veeva export STUDY --output-dir vault-data`` and look in ``site__v.csv`` or
-``visit_def__v.csv``. The ``id`` column is the value to use. iMednet site IDs are shown by
-``imednet sites list STUDY``.
+**Choose an object type.** New records get your Vault's default type. To use another one, set
+``object_type__v.api_name__v`` to its name. ``inspect`` lists the types:
+
+.. code-block:: json
+
+   {"constants": {"object_type__v.api_name__v": "healthy_volunteer__c"}}
+
+**Match a Site or interval** whose name differs. ``map`` accepts the Vault name and stores the
+record ID for you:
+
+.. code-block:: bash
+
+   imednet veeva map STUDY --set "site.102=Boston General"
 
 Run ``imednet veeva check STUDY`` after every change.
+
+.. _veeva-map-settings:
+
+Map options
+~~~~~~~~~~~
+
+``--set`` takes ``SECTION.NAME=VALUE``. Vault values can be given by name or by label:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 18 37 45
+
+   * - Section
+     - Name and value
+     - Example
+   * - ``subjects``
+     - Vault field = iMednet value
+     - ``subjects.enrolled_date__v=enrollment_start_date``
+   * - ``visits``
+     - Vault field = iMednet value
+     - ``visits.visit_date__v=visit_date``
+   * - ``status``
+     - iMednet status = Vault status. Leave the value empty to leave Vault's status alone.
+     - ``status.Enrolled=enrolled__v``
+   * - ``site``
+     - iMednet site ID or name = Vault Study Site
+     - ``site.102=Boston General``
+   * - ``interval``
+     - iMednet interval = Vault Visit Definition
+     - ``interval.Week 4=Week 04``
+
+``--constant`` takes ``subjects.FIELD=VALUE`` or ``visits.FIELD=VALUE``. ``--remove`` takes
+``SECTION.NAME``. All three can be repeated. Removals are done first.
+
+How suggestions are made
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Only fields that can hold the value are offered: you can edit them, the type fits, and the
+object type uses them. The best reason comes first:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Reason
+     - Meaning
+   * - Standard Veeva field
+     - The usual Clinical Operations field for this value.
+   * - Same label
+     - The Vault label says the same, such as "Enrollment Date".
+   * - Similar label, similar name
+     - Part of the wording matches. Check it before you accept it.
+
+Setup uses a field by itself only when it is the single standard field or the single field
+with the same label. Everything else waits for you.
+
+.. _veeva-inspect-fields:
+
+Inspect output
+--------------
+
+``imednet veeva inspect STUDY --output fields.csv`` and ``--format json`` give one row per
+Vault field:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - Column
+     - Meaning
+   * - ``object``, ``objectLabel``
+     - The object the field belongs to.
+   * - ``field``, ``label``, ``type``, ``help``
+     - The field's API name, label, data type and help text.
+   * - ``required``, ``requiredForTypes``
+     - Whether a new record needs a value, always or for the listed object types.
+   * - ``editable``
+     - Whether your Vault user can write it. Inactive fields count as not editable.
+   * - ``unique``, ``maxLength``, ``custom``
+     - Limits on the value, and whether your company added the field.
+   * - ``picklist``, ``values``
+     - The picklist and its active choices, by name and label.
+   * - ``linksTo``
+     - The object a reference field points to.
+   * - ``mappedFrom``
+     - What fills the field: an iMednet value, a fixed value or the connector's key.
+
+Without ``--object``, ``--search`` or ``--output``, the rows describe objects instead: how the
+sync uses each one, its number of fields, its object types and your access.
 
 How records are matched
 -----------------------
