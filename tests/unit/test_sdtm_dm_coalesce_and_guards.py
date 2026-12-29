@@ -1063,3 +1063,163 @@ def test_rows_without_a_record_id_are_not_merged(missing: Any) -> None:
     ]
     kept = deduplicate_sdtm_rows(rows, prefer_record_id=True)
     assert [row["AETERM"] for row in kept] == ["Headache", "Nausea"]
+
+
+def test_non_dm_prefer_record_id_preserves_cross_domain_and_qualified_rows() -> None:
+    """Non-DM prefer_record_id=True keys include DOMAIN and Findings/SUPP qualifiers."""
+    rows = [
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "AE",
+            "USUBJID": "U1",
+            "AESEQ": 1,
+            "RECORD_ID": 1001,
+            "AETERM": "Headache",
+        },
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "CM",
+            "USUBJID": "U1",
+            "CMSEQ": 1,
+            "RECORD_ID": 1001,
+            "CMTRT": "Ibuprofen",
+        },
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "VS",
+            "USUBJID": "U1",
+            "VSSEQ": 1,
+            "RECORD_ID": 2001,
+            "VSTESTCD": "SYSBP",
+            "VSORRES": 120,
+        },
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "VS",
+            "USUBJID": "U1",
+            "VSSEQ": 2,
+            "RECORD_ID": 2001,
+            "VSTESTCD": "DIABP",
+            "VSORRES": 80,
+        },
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "VS",
+            "USUBJID": "U1",
+            "VSSEQ": 3,
+            "RECORD_ID": "2001",
+            "VSTESTCD": "sysbp",
+            "VSORRES": 118,
+        },
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "SUPPAE",
+            "USUBJID": "U1",
+            "RECORD_ID": 1001,
+            "QNAM": "AEOUT2",
+            "QVAL": "RECOVERED",
+        },
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "SUPPAE",
+            "USUBJID": "U1",
+            "RECORD_ID": 1001,
+            "QNAM": "AESER2",
+            "QVAL": "N",
+        },
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "suppae",
+            "USUBJID": "U1",
+            "RECORD_ID": "1001",
+            "QNAM": "aeout2",
+            "QVAL": "RESOLVED",
+        },
+    ]
+
+    kept = deduplicate_sdtm_rows(rows, prefer_record_id=True)
+    assert len(kept) == 6
+    by_tag = {
+        (row["DOMAIN"].upper(), row.get("VSTESTCD", row.get("QNAM", "")).upper()): row
+        for row in kept
+    }
+    assert by_tag[("AE", "")]["AETERM"] == "Headache"
+    assert by_tag[("CM", "")]["CMTRT"] == "Ibuprofen"
+    assert by_tag[("VS", "SYSBP")]["VSORRES"] == 118
+    assert by_tag[("VS", "DIABP")]["VSORRES"] == 80
+    assert by_tag[("SUPPAE", "AEOUT2")]["QVAL"] == "RESOLVED"
+    assert by_tag[("SUPPAE", "AESER2")]["QVAL"] == "N"
+
+
+def test_non_dm_prefer_record_id_normalizes_mixed_types_and_collapses_seq_updates() -> None:
+    """Mixed-type RECORD_ID (int, str, integral float) and whitespace collapse even when *SEQ changes."""
+    rows = [
+        {
+            "STUDYID": " S1 ",
+            "DOMAIN": "ae",
+            "USUBJID": "U1",
+            "AESEQ": 1,
+            "RECORD_ID": 3001,
+            "AETERM": "Mild",
+        },
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "AE",
+            "USUBJID": "U1",
+            "AESEQ": 2,
+            "RECORD_ID": " 3001 ",
+            "AETERM": "Moderate",
+        },
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "AE",
+            "USUBJID": "U1",
+            "AESEQ": 3,
+            "RECORD_ID": 3001.0,
+            "AETERM": "Severe",
+        },
+    ]
+
+    kept = deduplicate_sdtm_rows(rows, prefer_record_id=True)
+    assert len(kept) == 1
+    assert kept[0]["AETERM"] == "Severe"
+    assert kept[0]["AESEQ"] == 3
+
+
+@pytest.mark.parametrize("invalid_rec_id", ["", "   ", True, False, float("nan"), None])
+def test_non_dm_prefer_record_id_invalid_values_fall_back_to_composite_key(
+    invalid_rec_id: Any,
+) -> None:
+    """Blank, boolean, NaN, or missing RECORD_ID values fall back to composite key deduplication."""
+    rows = [
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "AE",
+            "USUBJID": "U1",
+            "AESEQ": 1,
+            "RECORD_ID": invalid_rec_id,
+            "AETERM": "Initial",
+        },
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "AE",
+            "USUBJID": "U1",
+            "AESEQ": 1,
+            "RECORD_ID": invalid_rec_id,
+            "AETERM": "Updated",
+        },
+        {
+            "STUDYID": "S1",
+            "DOMAIN": "AE",
+            "USUBJID": "U1",
+            "AESEQ": 2,
+            "RECORD_ID": invalid_rec_id,
+            "AETERM": "SecondEvent",
+        },
+    ]
+
+    kept = deduplicate_sdtm_rows(rows, prefer_record_id=True)
+    assert [(row["AESEQ"], row["AETERM"]) for row in kept] == [
+        (1, "Updated"),
+        (2, "SecondEvent"),
+    ]

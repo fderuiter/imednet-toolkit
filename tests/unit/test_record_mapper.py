@@ -1282,9 +1282,32 @@ def test_format_iso8601_dtc_phi_redaction_and_masked_sentinel() -> None:
     assert format_iso8601_dtc("1985", mask_phi=True) == "1985"
     assert format_iso8601_dtc("1985-07", mask_phi=True) == "1985"
     assert format_iso8601_dtc("1985-UN-UN", mask_phi=True) == "1985"
+    for partial_iso in ("1985-05-UNK", "1985-05-UN", "1985-05--"):
+        assert format_iso8601_dtc(partial_iso, mask_phi=True) == "1985"
+        assert format_iso8601_dtc(partial_iso, redact_to_year=True) == "1985"
+        assert format_iso8601_dtc(partial_iso, mask_phi=False) == partial_iso
+    for partial_dmy in (
+        "UNK-MAY-1985",
+        "UN-MAY-1985",
+        "UNK-UNK-1985",
+        "UNK-JANUARY-1985",
+        "15-UNK-1985",
+    ):
+        assert format_iso8601_dtc(partial_dmy, mask_phi=True) == "1985"
+        assert format_iso8601_dtc(partial_dmy, redact_to_year=True) == "1985"
+        assert format_iso8601_dtc(partial_dmy, mask_phi=False) == partial_dmy
     assert format_iso8601_dtc(1985, mask_phi=True) == "1985"
     assert format_iso8601_dtc(12345, mask_phi=True) is None
-    assert format_iso8601_dtc("invalid-date", mask_phi=True) is None
+    for invalid_date in (
+        "invalid-date",
+        "foo-bar-1985",
+        "UNK-FOO-1985",
+        "1985-13-UNK",
+        "31-FEB-1985",
+    ):
+        assert format_iso8601_dtc(invalid_date, mask_phi=True) is None
+        assert format_iso8601_dtc(invalid_date, redact_to_year=True) is None
+        assert format_iso8601_dtc(invalid_date, mask_phi=False) == invalid_date
     assert format_iso8601_dtc(None, mask_phi=True) is None
     assert format_iso8601_dtc("", mask_phi=True) is None
     assert format_iso8601_dtc(True, mask_phi=True) is None
