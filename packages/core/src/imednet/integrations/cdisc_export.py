@@ -32,6 +32,8 @@ from imednet.datadict.emit import write_odm_xml_stream
 from imednet.datadict.exchange import (
     DatasetJsonColumn,
     DatasetJsonEnvelope,
+    DatasetJsonItemType,
+    DatasetJsonTargetDataType,
     OdmArchive,
     OdmReferenceData,
 )
@@ -569,6 +571,117 @@ def _get_ci_row_val(row: Mapping[str, Any], key_upper: str) -> Any:
     return None
 
 
+_NUMERIC_DATASET_JSON_TYPE_RANK: dict[DatasetJsonItemType, int] = {
+    "integer": 1,
+    "float": 2,
+    "double": 3,
+    "decimal": 4,
+}
+
+
+def _unify_dataset_json_declared_type(
+    prior_type: DatasetJsonItemType | None,
+    delta_type: DatasetJsonItemType | None,
+) -> DatasetJsonItemType:
+    """Symmetrically unify two declared Dataset-JSON column types."""
+    if prior_type in {None, "string"}:
+        resolved = delta_type if delta_type is not None else "string"
+    elif delta_type in {None, "string", prior_type}:
+        resolved = prior_type
+    elif {prior_type, delta_type} == {"date", "datetime"}:
+        resolved = "datetime"
+    elif (
+        prior_type in _NUMERIC_DATASET_JSON_TYPE_RANK
+        and delta_type in _NUMERIC_DATASET_JSON_TYPE_RANK
+    ):
+        resolved = (
+            prior_type
+            if _NUMERIC_DATASET_JSON_TYPE_RANK[prior_type]
+            >= _NUMERIC_DATASET_JSON_TYPE_RANK[delta_type]
+            else delta_type
+        )
+    else:
+        resolved = "string"
+    return resolved
+
+
+def _dataset_json_widening_ladder(
+    start_type: DatasetJsonItemType,
+) -> tuple[DatasetJsonItemType, ...]:
+    """Return the ordered cell-validation widening ladder starting from *start_type*."""
+    if start_type == "string":
+        return ("string",)
+    if start_type == "date":
+        return ("date", "datetime", "string")
+    if start_type == "integer":
+        return ("integer", "float", "string")
+    return (start_type, "string")
+
+
+def _resolve_dataset_json_column(
+    p_col_opt: DatasetJsonColumn | None,
+    d_col_opt: DatasetJsonColumn | None,
+    col_values: Sequence[Any],
+    *,
+    kept_prior_non_empty: bool,
+) -> DatasetJsonColumn:
+    """Resolve unified column metadata, ``dataType``, and ``targetDataType`` symmetrically."""
+    if p_col_opt is not None:
+        if p_col_opt.data_type == "string" and not kept_prior_non_empty and d_col_opt is not None:
+            base_col = d_col_opt
+        else:
+            base_col = p_col_opt
+    else:
+        assert d_col_opt is not None
+        base_col = d_col_opt
+
+    start_type = _unify_dataset_json_declared_type(
+        p_col_opt.data_type if p_col_opt is not None else None,
+        d_col_opt.data_type if d_col_opt is not None else None,
+    )
+
+    resolved_type: DatasetJsonItemType = "string"
+    if start_type != "string" and not any(v == MASKED_SENTINEL for v in col_values):
+        for candidate in _dataset_json_widening_ladder(start_type):
+            if candidate == "string":
+                resolved_type = "string"
+                break
+            if all(
+                _try_coerce_dataset_json_cell(
+                    cell_val,
+                    candidate,
+                    allow_datetime_truncation=False,
+                )[1]
+                for cell_val in col_values
+            ):
+                resolved_type = candidate
+                break
+
+    resolved_target: DatasetJsonTargetDataType | None = None
+    for candidate_col in (p_col_opt, d_col_opt):
+        if (
+            candidate_col is not None
+            and candidate_col.target_data_type is not None
+            and candidate_col.target_data_type == resolved_type
+        ):
+            resolved_target = candidate_col.target_data_type
+            break
+
+    if base_col.data_type == resolved_type and base_col.target_data_type == resolved_target:
+        return base_col
+
+    return DatasetJsonColumn(
+        itemOID=base_col.item_oid,
+        name=base_col.name,
+        label=base_col.label,
+        dataType=resolved_type,
+        targetDataType=resolved_target,
+        length=base_col.length,
+        displayFormat=base_col.display_format,
+        keySequence=base_col.key_sequence,
+    )
+
+
 def _merge_dataset_json_envelopes(
     prior_env: DatasetJsonEnvelope,
     delta_env: DatasetJsonEnvelope | None,
@@ -789,59 +902,15 @@ def _merge_dataset_json_envelopes(
                 ordered_names.append(col_name)
 
     unified_cols_by_name: dict[str, DatasetJsonColumn] = {}
+    kept_prior_non_empty = bool(kept_prior)
     for col_name in ordered_names:
-        p_col_opt = prior_cols_by_name.get(col_name)
-        d_col_opt = delta_cols_by_name.get(col_name)
-        if p_col_opt is not None:
-            if p_col_opt.data_type == "string" and not kept_prior and d_col_opt is not None:
-                pref_col = d_col_opt
-            elif (
-                p_col_opt.target_data_type is None
-                and d_col_opt is not None
-                and d_col_opt.data_type == p_col_opt.data_type
-                and d_col_opt.target_data_type is not None
-            ):
-                pref_col = DatasetJsonColumn(
-                    itemOID=p_col_opt.item_oid,
-                    name=p_col_opt.name,
-                    label=p_col_opt.label,
-                    dataType=p_col_opt.data_type,
-                    targetDataType=d_col_opt.target_data_type,
-                    length=p_col_opt.length,
-                    displayFormat=p_col_opt.display_format,
-                    keySequence=p_col_opt.key_sequence,
-                )
-            else:
-                pref_col = p_col_opt
-        else:
-            assert d_col_opt is not None
-            pref_col = d_col_opt
-
-        must_widen = False
-        if pref_col.data_type != "string":
-            for row_map in combined_rows:
-                cell_val = row_map.get(col_name)
-                if cell_val == MASKED_SENTINEL:
-                    must_widen = True
-                    break
-                _, ok = _try_coerce_dataset_json_cell(cell_val, pref_col.data_type)
-                if not ok:
-                    must_widen = True
-                    break
-
-        if must_widen:
-            unified_cols_by_name[col_name] = DatasetJsonColumn(
-                itemOID=pref_col.item_oid,
-                name=pref_col.name,
-                label=pref_col.label,
-                dataType="string",
-                targetDataType=None,
-                length=pref_col.length,
-                displayFormat=pref_col.display_format,
-                keySequence=pref_col.key_sequence,
-            )
-        else:
-            unified_cols_by_name[col_name] = pref_col
+        col_values = [row_map.get(col_name) for row_map in combined_rows]
+        unified_cols_by_name[col_name] = _resolve_dataset_json_column(
+            prior_cols_by_name.get(col_name),
+            delta_cols_by_name.get(col_name),
+            col_values,
+            kept_prior_non_empty=kept_prior_non_empty,
+        )
 
     final_cols = tuple(unified_cols_by_name[n] for n in ordered_names)
     for row_map in combined_rows:

@@ -3463,3 +3463,440 @@ def test_incremental_export_to_odm_include_deleted_preserves_remove_across_delta
     assert len(dm3) == 1
     assert dm3[0].item_group_repeat_key == "3"
     assert dm3[0].transaction_type != "Remove"
+
+
+def _make_single_value_envelope(
+    *,
+    creation_dt: str,
+    record_id: int,
+    col_name: str,
+    data_type: Any,
+    value: Any,
+    target_data_type: Any = None,
+) -> DatasetJsonEnvelope:
+    """Build a minimal valid Dataset-JSON v1.1 envelope with ``recordId`` and one test column."""
+    return DatasetJsonEnvelope(
+        datasetJSONCreationDateTime=creation_dt,
+        studyOID="CDISC_STUDY",
+        metaDataVersionOID="MDV.001",
+        itemGroupOID="IG.LB",
+        records=1,
+        name="LB",
+        label="Laboratory",
+        columns=(
+            DatasetJsonColumn(
+                itemOID="IT.LB.recordId",
+                name="recordId",
+                label="Record ID",
+                dataType="integer",
+                keySequence=1,
+            ),
+            DatasetJsonColumn(
+                itemOID=f"IT.LB.{col_name}",
+                name=col_name,
+                label=col_name,
+                dataType=data_type,
+                targetDataType=target_data_type,
+            ),
+        ),
+        rows=((record_id, value),),
+    )
+
+
+@pytest.mark.parametrize(
+    (
+        "col_name",
+        "left_spec",
+        "right_spec",
+        "expected_type",
+        "expected_target",
+        "expected_values",
+    ),
+    [
+        (
+            "LBDTC",
+            ("date", None, "2026-01-01"),
+            ("datetime", None, "2026-01-02T14:30:00Z"),
+            "datetime",
+            None,
+            ["2026-01-01T00:00:00Z", "2026-01-02T14:30:00Z"],
+        ),
+        (
+            "LBVAL",
+            ("integer", None, 10),
+            ("float", None, 10.5),
+            "float",
+            None,
+            [10.0, 10.5],
+        ),
+        (
+            "LBVAL",
+            ("integer", None, 10),
+            ("double", None, 10.25),
+            "double",
+            None,
+            [10.0, 10.25],
+        ),
+        (
+            "LBDEC",
+            ("integer", None, 10),
+            ("decimal", "decimal", "10.50"),
+            "decimal",
+            "decimal",
+            ["10", "10.50"],
+        ),
+        (
+            "LBDEC",
+            ("float", None, 10.5),
+            ("decimal", "decimal", "10.25"),
+            "decimal",
+            "decimal",
+            ["10.5", "10.25"],
+        ),
+        (
+            "LBDEC",
+            ("double", None, 10.5),
+            ("decimal", "decimal", "10.25"),
+            "decimal",
+            "decimal",
+            ["10.5", "10.25"],
+        ),
+        (
+            "LBINT",
+            ("integer", "integer", 10),
+            ("integer", None, 20),
+            "integer",
+            "integer",
+            [10, 20],
+        ),
+        (
+            "LBVAL",
+            ("integer", "integer", 10),
+            ("float", None, 10.5),
+            "float",
+            None,
+            [10.0, 10.5],
+        ),
+    ],
+)
+def test_merge_dataset_json_envelopes_symmetric_type_widening(
+    col_name: str,
+    left_spec: tuple[Any, Any, Any],
+    right_spec: tuple[Any, Any, Any],
+    expected_type: str,
+    expected_target: str | None,
+    expected_values: list[Any],
+) -> None:
+    """_merge_dataset_json_envelopes widens compatible temporal and numeric types symmetrically."""
+    from imednet.integrations.cdisc_export import _merge_dataset_json_envelopes
+
+    left_type, left_target, left_val = left_spec
+    right_type, right_target, right_val = right_spec
+
+    env_left = _make_single_value_envelope(
+        creation_dt="2026-02-01T00:00:00Z",
+        record_id=1,
+        col_name=col_name,
+        data_type=left_type,
+        target_data_type=left_target,
+        value=left_val,
+    )
+    env_right = _make_single_value_envelope(
+        creation_dt="2026-02-02T00:00:00Z",
+        record_id=2,
+        col_name=col_name,
+        data_type=right_type,
+        target_data_type=right_target,
+        value=right_val,
+    )
+
+    merged_fwd = _merge_dataset_json_envelopes(
+        env_left,
+        env_right,
+        voided_record_ids=set(),
+        voided_sdtm_keys=set(),
+    )
+    merged_rev = _merge_dataset_json_envelopes(
+        env_right,
+        env_left,
+        voided_record_ids=set(),
+        voided_sdtm_keys=set(),
+    )
+
+    for merged in (merged_fwd, merged_rev):
+        assert validate_dataset_json(merged) == []
+        cols = {c.name: c for c in merged.columns}
+        assert cols[col_name].data_type == expected_type
+        assert cols[col_name].target_data_type == expected_target
+        assert [row[1] for row in merged.rows] == expected_values
+
+
+def test_merge_dataset_json_envelopes_string_delta_widening_and_fallbacks() -> None:
+    """String deltas promote date->datetime and integer->float, while masked/unparseable widen to string."""
+    from imednet.integrations.cdisc_export import _merge_dataset_json_envelopes
+    from imednet.utils.tabular import MASKED_SENTINEL
+
+    # 1. String delta introducing ISO-8601 timestamp into a date column promotes to datetime
+    prior_date = _make_single_value_envelope(
+        creation_dt="2026-02-01T00:00:00Z",
+        record_id=1,
+        col_name="LBDTC",
+        data_type="date",
+        value="2026-01-01",
+    )
+    delta_str_ts = _make_single_value_envelope(
+        creation_dt="2026-02-02T00:00:00Z",
+        record_id=2,
+        col_name="LBDTC",
+        data_type="string",
+        value="2026-01-02T14:30:00Z",
+    )
+    for merged_dt in (
+        _merge_dataset_json_envelopes(
+            prior_date, delta_str_ts, voided_record_ids=set(), voided_sdtm_keys=set()
+        ),
+        _merge_dataset_json_envelopes(
+            delta_str_ts, prior_date, voided_record_ids=set(), voided_sdtm_keys=set()
+        ),
+    ):
+        assert validate_dataset_json(merged_dt) == []
+        col_dt = {c.name: c for c in merged_dt.columns}["LBDTC"]
+        assert col_dt.data_type == "datetime"
+        assert [r[1] for r in merged_dt.rows] == [
+            "2026-01-01T00:00:00Z",
+            "2026-01-02T14:30:00Z",
+        ]
+
+    # 2. String delta introducing decimal into an integer column promotes to float and clears targetDataType
+    prior_int = _make_single_value_envelope(
+        creation_dt="2026-02-01T00:00:00Z",
+        record_id=1,
+        col_name="LBVAL",
+        data_type="integer",
+        target_data_type="integer",
+        value=10,
+    )
+    delta_str_dec = _make_single_value_envelope(
+        creation_dt="2026-02-02T00:00:00Z",
+        record_id=2,
+        col_name="LBVAL",
+        data_type="string",
+        value="10.5",
+    )
+    merged_flt = _merge_dataset_json_envelopes(
+        prior_int, delta_str_dec, voided_record_ids=set(), voided_sdtm_keys=set()
+    )
+    assert validate_dataset_json(merged_flt) == []
+    col_flt = {c.name: c for c in merged_flt.columns}["LBVAL"]
+    assert col_flt.data_type == "float"
+    assert col_flt.target_data_type is None
+    assert [r[1] for r in merged_flt.rows] == [10.0, 10.5]
+
+    # 3. MASKED_SENTINEL and unparseable strings widen to string with targetDataType=None
+    prior_dec = _make_single_value_envelope(
+        creation_dt="2026-02-01T00:00:00Z",
+        record_id=1,
+        col_name="LBDEC",
+        data_type="decimal",
+        target_data_type="decimal",
+        value="10.5",
+    )
+    delta_masked = _make_single_value_envelope(
+        creation_dt="2026-02-02T00:00:00Z",
+        record_id=2,
+        col_name="LBDEC",
+        data_type="string",
+        value=MASKED_SENTINEL,
+    )
+    merged_masked = _merge_dataset_json_envelopes(
+        prior_dec, delta_masked, voided_record_ids=set(), voided_sdtm_keys=set()
+    )
+    assert validate_dataset_json(merged_masked) == []
+    col_masked = {c.name: c for c in merged_masked.columns}["LBDEC"]
+    assert col_masked.data_type == "string"
+    assert col_masked.target_data_type is None
+    assert [r[1] for r in merged_masked.rows] == ["10.5", MASKED_SENTINEL]
+
+    delta_bad = _make_single_value_envelope(
+        creation_dt="2026-02-02T00:00:00Z",
+        record_id=2,
+        col_name="LBDEC",
+        data_type="string",
+        value="NOT_A_NUMBER",
+    )
+    merged_bad = _merge_dataset_json_envelopes(
+        prior_dec, delta_bad, voided_record_ids=set(), voided_sdtm_keys=set()
+    )
+    assert validate_dataset_json(merged_bad) == []
+    col_bad = {c.name: c for c in merged_bad.columns}["LBDEC"]
+    assert col_bad.data_type == "string"
+    assert col_bad.target_data_type is None
+    assert [r[1] for r in merged_bad.rows] == ["10.5", "NOT_A_NUMBER"]
+
+    # 4. Prior envelope with zero kept rows and string column adopts delta column type
+    prior_str_voided = _make_single_value_envelope(
+        creation_dt="2026-02-01T00:00:00Z",
+        record_id=1,
+        col_name="LBDEC",
+        data_type="string",
+        value="voided-text",
+    )
+    delta_dec = _make_single_value_envelope(
+        creation_dt="2026-02-02T00:00:00Z",
+        record_id=2,
+        col_name="LBDEC",
+        data_type="decimal",
+        target_data_type="decimal",
+        value="12.75",
+    )
+    merged_replaced = _merge_dataset_json_envelopes(
+        prior_str_voided,
+        delta_dec,
+        voided_record_ids={"1"},
+        voided_sdtm_keys=set(),
+    )
+    assert validate_dataset_json(merged_replaced) == []
+    col_rep = {c.name: c for c in merged_replaced.columns}["LBDEC"]
+    assert col_rep.data_type == "decimal"
+    assert col_rep.target_data_type == "decimal"
+    assert [r[1] for r in merged_replaced.rows] == ["12.75"]
+
+
+@pytest.mark.parametrize("mode", ["directory", "single_file"])
+def test_dataset_json_sink_incremental_flush_symmetric_widening(
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """End-to-end _DatasetJsonSink.flush widens date->datetime and integer->float/decimal in both modes."""
+    from imednet.integrations.cdisc_export import _DatasetJsonSink
+
+    study = Study(study_key="LAB_STUDY", study_name="Lab Study", study_description="Test")
+    forms = [Form(form_id=201, form_key="LB", form_name="Laboratory", form_type="Visit")]
+    phase1_vars = [
+        Variable(
+            variable_id=1,
+            variable_name="LBDTC",
+            label="Lab Date",
+            variable_type="date",
+            form_id=201,
+            form_key="LB",
+            sequence=1,
+        ),
+        Variable(
+            variable_id=2,
+            variable_name="LBVAL",
+            label="Lab Value",
+            variable_type="integer",
+            form_id=201,
+            form_key="LB",
+            sequence=2,
+        ),
+        Variable(
+            variable_id=3,
+            variable_name="LBDEC",
+            label="Lab Decimal",
+            variable_type="integer",
+            form_id=201,
+            form_key="LB",
+            sequence=3,
+        ),
+    ]
+    phase2_vars = [
+        Variable(
+            variable_id=1,
+            variable_name="LBDTC",
+            label="Lab Date",
+            variable_type="datetime",
+            form_id=201,
+            form_key="LB",
+            sequence=1,
+        ),
+        Variable(
+            variable_id=2,
+            variable_name="LBVAL",
+            label="Lab Value",
+            variable_type="float",
+            form_id=201,
+            form_key="LB",
+            sequence=2,
+        ),
+        Variable(
+            variable_id=3,
+            variable_name="LBDEC",
+            label="Lab Decimal",
+            variable_type="decimal",
+            form_id=201,
+            form_key="LB",
+            sequence=3,
+        ),
+    ]
+    active_vars: list[Variable] = list(phase1_vars)
+
+    sdk = MagicMock()
+    sdk.studies.list.return_value = [study]
+    sdk.forms.list.return_value = forms
+    sdk.variables.list.side_effect = lambda **_kwargs: list(active_vars)
+    sdk.visits.list.return_value = []
+
+    rec1 = Record(
+        record_id=1,
+        study_key="LAB_STUDY",
+        subject_id=10,
+        subject_key="SUBJ-1",
+        site_id=1,
+        form_id=201,
+        form_key="LB",
+        visit_id=None,
+        date_modified="2026-02-01T10:00:00Z",
+        deleted=False,
+        record_data={"LBDTC": "2026-01-01", "LBVAL": 10, "LBDEC": 5},
+    )
+    rec2 = Record(
+        record_id=2,
+        study_key="LAB_STUDY",
+        subject_id=10,
+        subject_key="SUBJ-1",
+        site_id=1,
+        form_id=201,
+        form_key="LB",
+        visit_id=None,
+        date_modified="2026-02-02T10:00:00Z",
+        deleted=False,
+        record_data={"LBDTC": "2026-01-02T14:30:00Z", "LBVAL": 10.5, "LBDEC": "5.25"},
+    )
+
+    dest = tmp_path / "dj_out" if mode == "directory" else tmp_path / "lb.json"
+    cfg = SinkConfig(
+        study_key="LAB_STUDY",
+        incremental=True,
+        idempotent=True,
+        mask_phi=False,
+    )
+
+    sink1 = _DatasetJsonSink(sdk, "LAB_STUDY", dest, cfg, form_whitelist=[201])
+    sink1.write_batch([rec1], batch_id="b1")
+    sink1.flush()
+
+    active_vars[:] = phase2_vars
+    sink2 = _DatasetJsonSink(sdk, "LAB_STUDY", dest, cfg, form_whitelist=[201])
+    sink2.write_batch([rec2], batch_id="b2")
+    sink2.flush()
+
+    out_file = dest / "lb.json" if mode == "directory" else dest
+    assert out_file.exists()
+    assert validate_dataset_json(out_file) == []
+
+    env = load_dataset_json(out_file)
+    cols = {c.name: c for c in env.columns}
+    col_idx = {c.name: idx for idx, c in enumerate(env.columns)}
+
+    assert cols["LBDTC"].data_type == "datetime"
+    assert cols["LBVAL"].data_type == "float"
+    assert cols["LBDEC"].data_type == "decimal"
+
+    assert [r[col_idx["LBDTC"]] for r in env.rows] == [
+        "2026-01-01T00:00:00Z",
+        "2026-01-02T14:30:00Z",
+    ]
+    assert [r[col_idx["LBVAL"]] for r in env.rows] == [10.0, 10.5]
+    assert [r[col_idx["LBDEC"]] for r in env.rows] == ["5", "5.25"]
