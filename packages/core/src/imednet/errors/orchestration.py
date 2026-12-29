@@ -49,3 +49,40 @@ class FilterConflictError(OrchestratorError):
         )
         self.whitelist = whitelist
         self.blacklist = blacklist
+
+
+class OriginMismatchError(OrchestratorError):
+    """Raised when a StudyTarget base_url disagrees with the resolved SDK origin.
+
+    Before dispatching worker tasks, the orchestrator compares the normalized
+    origin of ``StudyTarget.base_url`` against the normalized origin of the
+    resolved SDK. If they differ, execution fails fast to prevent split-origin
+    writes across local workflow stores.
+    """
+
+    def __init__(
+        self,
+        *,
+        study_key: str,
+        target_base_url: str,
+        sdk_base_url: str,
+        profile: str | None = None,
+    ) -> None:
+        """Initialize an origin mismatch error.
+
+        Args:
+            study_key: The target study key.
+            target_base_url: The base URL specified on the :class:`StudyTarget`.
+            sdk_base_url: The base URL extracted from the resolved SDK.
+            profile: Optional profile name associated with the target.
+        """
+        target_label = f"{profile}:{study_key}" if profile is not None else study_key
+        super().__init__(
+            f"Origin mismatch for study target {target_label!r}: "
+            f"target base_url {target_base_url!r} does not match resolved SDK "
+            f"base_url {sdk_base_url!r}."
+        )
+        self.study_key = study_key
+        self.profile = profile
+        self.target_base_url = target_base_url
+        self.sdk_base_url = sdk_base_url

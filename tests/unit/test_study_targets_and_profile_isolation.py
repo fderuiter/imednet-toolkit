@@ -1290,3 +1290,402 @@ def test_cli_local_workflow_commands_bind_active_profile_and_origin(
     assert rot_b1["items"][0]["keyCount"] == 1
     assert keyring_b.is_file()
     assert not unprofiled_keyring.exists()
+
+
+@pytest.mark.asyncio
+async def test_single_sdk_orchestrator_preserves_sdk_profile_and_outer_profile_context() -> None:
+    """Single-SDK runs preserve SDK profile and outer profile_context without breaking legacy keys."""
+    # 1. Sync single-SDK with SDK profile
+    sync_profiled = _make_sync_sdk(studies=["STUDY-001", "STUDY-002"], base_url=DEFAULT_BASE_URL)
+    sync_profiled.profile = "sponsor_a"
+
+    def _sync_worker(
+        study_key: str,
+        worker_sdk: Any,
+        study_logger: StudyContextLogAdapter,
+    ) -> tuple[str | None, str | None]:
+        assert worker_sdk is sync_profiled
+        return (get_profile_context(), study_logger.profile)
+
+    sync_orch = MultiStudyOrchestrator(sync_profiled, max_workers=2)
+    sync_results = sync_orch.execute_pipeline(_sync_worker)
+    assert set(sync_results) == {"STUDY-001", "STUDY-002"}
+    for key in ("STUDY-001", "STUDY-002"):
+        assert sync_results[key]["status"] == "SUCCESS"
+        assert sync_results[key]["data"] == ("sponsor_a", "sponsor_a")
+        assert "profile" not in sync_results[key]
+        assert "base_url" not in sync_results[key]
+    assert get_profile_context() is None
+
+    # 2. Async single-SDK with SDK profile
+    async_profiled = _make_async_sdk(studies=["STUDY-001"], base_url=DEFAULT_BASE_URL)
+    async_profiled.profile = "sponsor_b"
+
+    async def _async_worker(
+        study_key: str,
+        worker_sdk: Any,
+        study_logger: StudyContextLogAdapter,
+    ) -> tuple[str | None, str | None]:
+        return (get_profile_context(), study_logger.profile)
+
+    async_orch = AsyncMultiStudyOrchestrator(async_profiled, max_workers=2)
+    async_results = await async_orch.execute_pipeline(_async_worker)
+    assert set(async_results) == {"STUDY-001"}
+    assert async_results["STUDY-001"]["data"] == ("sponsor_b", "sponsor_b")
+    assert "profile" not in async_results["STUDY-001"]
+    assert "base_url" not in async_results["STUDY-001"]
+    assert get_profile_context() is None
+
+    # 3. Single-SDK unprofiled inside outer profile_context (both sync and async)
+    sync_unprofiled = _make_sync_sdk(studies=["STUDY-001"], base_url=DEFAULT_BASE_URL)
+    async_unprofiled = _make_async_sdk(studies=["STUDY-001"], base_url=DEFAULT_BASE_URL)
+
+    with profile_context("outer_profile"):
+        outer_sync = MultiStudyOrchestrator(sync_unprofiled).execute_pipeline(
+            lambda study_key, worker_sdk, study_logger: (
+                get_profile_context(),
+                study_logger.profile,
+            )
+        )
+        outer_async = await AsyncMultiStudyOrchestrator(async_unprofiled).execute_pipeline(
+            _async_worker
+        )
+        assert get_profile_context() == "outer_profile"
+
+    assert outer_sync["STUDY-001"]["data"] == ("outer_profile", "outer_profile")
+    assert outer_async["STUDY-001"]["data"] == ("outer_profile", "outer_profile")
+    assert "profile" not in outer_sync["STUDY-001"]
+    assert "base_url" not in outer_sync["STUDY-001"]
+    assert get_profile_context() is None
+
+    # 4. Single-SDK unprofiled without outer profile_context keeps legacy behavior
+    legacy_results = await AsyncMultiStudyOrchestrator(async_unprofiled).execute_pipeline(
+        _async_worker
+    )
+    assert set(legacy_results) == {"STUDY-001"}
+    assert legacy_results["STUDY-001"]["data"] == (None, None)
+    assert "profile" not in legacy_results["STUDY-001"]
+    assert "base_url" not in legacy_results["STUDY-001"]
+
+
+@pytest.mark.asyncio
+async def test_resolver_mode_caches_per_run_and_closes_sync_and_async_sdks() -> None:
+    """Resolver mode caches SDKs per profile per run, closes them on exit, and never closes caller SDKs."""
+    # 1. Sync resolver caching + automatic close + per-run scope
+    sync_created: list[tuple[str, MagicMock]] = []
+
+    def _sync_resolver(profile: str) -> MagicMock:
+        sdk = _make_sync_sdk(studies=["STUDY-001", "STUDY-002"], base_url=DEFAULT_BASE_URL)
+        sync_created.append((profile, sdk))
+        return sdk
+
+    targets = [
+        StudyTarget(study_key="STUDY-001", profile="sponsor_a"),
+        StudyTarget(study_key="STUDY-002", profile="sponsor_a"),
+        StudyTarget(study_key="STUDY-001", profile="sponsor_b"),
+    ]
+    sync_orch = MultiStudyOrchestrator(profile_resolver=_sync_resolver, max_workers=3)
+    seen_sdks: dict[str, Any] = {}
+
+    def _sync_worker(
+        study_key: str,
+        worker_sdk: Any,
+        study_logger: StudyContextLogAdapter,
+    ) -> str:
+        profile = get_profile_context()
+        assert profile is not None
+        seen_sdks[f"{profile}:{study_key}"] = worker_sdk
+        return f"{profile}:{study_key}"
+
+    run1 = sync_orch.execute_pipeline(_sync_worker, targets=targets)
+    assert set(run1) == {"sponsor_a:STUDY-001", "sponsor_a:STUDY-002", "sponsor_b:STUDY-001"}
+    assert len(sync_created) == 2
+    assert seen_sdks["sponsor_a:STUDY-001"] is seen_sdks["sponsor_a:STUDY-002"]
+    for _, sdk in sync_created:
+        sdk.close.assert_called_once_with()
+
+    # Second run resolves fresh clients (per-run cache, not cross-run)
+    run2 = sync_orch.execute_pipeline(_sync_worker, targets=targets)
+    assert set(run2) == {"sponsor_a:STUDY-001", "sponsor_a:STUDY-002", "sponsor_b:STUDY-001"}
+    assert len(sync_created) == 4
+    for _, sdk in sync_created[2:]:
+        sdk.close.assert_called_once_with()
+
+    # 2. Async resolver caching + automatic aclose + caller-owned sdks are never closed
+    caller_sdk = _make_async_sdk(studies=["STUDY-001"], base_url=DEFAULT_BASE_URL)
+    caller_sdk.aclose = AsyncMock()
+    caller_sdk.close = MagicMock()
+    async_created: list[tuple[str, MagicMock]] = []
+
+    def _async_resolver(profile: str) -> MagicMock:
+        sdk = _make_async_sdk(studies=["STUDY-001", "STUDY-002"], base_url=DEFAULT_BASE_URL)
+        sdk.aclose = AsyncMock()
+        async_created.append((profile, sdk))
+        return sdk
+
+    async_orch = AsyncMultiStudyOrchestrator(
+        sdks={"caller_owned": caller_sdk},
+        profile_resolver=_async_resolver,
+        max_workers=3,
+    )
+    mixed_targets = [
+        StudyTarget(study_key="STUDY-001", profile="caller_owned"),
+        StudyTarget(study_key="STUDY-001", profile="sponsor_a"),
+        StudyTarget(study_key="STUDY-002", profile="sponsor_a"),
+    ]
+    seen_async_sdks: dict[str, Any] = {}
+
+    async def _async_worker(
+        study_key: str,
+        worker_sdk: Any,
+        study_logger: StudyContextLogAdapter,
+    ) -> str:
+        profile = get_profile_context()
+        assert profile is not None
+        seen_async_sdks[f"{profile}:{study_key}"] = worker_sdk
+        return f"{profile}:{study_key}"
+
+    async_results = await async_orch.execute_pipeline(_async_worker, targets=mixed_targets)
+    assert set(async_results) == {
+        "caller_owned:STUDY-001",
+        "sponsor_a:STUDY-001",
+        "sponsor_a:STUDY-002",
+    }
+    assert len(async_created) == 1
+    assert seen_async_sdks["sponsor_a:STUDY-001"] is seen_async_sdks["sponsor_a:STUDY-002"]
+    assert seen_async_sdks["caller_owned:STUDY-001"] is caller_sdk
+    async_created[0][1].aclose.assert_awaited_once_with()
+    caller_sdk.aclose.assert_not_awaited()
+    caller_sdk.close.assert_not_called()
+
+    # 3. Single caller-owned SDK is never closed
+    single_caller = _make_sync_sdk(studies=["STUDY-001"], base_url=DEFAULT_BASE_URL)
+    MultiStudyOrchestrator(single_caller).execute_pipeline(lambda s, sdk, log: s)
+    single_caller.close.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_resolver_mode_closes_sdks_on_worker_failure_timeout_and_logs_cleanup_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Resolver-created SDKs are closed on worker failure, timeout, and cleanup errors do not mask results."""
+    import asyncio
+
+    # 1. Worker failure (sync and async)
+    sync_fail_sdk = _make_sync_sdk(studies=["STUDY-001"], base_url=DEFAULT_BASE_URL)
+    sync_orch = MultiStudyOrchestrator(profile_resolver=lambda _p: sync_fail_sdk)
+
+    def _failing_sync_worker(
+        study_key: str,
+        worker_sdk: Any,
+        study_logger: StudyContextLogAdapter,
+    ) -> None:
+        raise RuntimeError("worker boom")
+
+    fail_sync_res = sync_orch.execute_pipeline(
+        _failing_sync_worker,
+        targets=[StudyTarget(study_key="STUDY-001", profile="sponsor_a")],
+    )
+    assert fail_sync_res["sponsor_a:STUDY-001"]["status"] == "FAILED"
+    sync_fail_sdk.close.assert_called_once_with()
+
+    async_fail_sdk = _make_async_sdk(studies=["STUDY-001"], base_url=DEFAULT_BASE_URL)
+    async_fail_sdk.aclose = AsyncMock()
+    async_orch = AsyncMultiStudyOrchestrator(profile_resolver=lambda _p: async_fail_sdk)
+
+    async def _failing_async_worker(
+        study_key: str,
+        worker_sdk: Any,
+        study_logger: StudyContextLogAdapter,
+    ) -> None:
+        raise RuntimeError("async worker boom")
+
+    fail_async_res = await async_orch.execute_pipeline(
+        _failing_async_worker,
+        targets=[StudyTarget(study_key="STUDY-001", profile="sponsor_a")],
+    )
+    assert fail_async_res["sponsor_a:STUDY-001"]["status"] == "FAILED"
+    async_fail_sdk.aclose.assert_awaited_once_with()
+
+    # 2. Global timeout
+    timeout_sdk = _make_async_sdk(studies=["STUDY-001"], base_url=DEFAULT_BASE_URL)
+    timeout_sdk.aclose = AsyncMock()
+    timeout_orch = AsyncMultiStudyOrchestrator(profile_resolver=lambda _p: timeout_sdk)
+
+    async def _hanging_worker(
+        study_key: str,
+        worker_sdk: Any,
+        study_logger: StudyContextLogAdapter,
+    ) -> str:
+        await asyncio.sleep(60)
+        return "unreachable"
+
+    async def _fake_wait(
+        tasks: Any,
+        *,
+        timeout: float | None = None,
+    ) -> tuple[set[asyncio.Task[Any]], set[asyncio.Task[Any]]]:
+        _ = timeout
+        return set(), set(tasks)
+
+    monkeypatch.setattr("imednet.orchestration.orchestrator.asyncio.wait", _fake_wait)
+    timeout_res = await timeout_orch.execute_pipeline(
+        _hanging_worker,
+        targets=[StudyTarget(study_key="STUDY-001", profile="sponsor_a")],
+    )
+    assert timeout_res["sponsor_a:STUDY-001"]["status"] == "FAILED"
+    assert "TimeoutError" in str(timeout_res["sponsor_a:STUDY-001"]["error"])
+    timeout_sdk.aclose.assert_awaited_once_with()
+    monkeypatch.undo()
+
+    # 3. Cleanup error is logged and does not mask pipeline results
+    bad_close_sdk = _make_async_sdk(studies=["STUDY-001"], base_url=DEFAULT_BASE_URL)
+    bad_close_sdk.aclose = AsyncMock(side_effect=RuntimeError("aclose exploded"))
+    bad_close_orch = AsyncMultiStudyOrchestrator(profile_resolver=lambda _p: bad_close_sdk)
+
+    async def _ok_worker(
+        study_key: str,
+        worker_sdk: Any,
+        study_logger: StudyContextLogAdapter,
+    ) -> str:
+        return "ok"
+
+    with caplog.at_level(logging.WARNING, logger="imednet.orchestration.orchestrator"):
+        ok_res = await bad_close_orch.execute_pipeline(
+            _ok_worker,
+            targets=[StudyTarget(study_key="STUDY-001", profile="sponsor_a")],
+        )
+
+    assert ok_res["sponsor_a:STUDY-001"]["status"] == "SUCCESS"
+    assert ok_res["sponsor_a:STUDY-001"]["data"] == "ok"
+    bad_close_sdk.aclose.assert_awaited_once_with()
+    assert any("Failed to close resolver-created SDK" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_resolver_mode_close_resolved_sdks_false_reuses_and_skips_close() -> None:
+    """close_resolved_sdks=False reuses cached clients within a run and never closes them."""
+    sync_sdk = _make_sync_sdk(studies=["STUDY-001", "STUDY-002"], base_url=DEFAULT_BASE_URL)
+    sync_calls = 0
+
+    def _sync_resolver(profile: str) -> MagicMock:
+        nonlocal sync_calls
+        sync_calls += 1
+        return sync_sdk
+
+    sync_orch = MultiStudyOrchestrator(
+        profile_resolver=_sync_resolver,
+        close_resolved_sdks=False,
+    )
+    targets = [
+        StudyTarget(study_key="STUDY-001", profile="sponsor_a"),
+        StudyTarget(study_key="STUDY-002", profile="sponsor_a"),
+    ]
+    sync_res = sync_orch.execute_pipeline(lambda s, sdk, log: s, targets=targets)
+    assert set(sync_res) == {"sponsor_a:STUDY-001", "sponsor_a:STUDY-002"}
+    assert sync_calls == 1
+    sync_sdk.close.assert_not_called()
+
+    async_sdk = _make_async_sdk(studies=["STUDY-001", "STUDY-002"], base_url=DEFAULT_BASE_URL)
+    async_sdk.aclose = AsyncMock()
+    async_calls = 0
+
+    def _async_resolver(profile: str) -> MagicMock:
+        nonlocal async_calls
+        async_calls += 1
+        return async_sdk
+
+    async_orch = AsyncMultiStudyOrchestrator(
+        profile_resolver=_async_resolver,
+        close_resolved_sdks=False,
+    )
+
+    async def _async_worker(
+        study_key: str,
+        worker_sdk: Any,
+        study_logger: StudyContextLogAdapter,
+    ) -> str:
+        return study_key
+
+    async_res = await async_orch.execute_pipeline(_async_worker, targets=targets)
+    assert set(async_res) == {"sponsor_a:STUDY-001", "sponsor_a:STUDY-002"}
+    assert async_calls == 1
+    async_sdk.aclose.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_origin_mismatch_fails_fast_and_allows_equivalent_origins() -> None:
+    """Mismatched target base_url raises OriginMismatchError before workers run; equivalent origins pass."""
+    from imednet.errors import OrchestratorError, OriginMismatchError
+
+    # 1. Fail-fast before any worker task runs (even when first target is valid)
+    sdk_a = _make_async_sdk(studies=["STUDY-001"], base_url="https://a.imednetapi.com")
+    sdk_a.aclose = AsyncMock()
+    sdk_b = _make_async_sdk(studies=["STUDY-002"], base_url="https://b.imednetapi.com")
+    sdk_b.aclose = AsyncMock()
+    sdk_map = {"sponsor_a": sdk_a, "sponsor_b": sdk_b}
+
+    worker_invocations: list[str] = []
+
+    async def _tracking_worker(
+        study_key: str,
+        worker_sdk: Any,
+        study_logger: StudyContextLogAdapter,
+    ) -> str:
+        worker_invocations.append(study_key)
+        return study_key
+
+    async_orch = AsyncMultiStudyOrchestrator(profile_resolver=sdk_map.__getitem__)
+    with pytest.raises(OriginMismatchError) as exc_info:
+        await async_orch.execute_pipeline(
+            _tracking_worker,
+            targets=[
+                StudyTarget(
+                    study_key="STUDY-001",
+                    profile="sponsor_a",
+                    base_url="https://a.imednetapi.com",
+                ),
+                StudyTarget(
+                    study_key="STUDY-002",
+                    profile="sponsor_b",
+                    base_url="https://wrong.example.com",
+                ),
+            ],
+        )
+
+    assert isinstance(exc_info.value, OrchestratorError)
+    assert exc_info.value.study_key == "STUDY-002"
+    assert exc_info.value.profile == "sponsor_b"
+    assert exc_info.value.target_base_url == "https://wrong.example.com"
+    assert exc_info.value.sdk_base_url == "https://b.imednetapi.com"
+    assert worker_invocations == []
+    # SDKs already resolved during fail-fast validation are still closed
+    sdk_a.aclose.assert_awaited_once_with()
+    sdk_b.aclose.assert_awaited_once_with()
+
+    # 2. Equivalent normalized origins pass validation (trailing slash, /api/v1, /api/v1/edc, default port)
+    sync_sdk = _make_sync_sdk(
+        studies=["STUDY-001", "STUDY-002"],
+        base_url="https://a.imednetapi.com/api/v1",
+    )
+    sync_orch = MultiStudyOrchestrator(profile_resolver=lambda _p: sync_sdk)
+    equiv_results = sync_orch.execute_pipeline(
+        lambda s, sdk, log: s,
+        targets=[
+            StudyTarget(
+                study_key="STUDY-001",
+                profile="sponsor_a",
+                base_url="https://a.imednetapi.com/",
+            ),
+            StudyTarget(
+                study_key="STUDY-002",
+                profile="sponsor_a",
+                base_url="https://A.IMEDNETAPI.COM:443/api/v1/edc",
+            ),
+        ],
+    )
+    assert set(equiv_results) == {"sponsor_a:STUDY-001", "sponsor_a:STUDY-002"}
+    assert equiv_results["sponsor_a:STUDY-001"]["status"] == "SUCCESS"
+    assert equiv_results["sponsor_a:STUDY-002"]["status"] == "SUCCESS"
+    sync_sdk.close.assert_called_once_with()

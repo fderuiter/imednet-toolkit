@@ -30,6 +30,7 @@ def test_exception_hierarchy() -> None:
     assert issubclass(errors.PathTraversalValidationError, errors.ClientError)
     assert issubclass(errors.OrchestratorError, errors.ImednetError)
     assert issubclass(errors.FilterConflictError, errors.OrchestratorError)
+    assert issubclass(errors.OriginMismatchError, errors.OrchestratorError)
 
 
 def test_filter_conflict_error_keeps_conflicting_filters() -> None:
@@ -42,3 +43,32 @@ def test_filter_conflict_error_keeps_conflicting_filters() -> None:
     assert err.whitelist == whitelist
     assert err.blacklist == blacklist
     assert "mutually exclusive" in str(err)
+
+
+def test_origin_mismatch_error_exports_and_attributes() -> None:
+    """Test OriginMismatchError attributes, message formatting, and top-level export."""
+    from imednet import OriginMismatchError as TopLevelOriginMismatchError
+
+    assert TopLevelOriginMismatchError is errors.OriginMismatchError
+
+    err = errors.OriginMismatchError(
+        study_key="STUDY-001",
+        profile="sponsor_a",
+        target_base_url="https://wrong.example.com",
+        sdk_base_url="https://a.imednetapi.com",
+    )
+    assert err.study_key == "STUDY-001"
+    assert err.profile == "sponsor_a"
+    assert err.target_base_url == "https://wrong.example.com"
+    assert err.sdk_base_url == "https://a.imednetapi.com"
+    assert "sponsor_a:STUDY-001" in str(err)
+    assert "https://wrong.example.com" in str(err)
+    assert "https://a.imednetapi.com" in str(err)
+
+    unprofiled_err = errors.OriginMismatchError(
+        study_key="STUDY-002",
+        target_base_url="https://wrong.example.com",
+        sdk_base_url="https://a.imednetapi.com",
+    )
+    assert unprofiled_err.profile is None
+    assert "'STUDY-002'" in str(unprofiled_err)
