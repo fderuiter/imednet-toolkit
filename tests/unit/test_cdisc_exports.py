@@ -2502,6 +2502,686 @@ def test_merge_odm_archives_prefers_delta_metadata_pools_and_admin_updates() -> 
     assert sig_def_cra.methodology == "Digital"  # omitted in delta -> preserved
 
 
+def test_merge_odm_archives_upserts_item_groups_and_preserves_metadata() -> None:
+    """merge_odm_archives upserts non-repeating and repeating item groups and retains omitted prior metadata."""
+    import io
+
+    from imednet.datadict import (
+        DataDictionary,
+        OdmAdminData,
+        OdmAnnotation,
+        OdmArchive,
+        OdmAuditRecord,
+        OdmClinicalData,
+        OdmFormData,
+        OdmLocation,
+        OdmMetaDataVersionRef,
+        OdmSignature,
+        OdmSignatureDef,
+        OdmStudyEventData,
+        OdmSubjectData,
+        OdmUser,
+        merge_odm_archives,
+        to_odm_xml,
+        validate_odm_xml,
+        write_odm_xml_stream,
+    )
+    from imednet.datadict.models import Form as DdForm
+    from imednet.datadict.models import ItemGroup as DdItemGroup
+    from imednet.datadict.models import Metadata as DdMetadata
+    from imednet.datadict.models import Variable as DdVariable
+
+    dd = DataDictionary(
+        metadata=DdMetadata(studyKey="S.IGMERGE"),
+        forms=[
+            DdForm(
+                formKey="DM",
+                formName="Demographics",
+                itemGroups=[
+                    DdItemGroup(
+                        oid="IG.DM",
+                        name="Demographics",
+                        repeating=False,
+                        variables=[
+                            DdVariable(variableName="AGE", label="Age", variableType="Integer"),
+                        ],
+                    ),
+                    DdItemGroup(
+                        oid="IG.AE",
+                        name="Adverse Events",
+                        repeating=True,
+                        variables=[
+                            DdVariable(variableName="AETERM", label="AE Term", variableType="Text"),
+                        ],
+                    ),
+                    DdItemGroup(
+                        oid="IG.LABREF",
+                        name="Lab Reference",
+                        repeating=False,
+                        isReferenceData=True,
+                        variables=[
+                            DdVariable(
+                                variableName="LABUNIT", label="Lab Unit", variableType="Text"
+                            ),
+                        ],
+                    ),
+                    DdItemGroup(
+                        oid="IG.LABRNG",
+                        name="Lab Ranges",
+                        repeating=True,
+                        isReferenceData=True,
+                        variables=[
+                            DdVariable(
+                                variableName="LABLOW", label="Lab Low", variableType="Float"
+                            ),
+                        ],
+                    ),
+                ],
+            )
+        ],
+    )
+
+    ar_prior = OdmAuditRecord(
+        id="AR.PRIOR",
+        userOID="USR.PI",
+        locationOID="LOC.S1",
+        dateTimeStamp="2026-02-01T10:00:00Z",
+        reasonForChange="Initial entry",
+    )
+    ar_delta = OdmAuditRecord(
+        id="AR.DELTA",
+        userOID="USR.PI",
+        locationOID="LOC.S1",
+        dateTimeStamp="2026-02-05T10:00:00Z",
+        reasonForChange="Delta correction",
+    )
+    sig_prior = OdmSignature(
+        id="SIG.PRIOR",
+        userOID="USR.PI",
+        locationOID="LOC.S1",
+        signatureOID="SIGDEF.PI",
+        dateTimeStamp="2026-02-01T12:00:00Z",
+    )
+    sig_delta = OdmSignature(
+        id="SIG.DELTA",
+        userOID="USR.PI",
+        locationOID="LOC.S1",
+        signatureOID="SIGDEF.PI",
+        dateTimeStamp="2026-02-05T12:00:00Z",
+    )
+    ann_prior_dm = OdmAnnotation(id="ANN.DM.1", seqNum=1, comment="Prior DM note")
+    ann_delta_dm = OdmAnnotation(id="ANN.DM.2", seqNum=1, comment="Delta DM note")
+    ann_prior_ref = OdmAnnotation(id="ANN.REF.1", seqNum=1, comment="Prior Ref note")
+    ann_delta_ref = OdmAnnotation(id="ANN.REF.2", seqNum=1, comment="Delta Ref note")
+
+    admin_data = (
+        OdmAdminData(
+            studyOID="S.IGMERGE",
+            users=(OdmUser(oid="USR.PI", loginName="pi_user"),),
+            locations=(
+                OdmLocation(
+                    oid="LOC.S1",
+                    name="Site 1",
+                    locationType="Site",
+                    metaDataVersionRefs=(
+                        OdmMetaDataVersionRef(
+                            studyOID="S.IGMERGE",
+                            metaDataVersionOID="MDV.001",
+                            effectiveDate="2026-01-01",
+                        ),
+                    ),
+                ),
+            ),
+            signatureDefs=(
+                OdmSignatureDef(
+                    oid="SIGDEF.PI",
+                    meaning="PI Approval",
+                    legalReason="21 CFR Part 11",
+                    methodology="Electronic",
+                ),
+            ),
+        ),
+    )
+
+    prior_archive = OdmArchive(
+        fileOID="ODM.S.IGMERGE",
+        creationDateTime="2026-02-01T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        metaDataVersionName="Protocol v1",
+        dataDictionary=dd,
+        adminData=admin_data,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.IGMERGE",
+                metaDataVersionOID="MDV.001",
+                itemGroups=(
+                    OdmItemGroupData(
+                        itemGroupOID="IG.LABREF",
+                        itemGroupRepeatKey=None,
+                        transactionType="Insert",
+                        signatureID="SIG.PRIOR",
+                        auditRecord=ar_prior,
+                        signature=sig_prior,
+                        annotations=(ann_prior_ref,),
+                        items=(OdmItemData(itemOID="LABUNIT", value="mg/dL"),),
+                    ),
+                    OdmItemGroupData(
+                        itemGroupOID="IG.LABRNG",
+                        itemGroupRepeatKey="1",
+                        transactionType="Insert",
+                        signatureID="SIG.PRIOR",
+                        auditRecord=ar_prior,
+                        signature=sig_prior,
+                        items=(OdmItemData(itemOID="LABLOW", value="3.5"),),
+                    ),
+                ),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.IGMERGE",
+                metaDataVersionOID="MDV.001",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        siteLocationOID="LOC.S1",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.VISIT_1",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="DM",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.DM",
+                                                itemGroupRepeatKey=None,
+                                                transactionType="Insert",
+                                                signatureID="SIG.PRIOR",
+                                                auditRecord=ar_prior,
+                                                signature=sig_prior,
+                                                annotations=(ann_prior_dm,),
+                                                items=(OdmItemData(itemOID="AGE", value="42"),),
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.AE",
+                                                itemGroupRepeatKey="1",
+                                                transactionType="Insert",
+                                                signatureID="SIG.PRIOR",
+                                                auditRecord=ar_prior,
+                                                signature=sig_prior,
+                                                items=(
+                                                    OdmItemData(itemOID="AETERM", value="Headache"),
+                                                ),
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.AE",
+                                                itemGroupRepeatKey="2",
+                                                transactionType="Insert",
+                                                signatureID="SIG.PRIOR",
+                                                auditRecord=ar_prior,
+                                                signature=sig_prior,
+                                                items=(
+                                                    OdmItemData(itemOID="AETERM", value="Fatigue"),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    delta_archive = OdmArchive(
+        fileOID="ODM.S.IGMERGE",
+        creationDateTime="2026-02-05T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        metaDataVersionName="Protocol v1",
+        dataDictionary=dd,
+        adminData=admin_data,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.IGMERGE",
+                metaDataVersionOID="MDV.001",
+                itemGroups=(
+                    OdmItemGroupData(
+                        itemGroupOID="IG.LABREF",
+                        itemGroupRepeatKey=None,
+                        annotations=(ann_delta_ref,),
+                        items=(OdmItemData(itemOID="LABUNIT", value="mmol/L"),),
+                    ),
+                    OdmItemGroupData(
+                        itemGroupOID="IG.LABRNG",
+                        itemGroupRepeatKey="1",
+                        items=(OdmItemData(itemOID="LABLOW", value="3.8"),),
+                    ),
+                ),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.IGMERGE",
+                metaDataVersionOID="MDV.001",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        siteLocationOID="LOC.S1",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.VISIT_1",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="DM",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.DM",
+                                                itemGroupRepeatKey=None,
+                                                annotations=(ann_delta_dm,),
+                                                items=(OdmItemData(itemOID="AGE", value="43"),),
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.AE",
+                                                itemGroupRepeatKey="1",
+                                                items=(
+                                                    OdmItemData(itemOID="AETERM", value="Migraine"),
+                                                ),
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.AE",
+                                                itemGroupRepeatKey="2",
+                                                transactionType="Update",
+                                                signatureID="SIG.DELTA",
+                                                auditRecord=ar_delta,
+                                                signature=sig_delta,
+                                                items=(
+                                                    OdmItemData(itemOID="AETERM", value="Nausea"),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    prior_snapshot = prior_archive.model_dump()
+    delta_snapshot = delta_archive.model_dump()
+
+    merged = merge_odm_archives(prior_archive, delta_archive)
+
+    assert prior_archive.model_dump() == prior_snapshot
+    assert delta_archive.model_dump() == delta_snapshot
+
+    clin_igs = merged.clinical_data[0].subjects[0].study_events[0].forms[0].item_groups
+    assert [(ig.item_group_oid, ig.item_group_repeat_key) for ig in clin_igs] == [
+        ("IG.DM", None),
+        ("IG.AE", "1"),
+        ("IG.AE", "2"),
+    ]
+
+    # Non-repeating clinical group upserted in place and retains omitted prior metadata
+    dm_ig = clin_igs[0]
+    assert dm_ig.items[0].value == "43"
+    assert dm_ig.transaction_type == "Insert"
+    assert dm_ig.signature_id == "SIG.PRIOR"
+    assert dm_ig.audit_record == ar_prior
+    assert dm_ig.signature == sig_prior
+    assert [(a.id, a.seq_num) for a in dm_ig.annotations] == [("ANN.DM.1", 1), ("ANN.DM.2", 2)]
+
+    # Repeating clinical group preserves omitted prior metadata
+    ae1_ig = clin_igs[1]
+    assert ae1_ig.items[0].value == "Migraine"
+    assert ae1_ig.transaction_type == "Insert"
+    assert ae1_ig.signature_id == "SIG.PRIOR"
+    assert ae1_ig.audit_record == ar_prior
+    assert ae1_ig.signature == sig_prior
+
+    # Repeating clinical group prefers explicit delta metadata
+    ae2_ig = clin_igs[2]
+    assert ae2_ig.items[0].value == "Nausea"
+    assert ae2_ig.transaction_type == "Update"
+    assert ae2_ig.signature_id == "SIG.DELTA"
+    assert ae2_ig.audit_record == ar_delta
+    assert ae2_ig.signature == sig_delta
+
+    # Non-repeating and repeating reference groups upserted in place and retain omitted prior metadata
+    ref_igs = merged.reference_data[0].item_groups
+    assert [(ig.item_group_oid, ig.item_group_repeat_key) for ig in ref_igs] == [
+        ("IG.LABREF", None),
+        ("IG.LABRNG", "1"),
+    ]
+    labref_ig = ref_igs[0]
+    assert labref_ig.items[0].value == "mmol/L"
+    assert labref_ig.transaction_type == "Insert"
+    assert labref_ig.signature_id == "SIG.PRIOR"
+    assert labref_ig.audit_record == ar_prior
+    assert labref_ig.signature == sig_prior
+    assert [(a.id, a.seq_num) for a in labref_ig.annotations] == [
+        ("ANN.REF.1", 1),
+        ("ANN.REF.2", 2),
+    ]
+
+    labrng_ig = ref_igs[1]
+    assert labrng_ig.items[0].value == "3.8"
+    assert labrng_ig.transaction_type == "Insert"
+    assert labrng_ig.signature_id == "SIG.PRIOR"
+    assert labrng_ig.audit_record == ar_prior
+    assert labrng_ig.signature == sig_prior
+
+    # Serialized XML (in-memory and streaming) is schema-valid
+    xml_text = to_odm_xml(merged)
+    assert validate_odm_xml(xml_text) == []
+    buf = io.StringIO()
+    write_odm_xml_stream(merged, buf)
+    assert validate_odm_xml(buf.getvalue()) == []
+
+
+def test_merge_odm_archives_renumbers_annotation_seqnum_and_preserves_ids_and_phi_masking() -> None:
+    """merge_odm_archives assigns unique 1-based SeqNum per container while preserving IDs and PHI masking."""
+    import io
+
+    from imednet.datadict import (
+        DataDictionary,
+        OdmAnnotation,
+        OdmArchive,
+        OdmClinicalData,
+        OdmFormData,
+        OdmStudyEventData,
+        OdmSubjectData,
+        build_odm_archive,
+        merge_odm_archives,
+        to_odm_xml,
+        validate_odm_xml,
+        write_odm_xml_stream,
+    )
+    from imednet.datadict.models import Form as DdForm
+    from imednet.datadict.models import Metadata as DdMetadata
+    from imednet.datadict.models import Variable as DdVariable
+    from imednet.models.queries import Query, QueryComment, QueryStatus
+
+    # 1. Verify sequential 1-based SeqNum renumbering across ClinicalData, ReferenceData,
+    #    SubjectData, StudyEventData, FormData, and ItemGroupData, with id=None deduplication.
+    dd = DataDictionary(
+        metadata=DdMetadata(studyKey="S.SEQ"),
+        forms=[
+            DdForm(
+                formKey="VS",
+                formName="Vital Signs",
+                variables=[DdVariable(variableName="WEIGHT", label="Weight", variableType="Float")],
+            )
+        ],
+    )
+    unid_dup = OdmAnnotation(id=None, seqNum=2, comment="Shared unidentified note")
+    unid_new = OdmAnnotation(id=None, seqNum=2, comment="New unidentified note")
+
+    prior_manual = OdmArchive(
+        fileOID="ODM.S.SEQ",
+        creationDateTime="2026-02-01T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.SEQ",
+                metaDataVersionOID="MDV.001",
+                annotations=(
+                    OdmAnnotation(id="ANN.REF.1", seqNum=1, comment="Ref prior"),
+                    unid_dup,
+                ),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.SEQ",
+                metaDataVersionOID="MDV.001",
+                annotations=(
+                    OdmAnnotation(id="ANN.CLIN.1", seqNum=1, comment="Clin prior"),
+                    unid_dup,
+                ),
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        annotations=(
+                            OdmAnnotation(id="ANN.SUBJ.1", seqNum=1, comment="Subj prior"),
+                        ),
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.V1",
+                                annotations=(
+                                    OdmAnnotation(id="ANN.SE.1", seqNum=1, comment="SE prior"),
+                                ),
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        annotations=(
+                                            OdmAnnotation(
+                                                id="ANN.FORM.1", seqNum=1, comment="Form prior"
+                                            ),
+                                        ),
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                annotations=(
+                                                    OdmAnnotation(
+                                                        id="ANN.IG.1", seqNum=1, comment="IG prior"
+                                                    ),
+                                                ),
+                                                items=(
+                                                    OdmItemData(
+                                                        itemOID="WEIGHT",
+                                                        value="70",
+                                                        annotationID="ANN.CLIN.1",
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    delta_manual = OdmArchive(
+        fileOID="ODM.S.SEQ",
+        creationDateTime="2026-02-05T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.SEQ",
+                metaDataVersionOID="MDV.001",
+                annotations=(
+                    OdmAnnotation(id="ANN.REF.2", seqNum=1, comment="Ref delta"),
+                    unid_dup,
+                    unid_new,
+                ),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.SEQ",
+                metaDataVersionOID="MDV.001",
+                annotations=(
+                    OdmAnnotation(id="ANN.CLIN.2", seqNum=1, comment="Clin delta"),
+                    unid_dup,
+                    unid_new,
+                ),
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        annotations=(
+                            OdmAnnotation(id="ANN.SUBJ.2", seqNum=1, comment="Subj delta"),
+                        ),
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.V1",
+                                annotations=(
+                                    OdmAnnotation(id="ANN.SE.2", seqNum=1, comment="SE delta"),
+                                ),
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        annotations=(
+                                            OdmAnnotation(
+                                                id="ANN.FORM.2", seqNum=1, comment="Form delta"
+                                            ),
+                                        ),
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                annotations=(
+                                                    OdmAnnotation(
+                                                        id="ANN.IG.2", seqNum=1, comment="IG delta"
+                                                    ),
+                                                ),
+                                                items=(
+                                                    OdmItemData(
+                                                        itemOID="WEIGHT",
+                                                        value="71",
+                                                        annotationID="ANN.CLIN.2",
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    merged_manual = merge_odm_archives(prior_manual, delta_manual)
+
+    assert [(a.id, a.seq_num) for a in merged_manual.clinical_data[0].annotations] == [
+        ("ANN.CLIN.1", 1),
+        (None, 2),
+        ("ANN.CLIN.2", 3),
+        (None, 4),
+    ]
+    assert [(a.id, a.seq_num) for a in merged_manual.reference_data[0].annotations] == [
+        ("ANN.REF.1", 1),
+        (None, 2),
+        ("ANN.REF.2", 3),
+        (None, 4),
+    ]
+    subj = merged_manual.clinical_data[0].subjects[0]
+    ev = subj.study_events[0]
+    form = ev.forms[0]
+    ig = form.item_groups[0]
+    assert [(a.id, a.seq_num) for a in subj.annotations] == [("ANN.SUBJ.1", 1), ("ANN.SUBJ.2", 2)]
+    assert [(a.id, a.seq_num) for a in ev.annotations] == [("ANN.SE.1", 1), ("ANN.SE.2", 2)]
+    assert [(a.id, a.seq_num) for a in form.annotations] == [("ANN.FORM.1", 1), ("ANN.FORM.2", 2)]
+    assert [(a.id, a.seq_num) for a in ig.annotations] == [("ANN.IG.1", 1), ("ANN.IG.2", 2)]
+    assert ig.items[0].annotation_id == "ANN.CLIN.2"
+    assert validate_odm_xml(to_odm_xml(merged_manual)) == []
+
+    # 2. Verify end-to-end build_odm_archive + merge_odm_archives renumbering and PHI masking parity
+    forms = [Form(form_id=1, form_key="DM", form_name="Demographics")]
+    variables = [
+        Variable(
+            variable_id=1, variable_name="Q01", label="Patient Name", form_id=1, form_key="DM"
+        ),
+        Variable(
+            variable_id=2, variable_name="NOTE", label="Clinical Note", form_id=1, form_key="DM"
+        ),
+    ]
+    subjects = [Subject(subject_key="SUBJ-01", site_id=1, site_name="Site 1")]
+
+    prior_built = build_odm_archive(
+        "S_SEQ_PHI",
+        forms=forms,
+        variables=variables,
+        subjects=subjects,
+        records=[
+            Record(
+                study_key="S_SEQ_PHI",
+                record_id=10,
+                subject_key="SUBJ-01",
+                site_id=1,
+                form_id=1,
+                form_key="DM",
+                record_data={"Q01": "Jane Doe"},
+            )
+        ],
+        queries=[
+            Query(
+                annotation_id=500,
+                record_id=10,
+                subject_key="SUBJ-01",
+                variable="Q01",
+                status=QueryStatus.OPEN,
+                query_comments=[
+                    QueryComment(sequence=1, comment="First comment Jane Doe"),
+                    QueryComment(sequence=2, comment="Second comment Jane Doe"),
+                ],
+            )
+        ],
+        mask_phi=False,
+    )
+    delta_built = build_odm_archive(
+        "S_SEQ_PHI",
+        forms=forms,
+        variables=variables,
+        subjects=subjects,
+        records=[
+            Record(
+                study_key="S_SEQ_PHI",
+                record_id=11,
+                subject_key="SUBJ-01",
+                site_id=1,
+                form_id=1,
+                form_key="DM",
+                record_data={"NOTE": "Routine visit"},
+            )
+        ],
+        queries=[
+            Query(
+                annotation_id=600,
+                record_id=11,
+                subject_key="SUBJ-01",
+                variable="NOTE",
+                status=QueryStatus.OPEN,
+                query_comments=[
+                    QueryComment(sequence=1, comment="Routine protocol check passed"),
+                ],
+            )
+        ],
+        mask_phi=False,
+    )
+
+    merged_built = merge_odm_archives(prior_built, delta_built)
+    assert [(a.id, a.seq_num) for a in merged_built.clinical_data[0].annotations] == [
+        ("ANN_500_1", 1),
+        ("ANN_500_2", 2),
+        ("ANN_600_1", 3),
+    ]
+
+    masked_xml = to_odm_xml(merged_built, mask_phi=True)
+    assert validate_odm_xml(masked_xml) == []
+    assert "Jane Doe" not in masked_xml
+    assert "Routine protocol check passed" in masked_xml
+
+    stream_buf = io.StringIO()
+    write_odm_xml_stream(merged_built, stream_buf, mask_phi=True)
+    stream_xml = stream_buf.getvalue()
+    assert validate_odm_xml(stream_xml) == []
+    assert "Jane Doe" not in stream_xml
+    assert "Routine protocol check passed" in stream_xml
+
+
 def test_incremental_export_to_odm_preserves_signatures_repeat_keys_units_and_multi_mdv(
     tmp_path: Path,
 ) -> None:
