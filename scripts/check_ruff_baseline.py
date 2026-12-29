@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-RATCHETED_RULES = frozenset({"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"})
+RATCHETED_RULES = frozenset({"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917"})
 FORBIDDEN_GLOBAL_IGNORES = frozenset(
     {
         "C901",
@@ -52,26 +52,28 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
         {"C901", "E501", "PLR0912", "PLR0915"}
     ),
     "packages/core/src/imednet/cli/export/__init__.py": frozenset(
-        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/core/src/imednet/cli/jobs/__init__.py": frozenset(
-        {"C901", "E501", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/core/src/imednet/cli/records/__init__.py": frozenset(
-        {"C901", "E501", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/core/src/imednet/cli/subjects/__init__.py": frozenset({"E501"}),
     "packages/core/src/imednet/cli/utils/_write_batch.py": frozenset({"C901", "E501", "PLR0913"}),
     "packages/core/src/imednet/cli/utils/args.py": frozenset(
         {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
     ),
-    "packages/core/src/imednet/cli/utils/commands.py": frozenset({"C901", "PLR0913", "PLR0915"}),
+    "packages/core/src/imednet/cli/utils/commands.py": frozenset(
+        {"C901", "PLR0913", "PLR0915", "PLR0917"}
+    ),
     "packages/core/src/imednet/cli/utils/diagnostics.py": frozenset({"PLR0913"}),
     "packages/core/src/imednet/cli/utils/export.py": frozenset(
         {"C901", "E501", "PLR0912", "PLR0913", "PLR0915"}
     ),
     "packages/core/src/imednet/cli/utils/grid.py": frozenset(
-        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/core/src/imednet/cli/utils/output.py": frozenset(
         {"C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
@@ -82,20 +84,22 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
         {"C901", "E501", "PLR0912", "PLR0913", "PLR0915"}
     ),
     "packages/core/src/imednet/config.py": frozenset(
-        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
-    "packages/core/src/imednet/core/base_client.py": frozenset({"PLR0912", "PLR0913"}),
+    "packages/core/src/imednet/core/base_client.py": frozenset({"PLR0912", "PLR0913", "PLR0917"}),
     "packages/core/src/imednet/core/context.py": frozenset({"C901", "E501", "PLR0911", "PLR0912"}),
     "packages/core/src/imednet/core/endpoint/base.py": frozenset({"C901", "PLR0912", "PLR0915"}),
     "packages/core/src/imednet/core/endpoint/dispatch.py": frozenset({"C901", "PLR0913"}),
-    "packages/core/src/imednet/core/endpoint/operations/filter_get.py": frozenset({"PLR0913"}),
+    "packages/core/src/imednet/core/endpoint/operations/filter_get.py": frozenset(
+        {"PLR0913", "PLR0917"}
+    ),
     "packages/core/src/imednet/core/endpoint/operations/list.py": frozenset({"E501", "PLR0913"}),
     "packages/core/src/imednet/core/endpoint/operations/record_create.py": frozenset({"PLR0913"}),
     "packages/core/src/imednet/core/http/executor.py": frozenset({"E501"}),
-    "packages/core/src/imednet/core/http_client_base.py": frozenset({"C901", "PLR0913"}),
-    "packages/core/src/imednet/core/operations/executor.py": frozenset({"PLR0913"}),
+    "packages/core/src/imednet/core/http_client_base.py": frozenset({"C901", "PLR0913", "PLR0917"}),
+    "packages/core/src/imednet/core/operations/executor.py": frozenset({"PLR0913", "PLR0917"}),
     "packages/core/src/imednet/core/paginator.py": frozenset(
-        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/core/src/imednet/core/parsing.py": frozenset({"E501"}),
     "packages/core/src/imednet/datadict/cdisc_builders.py": frozenset(
@@ -108,7 +112,7 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
     "packages/core/src/imednet/datadict/exchange.py": frozenset({"C901", "E501"}),
     "packages/core/src/imednet/datadict/loaders/api.py": frozenset({"C901", "PLR0911", "PLR0912"}),
     "packages/core/src/imednet/datadict/loaders/cdisc_odm.py": frozenset(
-        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/core/src/imednet/datadict/loaders/csv_export.py": frozenset(
         {"C901", "E501", "PLR0912", "PLR0913", "PLR0915"}
@@ -136,7 +140,9 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
     "packages/core/src/imednet/errors/hints.py": frozenset({"PLR0911"}),
     "packages/core/src/imednet/errors/plugin.py": frozenset({"E501"}),
     "packages/core/src/imednet/errors/registry.py": frozenset({"C901", "PLR0911", "PLR0912"}),
-    "packages/core/src/imednet/form_designer/builder.py": frozenset({"C901", "PLR0912", "PLR0913"}),
+    "packages/core/src/imednet/form_designer/builder.py": frozenset(
+        {"C901", "PLR0912", "PLR0913", "PLR0917"}
+    ),
     "packages/core/src/imednet/form_designer/client.py": frozenset({"C901"}),
     "packages/core/src/imednet/integrations/_export_contracts.py": frozenset({"E501"}),
     "packages/core/src/imednet/integrations/_record_timestamp_bounds.py": frozenset(
@@ -152,15 +158,15 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
         {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
     ),
     "packages/core/src/imednet/integrations/export.py": frozenset(
-        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/core/src/imednet/integrations/parquet.py": frozenset(
         {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
     ),
     "packages/core/src/imednet/integrations/sink_base.py": frozenset(
-        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
-    "packages/core/src/imednet/models/_lifecycle.py": frozenset({"E501", "PLR0913"}),
+    "packages/core/src/imednet/models/_lifecycle.py": frozenset({"E501", "PLR0913", "PLR0917"}),
     "packages/core/src/imednet/models/base.py": frozenset(
         {"C901", "E501", "PLR0911", "PLR0912", "PLR0915"}
     ),
@@ -174,7 +180,7 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
     "packages/core/src/imednet/models/queries.py": frozenset({"C901", "PLR0911", "PLR0912"}),
     "packages/core/src/imednet/models/record_revisions.py": frozenset({"E501"}),
     "packages/core/src/imednet/models/sdtm.py": frozenset(
-        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/core/src/imednet/models/standards.py": frozenset({"C901", "E501", "PLR0911"}),
     "packages/core/src/imednet/models/study_config.py": frozenset({"E501"}),
@@ -182,8 +188,10 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
     "packages/core/src/imednet/orchestration/orchestrator.py": frozenset(
         {"C901", "E501", "PLR0913"}
     ),
-    "packages/core/src/imednet/plugins.py": frozenset({"C901", "E501", "PLR0911", "PLR0913"}),
-    "packages/core/src/imednet/sdk.py": frozenset({"C901", "E501", "PLR0913"}),
+    "packages/core/src/imednet/plugins.py": frozenset(
+        {"C901", "E501", "PLR0911", "PLR0913", "PLR0917"}
+    ),
+    "packages/core/src/imednet/sdk.py": frozenset({"C901", "E501", "PLR0913", "PLR0917"}),
     "packages/core/src/imednet/sdk_convenience.py": frozenset({"E501", "PLR0911", "PLR0913"}),
     "packages/core/src/imednet/simulation/_fixtures.py": frozenset({"PLR0913"}),
     "packages/core/src/imednet/simulation/_jobs.py": frozenset(
@@ -208,7 +216,7 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
         {"C901", "PLR0911", "PLR0912", "PLR0913"}
     ),
     "packages/core/src/imednet/utils/batch_coordinator.py": frozenset(
-        {"C901", "PLR0911", "PLR0913"}
+        {"C901", "PLR0911", "PLR0913", "PLR0917"}
     ),
     "packages/core/src/imednet/utils/batch_results.py": frozenset(
         {"C901", "E501", "PLR0911", "PLR0912", "PLR0915"}
@@ -257,7 +265,7 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
     ),
     "packages/plugins-sinks/src/imednet_sinks/plugin.py": frozenset({"E501"}),
     "packages/plugins-sinks/src/imednet_sinks/warehouse.py": frozenset(
-        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/plugins-tui/src/imednet_tui/app.py": frozenset(
         {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
@@ -270,10 +278,10 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
     ),
     "packages/plugins-tui/src/imednet_tui/profiles_modal.py": frozenset({"E501"}),
     "packages/plugins-workflows/src/imednet_workflows/_airflow_cas.py": frozenset(
-        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/_audit_cli.py": frozenset(
-        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/_config_cli.py": frozenset({"E501"}),
     "packages/plugins-workflows/src/imednet_workflows/_filter_bounds.py": frozenset({"C901"}),
@@ -281,13 +289,13 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
         {"E501", "PLR0911"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/_workflow_helpers.py": frozenset(
-        {"C901", "PLR0913"}
+        {"C901", "PLR0913", "PLR0917"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/cached_loader.py": frozenset(
         {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/cli.py": frozenset(
-        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/config_version_control.py": frozenset(
         {"C901", "E501", "PLR0911", "PLR0912", "PLR0915"}
@@ -308,13 +316,13 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
         {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/record_update.py": frozenset(
-        {"E501", "PLR0913"}
+        {"E501", "PLR0913", "PLR0917"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/register_subjects.py": frozenset(
-        {"E501", "PLR0913"}
+        {"E501", "PLR0913", "PLR0917"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/state_ledger.py": frozenset(
-        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/sync_worker.py": frozenset(
         {"C901", "PLR0912"}
@@ -324,7 +332,7 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
         {"C901", "E501", "PLR0911", "PLR0912", "PLR0913"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/uat/engine.py": frozenset(
-        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/uat/generator.py": frozenset(
         {"C901", "PLR0911", "PLR0912", "PLR0915"}
@@ -336,7 +344,7 @@ ALLOWED_LEGACY_BASELINE: dict[str, frozenset[str]] = {
         {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/uat/submission.py": frozenset(
-        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"}
+        {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917"}
     ),
     "packages/plugins-workflows/src/imednet_workflows/wizard.py": frozenset(
         {"C901", "E501", "PLR0912"}

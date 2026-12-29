@@ -903,7 +903,7 @@ def test_ruff_baseline_ratchet_rejects_stale_new_global_and_wildcard_exemptions(
 
 
 def test_ruff_enforces_complexity_and_line_length_on_new_package_src_file() -> None:
-    """Root pyproject.toml must reject C901, PLR0911-0915, and E501 in new package src files."""
+    """Root pyproject.toml must reject C901, PLR0911-0917, and E501 in new package src files."""
     import json
     import subprocess
 
@@ -912,7 +912,7 @@ def test_ruff_enforces_complexity_and_line_length_on_new_package_src_file() -> N
     sample_code = (
         '"""Synthetic module verifying complexity and line-length enforcement."""\n\n'
         "def too_complex(a, b, c, d, e, f):\n"
-        '    """Trigger C901, PLR0911, PLR0912, PLR0913, PLR0915, and E501."""\n'
+        '    """Trigger C901, PLR0911, PLR0912, PLR0913, PLR0915, PLR0917, and E501."""\n'
         f"    long_text = '{'x' * 105}'\n"
         "    if a == 1:\n        return 1\n"
         "    if a == 2:\n        return 2\n"
@@ -951,7 +951,7 @@ def test_ruff_enforces_complexity_and_line_length_on_new_package_src_file() -> N
     )
     assert proc.returncode == 1
     codes = {item["code"] for item in json.loads(proc.stdout)}
-    assert {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915"} <= codes
+    assert {"C901", "E501", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "PLR0917"} <= codes
 
 
 def test_fast_hygiene_checks_builds_ordered_commands_and_runs_in_sequence(

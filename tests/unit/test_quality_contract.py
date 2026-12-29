@@ -94,6 +94,7 @@ EXPECTED_TEST_IGNORES = [
     "PLR0912",
     "PLR0913",
     "PLR0915",
+    "PLR0917",
 ]
 EXPECTED_WORKFLOW_JOB_TIMEOUTS: dict[str, dict[str, int]] = {
     "ci.yml": {
@@ -484,6 +485,7 @@ def _assert_guardrail_contract(
                 "PLR0912",
                 "PLR0913",
                 "PLR0915",
+                "PLR0917",
             }
             assert not ratcheted_overlap, (
                 f"Package-wide complexity/line-length glob must not be configured: "

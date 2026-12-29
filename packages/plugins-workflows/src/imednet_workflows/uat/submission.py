@@ -474,7 +474,7 @@ class _BulkRecordSubmissionBase:
         batches: list[BatchSubmission],
         *,
         resolve_results: bool | None = None,
-    ) -> JobPollSummary | None | Awaitable[JobPollSummary | None]:
+    ) -> JobPollSummary | Awaitable[JobPollSummary | None] | None:
         raise NotImplementedError
 
     def _snapshot_existing_subjects(
