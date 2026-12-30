@@ -102,7 +102,7 @@ universal ``uv.lock`` dependency audit (``scripts/audit_dependencies.py``, which
 exports PEP 751 ``pylock.toml`` and runs
 ``uv run --locked --inexact --only-group audit pip-audit --locked -s osv`` across every external
 package and platform/Python marker with zero ignored advisories) alongside the
-package-scoped ``uvx``-isolated ``semgrep``, ``vulture`` dead-code, and
+package-scoped isolated hash-verified ``semgrep`` (``scripts/run_semgrep.py``), ``vulture`` dead-code, and
 ``pylint`` similarity gates. In CI (``.github/workflows/ci.yml`` for pull requests and ``merge_group``, and
 ``.github/workflows/main-assurance.yml`` for ``main`` pushes and nightly runs),
 ``fast-checks`` executes ``pre-commit`` (``ruff-check``, ``ruff-format``,
@@ -114,8 +114,8 @@ hygiene checks via ``uv run python scripts/run_fast_hygiene_checks.py``
 checks, and the ``README.md`` Quick Start snippet with ``simulation_mode=True``),
 and conditional
 smoke fuzzing/performance checks; after ``plan``, ``quality``
-(``scripts/check_ruff_baseline.py``, ``scripts/audit_dependencies.py`` universal ``pip-audit``, ``uvx``-isolated
-``semgrep``, ``zizmor``, ``vulture``, single-pass strict ``pylint`` ``duplicate-code``,
+(``scripts/check_ruff_baseline.py``, ``scripts/audit_dependencies.py`` universal ``pip-audit``, isolated hash-verified
+``semgrep`` via ``scripts/run_semgrep.py``, ``zizmor``, ``vulture``, single-pass strict ``pylint`` ``duplicate-code``,
 strict ``mypy``, and non-mutating ``imednet.models.engine --check`` plus
 ``--typecheck``; skipped only on ``docs/`` or non-packaged
 ``*.md`` diffs), the fast Python 3.12 path (4 sharded ``test-core`` jobs +

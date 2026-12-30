@@ -272,16 +272,12 @@ def _assert_guardrail_contract(
         "pip-audit",
     ]
 
+    semgrep_in_path = ROOT / ".github/requirements/semgrep-requirements.in"
+    assert semgrep_in_path.is_file(), "Missing .github/requirements/semgrep-requirements.in"
     semgrep_reqs_path = ROOT / ".github/requirements/semgrep-requirements.txt"
     assert semgrep_reqs_path.is_file(), "Missing .github/requirements/semgrep-requirements.txt"
-    semgrep_lines = [
-        line.strip()
-        for line in semgrep_reqs_path.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
-    assert len(semgrep_lines) == 1 and re.fullmatch(
-        r"semgrep==\d+\.\d+(?:\.\d+)?", semgrep_lines[0]
-    ), f"Invalid semgrep-requirements.txt content: {semgrep_lines!r}"
+    semgrep_rules_path = ROOT / ".github/semgrep/security-audit.yml"
+    assert semgrep_rules_path.is_file(), "Missing vendored .github/semgrep/security-audit.yml"
 
     default_env = project["tool"]["hatch"]["envs"]["default"]
     assert default_env.get("detached") is True
@@ -550,8 +546,10 @@ def _assert_guardrail_contract(
     assert "--ignore-vuln" not in lint_scripts["audit"]
     assert (
         lint_scripts["semgrep-check"]
-        == "uv run --no-project --with-requirements .github/requirements/semgrep-requirements.txt semgrep scan --config p/security-audit --metrics off --error {args:packages scripts}"
+        == f"{locked_uv_prefix}python scripts/run_semgrep.py --config .github/semgrep/security-audit.yml {{args:packages scripts}}"
     )
+    assert "--config p/" not in lint_scripts["semgrep-check"]
+    assert re.search(r"(?<![A-Za-z0-9_.-])p/security-audit", lint_scripts["semgrep-check"]) is None
     assert (
         lint_scripts["vulture-check"]
         == "uv run --locked --inexact --only-group vulture vulture {args:packages} vulture_whitelist.py --min-confidence 80 --exclude **/tests/**,**/docs/**,**/scripts/**"
@@ -2140,8 +2138,17 @@ def _mutate_semgrep_excludes_scripts(
     project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
 ) -> None:
     project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"] = (
-        "uv run --no-project --with-requirements .github/requirements/semgrep-requirements.txt "
-        "semgrep scan --config p/security-audit --metrics off --error {args:packages}"
+        "uv run --locked --all-packages --all-extras "
+        "python scripts/run_semgrep.py --config .github/semgrep/security-audit.yml {args:packages}"
+    )
+
+
+def _mutate_semgrep_remote_ruleset(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["lint"]["scripts"]["semgrep-check"] = (
+        "uv run --locked --all-packages --all-extras "
+        "python scripts/run_semgrep.py --config p/security-audit {args:packages scripts}"
     )
 
 
@@ -2505,6 +2512,7 @@ def _mutate_verify_pyodide_tutorials_underscore_missing_playwright_group(
         _mutate_unisolated_semgrep_check,
         _mutate_semgrep_version_drift,
         _mutate_semgrep_excludes_scripts,
+        _mutate_semgrep_remote_ruleset,
         _mutate_global_s101_ignore,
         _mutate_global_complexity_ignore,
         _mutate_global_e501_ignore,
@@ -5326,3 +5334,56 @@ def test_workflow_matrix_fail_fast_policy() -> None:
                     f"{wf_name}:{job_id} must set strategy.fail-fast to {expected_fail_fast!r}, "
                     f"got {actual_fail_fast!r}"
                 )
+
+
+def test_semgrep_hash_lock_and_local_ruleset_contract() -> None:
+    """Semgrep must be hash-locked outside uv.lock and scan against a vendored local ruleset."""
+    from scripts import run_semgrep
+
+    semgrep_in_path = ROOT / ".github/requirements/semgrep-requirements.in"
+    assert semgrep_in_path.is_file(), "Missing .github/requirements/semgrep-requirements.in"
+    semgrep_in_lines = [
+        line.strip()
+        for line in semgrep_in_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert len(semgrep_in_lines) == 1 and re.fullmatch(
+        r"semgrep==\d+\.\d+(?:\.\d+)?", semgrep_in_lines[0]
+    ), f"Invalid semgrep-requirements.in content: {semgrep_in_lines!r}"
+    expected_semgrep_pin = semgrep_in_lines[0]
+
+    semgrep_reqs_path = ROOT / ".github/requirements/semgrep-requirements.txt"
+    assert semgrep_reqs_path.is_file(), "Missing .github/requirements/semgrep-requirements.txt"
+    semgrep_reqs_text = semgrep_reqs_path.read_text(encoding="utf-8")
+    assert expected_semgrep_pin in semgrep_reqs_text, (
+        f"semgrep-requirements.txt must match {expected_semgrep_pin!r} from semgrep-requirements.in"
+    )
+    run_semgrep.validate_requirements_file(semgrep_reqs_path)
+    assert "--hash=sha256:" in semgrep_reqs_text
+
+    # Confirm Semgrep remains isolated from uv.lock and [dependency-groups].
+    uv_lock_text = (ROOT / "uv.lock").read_text(encoding="utf-8")
+    assert 'name = "semgrep"' not in uv_lock_text
+
+    semgrep_rules_path = ROOT / ".github/semgrep/security-audit.yml"
+    assert semgrep_rules_path.is_file(), "Missing vendored .github/semgrep/security-audit.yml"
+    semgrep_rules_text = semgrep_rules_path.read_text(encoding="utf-8")
+    assert "Snapshot date:" in semgrep_rules_text
+    assert "Upstream source:" in semgrep_rules_text
+    parsed_semgrep_rules = yaml.safe_load(semgrep_rules_text)
+    assert (
+        isinstance(parsed_semgrep_rules, dict)
+        and isinstance(parsed_semgrep_rules.get("rules"), list)
+        and len(parsed_semgrep_rules["rules"]) > 0
+    ), "Vendored .github/semgrep/security-audit.yml must define non-empty rules"
+
+    run_semgrep_source = (ROOT / "scripts/run_semgrep.py").read_text(encoding="utf-8")
+    assert "--require-hashes" in run_semgrep_source
+    assert "--metrics" in run_semgrep_source
+    assert "--error" in run_semgrep_source
+
+    run_quality_gates_source = (ROOT / "scripts/run_quality_gates.py").read_text(encoding="utf-8")
+    assert "scripts/run_semgrep.py" in run_quality_gates_source
+    assert ".github/semgrep/security-audit.yml" in run_quality_gates_source
+    assert re.search(r"(?<![A-Za-z0-9_.-])p/security-audit", run_quality_gates_source) is None
+    assert "--config p/" not in run_quality_gates_source
