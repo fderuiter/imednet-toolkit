@@ -520,6 +520,12 @@ def _assert_guardrail_contract(
     ):
         assert "--locked" in default_scripts[docs_script]
         assert "--group docs" in default_scripts[docs_script]
+    expected_pyodide_runner = (
+        "uv run --locked --inexact --only-group playwright "
+        "python scripts/verify_pyodide_tutorials.py {args}"
+    )
+    for pyodide_script in ("verify-pyodide-tutorials", "verify_pyodide_tutorials"):
+        assert default_scripts[pyodide_script] == expected_pyodide_runner
 
     lint_scripts = lint_env["scripts"]
     assert lint_scripts["all"] == expected_quality_runner
@@ -2463,6 +2469,22 @@ def _mutate_hatch_test_missing_docs_group(
     )
 
 
+def _mutate_verify_pyodide_tutorials_missing_playwright_group(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify-pyodide-tutorials"] = (
+        "uv run --locked --all-packages --all-extras python scripts/verify_pyodide_tutorials.py {args}"
+    )
+
+
+def _mutate_verify_pyodide_tutorials_underscore_missing_playwright_group(
+    project: dict, hooks: dict, typos_cfg: dict, pipeline: dict
+) -> None:
+    project["tool"]["hatch"]["envs"]["default"]["scripts"]["verify_pyodide_tutorials"] = (
+        "uv run --locked --all-packages --all-extras python scripts/verify_pyodide_tutorials.py {args}"
+    )
+
+
 @pytest.mark.parametrize(
     "mutator",
     [
@@ -2567,6 +2589,8 @@ def _mutate_hatch_test_missing_docs_group(
         _mutate_reintroduced_blanket_warning_ignore,
         _mutate_verify_tests_missing_docs_group,
         _mutate_hatch_test_missing_docs_group,
+        _mutate_verify_pyodide_tutorials_missing_playwright_group,
+        _mutate_verify_pyodide_tutorials_underscore_missing_playwright_group,
     ],
 )
 def test_guardrail_manifest_contract_rejects_simulated_drift(mutator) -> None:
@@ -2664,7 +2688,22 @@ def _assert_verification_guides_parity(
     fast_hygiene_bullet = _extract_markdown_bullet(agents_text, "Fast Hygiene Checks")
     strict_typing_bullet = _extract_markdown_bullet(agents_text, "Strict Typing")
     ci_graph_bullet = _extract_markdown_bullet(agents_text, "CI Pipeline Graph")
+    documentation_bullet = _extract_markdown_bullet(agents_text, "Documentation")
     quality_bullet = _extract_markdown_bullet(agents_text, "Quality & Security Audits")
+
+    required_playwright_tokens = (
+        "hatch run verify-pyodide-tutorials",
+        "uv run --locked --inexact --only-group playwright playwright install chromium",
+        "IMEDNET_REQUIRE_PLAYWRIGHT=1",
+        "IMEDNET_BUILT_HTML_DIR=docs/_build/html",
+        "uv run --locked --inexact --group playwright pytest",
+    )
+    for doc_name, text in (
+        ("AGENTS.md Documentation bullet", documentation_bullet),
+        ("docs/how-to/verification.rst", verification_rst_text),
+    ):
+        for token in required_playwright_tokens:
+            assert token in text, f"{doc_name} must document locked Playwright token {token!r}"
 
     fast_checks_match = re.search(
         r"``fast-checks``\s+executes\s+``pre-commit``\s*\(([^)]+)\)",
@@ -2884,6 +2923,30 @@ def _mutate_agents_missing_wheel_verifier_script(
     )
 
 
+def _mutate_agents_missing_playwright_commands(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    lines = [
+        "- **Documentation:** `hatch run docs` (local docs builds require Python 3.13 or newer)."
+        if line.strip().startswith("- **Documentation:**")
+        else line
+        for line in agents_text.splitlines()
+    ]
+    return "\n".join(lines), verification_rst_text
+
+
+def _mutate_verification_rst_missing_playwright_commands(
+    agents_text: str, verification_rst_text: str
+) -> tuple[str, str]:
+    return (
+        agents_text,
+        verification_rst_text.replace(
+            "uv run --locked --inexact --only-group playwright playwright install chromium",
+            "playwright install chromium",
+        ),
+    )
+
+
 @pytest.mark.parametrize(
     "mutator",
     [
@@ -2899,6 +2962,8 @@ def _mutate_agents_missing_wheel_verifier_script(
         _mutate_agents_missing_ci_job,
         _mutate_agents_reintroduced_standalone_fuzzing_job,
         _mutate_agents_missing_wheel_verifier_script,
+        _mutate_agents_missing_playwright_commands,
+        _mutate_verification_rst_missing_playwright_commands,
     ],
 )
 def test_verification_guides_parity_rejects_simulated_drift(mutator) -> None:

@@ -39,6 +39,16 @@ Before proposing any code change, execute and pass all CI quality gates locally.
 
       hatch run docs
 
+5. Run local Playwright browser checks (Pyodide tutorials and docs accessibility/diagrams) using the locked ``playwright`` dependency group matching CI:
+
+   .. code-block:: bash
+
+      uv run --locked --inexact --only-group playwright playwright install chromium
+      hatch run verify-pyodide-tutorials --html-dir docs/_build/html
+      IMEDNET_REQUIRE_PLAYWRIGHT=1 IMEDNET_BUILT_HTML_DIR=docs/_build/html uv run --locked --inexact --group playwright pytest -o addopts="" --tb=short -ra tests/unit/test_docs_accessibility.py tests/unit/docs_accessibility
+
+   Pass ``--static-only`` to ``hatch run verify-pyodide-tutorials`` to run static checks without launching Chromium (on Linux, run ``uv run --locked --inexact --only-group playwright playwright install-deps chromium`` if system browser libraries are missing).
+
 Canonical tasks
 ---------------
 
@@ -47,7 +57,9 @@ non-mutating ``typos --force-exclude .`` spell checking, ``ModelEngine``
 ``.pyi`` stub parity via ``python -m imednet.models.engine --check``,
 stub-free model body checking via ``python -m imednet.models.engine --typecheck``,
 and the typing targets), ``hatch run verify-tests`` (offline workspace tests and
-90% coverage), ``hatch run docs`` (strict documentation checks), and
+90% coverage), ``hatch run docs`` (strict documentation checks),
+``hatch run verify-pyodide-tutorials`` (locked ``--inexact --only-group playwright``
+Pyodide tutorial verification), and
 ``hatch run validate-package-consumption`` (isolated clean-venv wheel,
 sdist archive inspection, clean-room sdist wheel rebuilds, tightened internal
 ``Requires-Dist`` SemVer major bounds (``<{major + 1}.0.0`` for ``>=1.0.0``,

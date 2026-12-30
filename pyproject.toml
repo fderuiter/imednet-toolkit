@@ -397,7 +397,7 @@ validate-diagrams = "uv run --locked --all-packages --all-extras python scripts/
 validate-docs = "uv run --locked --group docs python scripts/validate_docs.py {args}"
 validate-package-consumption = "uv run --locked --all-packages --all-extras python scripts/validate_package_consumption.py {args}"
 validate-showcases = "uv run --locked --all-packages --all-extras python scripts/validate_showcases.py {args}"
-verify-pyodide-tutorials = "uv run --locked --all-packages --all-extras python scripts/verify_pyodide_tutorials.py {args}"
+verify-pyodide-tutorials = "uv run --locked --inexact --only-group playwright python scripts/verify_pyodide_tutorials.py {args}"
 audit_dependencies = "uv run --locked --all-packages --all-extras python scripts/audit_dependencies.py {args}"
 check_root_files = "uv run --locked --all-packages --all-extras python scripts/check_root_files.py {args}"
 ci_plan = "uv run --locked --all-packages --all-extras python scripts/ci_plan.py {args}"
@@ -408,7 +408,7 @@ validate_diagrams = "uv run --locked --all-packages --all-extras python scripts/
 validate_docs = "uv run --locked --group docs python scripts/validate_docs.py {args}"
 validate_package_consumption = "uv run --locked --all-packages --all-extras python scripts/validate_package_consumption.py {args}"
 validate_showcases = "uv run --locked --all-packages --all-extras python scripts/validate_showcases.py {args}"
-verify_pyodide_tutorials = "uv run --locked --all-packages --all-extras python scripts/verify_pyodide_tutorials.py {args}"
+verify_pyodide_tutorials = "uv run --locked --inexact --only-group playwright python scripts/verify_pyodide_tutorials.py {args}"
 
 [tool.hatch.envs.lint]
 detached = true
