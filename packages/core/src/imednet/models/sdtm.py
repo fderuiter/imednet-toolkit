@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import math
 import re
@@ -24,6 +25,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel
 
+from imednet.utils.async_bridge import maybe_to_thread
 from imednet.utils.security import (
     SensitivityRegistry,
     global_sensitivity_registry,
@@ -62,6 +64,16 @@ _MM_DD_YYYY_PATTERN = re.compile(
 )
 _NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]+")
 _UNSET_PIPELINE: Any = object()
+_ASYNC_ORDER_CHUNK_SIZE = 256
+_ASYNC_ORDER_INLINE_THRESHOLD = 64
+
+_SdtmSortKey = tuple[
+    tuple[int, str, str],
+    tuple[tuple[int, str], ...],
+    tuple[int, int, str],
+    int,
+]
+_SdtmOrderEntry = tuple[str, str, _SdtmSortKey, int, Any]
 
 
 def _is_deleted_record(rec: Any) -> bool:
@@ -2711,6 +2723,79 @@ class _SdtmNormalizer:
             for vname in self.std_vars
             if vname not in ("STUDYID", "DOMAIN", "USUBJID", self.seq_var)
         )
+        self._compiled_ordering_std_vars = tuple(
+            entry for entry in self._compiled_std_vars if entry[7] or entry[12]
+        )
+        non_ordering_lower: set[str] = set()
+        for entry in self._compiled_std_vars:
+            if not (entry[7] or entry[12]):
+                non_ordering_lower.update(entry[5])
+        self._non_ordering_std_all_lower: frozenset[str] = frozenset(non_ordering_lower)
+        ordering_std_names = {entry[0] for entry in self._compiled_ordering_std_vars}
+        self._primary_dtc_in_std: bool = self.primary_dtc in ordering_std_names
+        self._all_topics_in_std: bool = self._topic_set.issubset(ordering_std_names)
+        self._has_usubjid_label_rules: bool = any(
+            target == "usubjid" for _, _, target in self._domain_label_rules
+        )
+
+        ordering_collapsed_keys: set[str] = {
+            "usubjid",
+            "subjectkey",
+            _collapse_alnum_key(self.primary_dtc),
+        }
+        for dtc_var in self.dtc_vars:
+            ordering_collapsed_keys.add(_collapse_alnum_key(dtc_var))
+        for topic_var in self.topic_vars:
+            ordering_collapsed_keys.add(_collapse_alnum_key(topic_var))
+        for entry in self._compiled_ordering_std_vars:
+            ordering_collapsed_keys.add(entry[2])
+            for cand_name in entry[4]:
+                ordering_collapsed_keys.add(_collapse_alnum_key(cand_name))
+
+        def _affects_ordering_field(field_name: str) -> bool:
+            stripped = field_name.strip()
+            if not stripped:
+                return False
+            if _collapse_alnum_key(stripped) in ordering_collapsed_keys:
+                return True
+            upper_name = stripped.upper()
+            return upper_name.endswith("DTC") or _is_birth_dtc_key(stripped)
+
+        ordering_needs_terminology = False
+        if self.terminology:
+            for term_key in self.terminology:
+                if not isinstance(term_key, str) or not term_key.strip():
+                    continue
+                if "." in term_key:
+                    dom_prefix, var_part = term_key.split(".", 1)
+                    resolved_dom = resolve_sdtm_domain(dom_prefix, fallback="")
+                    if resolved_dom and resolved_dom != domain_clean:
+                        continue
+                    candidate_field = var_part
+                else:
+                    candidate_field = term_key
+                if _affects_ordering_field(candidate_field):
+                    ordering_needs_terminology = True
+                    break
+        self._ordering_needs_terminology: bool = ordering_needs_terminology
+
+        ordering_needs_pipeline = False
+        if pipeline is not None:
+            if not hasattr(pipeline, "terminology") or ordering_needs_terminology:
+                ordering_needs_pipeline = True
+            elif all_rules:
+                for rule in all_rules:
+                    rule_dom = resolve_sdtm_domain(getattr(rule, "domain", None), fallback="")
+                    if rule_dom and rule_dom != domain_clean:
+                        continue
+                    src_var = getattr(rule, "source_variable_name", "") or ""
+                    tgt_var = getattr(rule, "target_field", "") or ""
+                    if (tgt_var and _affects_ordering_field(tgt_var)) or (
+                        src_var and _affects_ordering_field(src_var)
+                    ):
+                        ordering_needs_pipeline = True
+                        break
+        self._ordering_needs_pipeline: bool = ordering_needs_pipeline
 
     def _is_exempt_key(self, key: str) -> bool:
         """Cached exemption lookup for *key*."""
@@ -2931,7 +3016,7 @@ class _SdtmNormalizer:
         )
 
     @staticmethod
-    def _resolve_fallback_record_id(rec: Any, rec_dict: dict[str, Any]) -> Any:
+    def _resolve_fallback_record_id(rec: Any, rec_dict: Mapping[str, Any]) -> Any:
         """Resolve record identifier from unpacked dictionary or object attributes."""
         for key in ("recordId", "record_id", "RECORD_ID"):
             if key in rec_dict:
@@ -3179,51 +3264,46 @@ class _SdtmNormalizer:
                 row[k] = extra_val
         return canonical_dtc_for_sort
 
-    def prepare_record(self, rec: Any, orig_idx: int) -> _PreparedSdtmRow | None:
-        """Normalize a single clinical record and compute its Subject-group sort key."""
-        if not self.include_deleted and _is_deleted_record(rec):
-            return None
-
-        (
-            rec_dict,
-            model_cls,
-            model_field_to_serialized,
-            all_field_aliases,
-            base_consumed,
-            raw_record_id,
-            raw_visit_id,
-            subj_fallback,
-        ) = self._unpack_record_payload(rec)
-
-        need_pipeline = self.pipeline is not None and (
-            self.has_enrichment_transforms or not hasattr(self.pipeline, "terminology")
-        )
-        rec_form_id: int | None = None
-        rec_form_key: str | None = None
-        if need_pipeline or self._has_variable_labels:
-            rec_form_id, rec_form_key = extract_record_form_ref(rec)
-        form_label_ctx: _FormLabelContext | None = (
-            self._get_form_label_context(rec_form_key, rec_form_id)
-            if self._has_variable_labels
+    def _run_enrichment_pipeline(
+        self,
+        rec_dict: dict[str, Any],
+        *,
+        rec_form_id: int | None,
+        rec_form_key: str | None,
+    ) -> dict[str, Any]:
+        """Run ``self.pipeline.process`` with domain/form scoping and legacy fallback."""
+        if self.pipeline is None:
+            return rec_dict
+        resolved_pipeline_fk = rec_form_key or (
+            self._variable_label_index.resolve_form_key(form_id=rec_form_id)
+            if self._variable_label_index is not None
             else None
         )
-        if need_pipeline and self.pipeline is not None:
-            resolved_pipeline_fk = rec_form_key or (
-                self._variable_label_index.resolve_form_key(form_id=rec_form_id)
-                if self._variable_label_index is not None
-                else None
+        try:
+            enriched: dict[str, Any] = self.pipeline.process(
+                rec_dict,
+                mask_phi=False,
+                domain=self.domain_clean,
+                form_key=resolved_pipeline_fk,
             )
-            try:
-                rec_dict = self.pipeline.process(
-                    rec_dict,
-                    mask_phi=False,
-                    domain=self.domain_clean,
-                    form_key=resolved_pipeline_fk,
-                )
-            except TypeError:
-                rec_dict = self.pipeline.process(rec_dict, mask_phi=False)
+            return enriched
+        except TypeError:
+            fallback_enriched: dict[str, Any] = self.pipeline.process(rec_dict, mask_phi=False)
+            return fallback_enriched
 
-        explicit_usubjid = rec_dict.get("USUBJID") or rec_dict.get("usubjid")
+    def _resolve_usubjid(
+        self,
+        rec_dict: Mapping[str, Any],
+        *,
+        model_field_to_serialized: Mapping[str, str],
+        subj_fallback: Any,
+        form_label_ctx: _FormLabelContext | None,
+        top_explicit_usubjid: Any = None,
+    ) -> str | None:
+        """Resolve and PHI-mask ``USUBJID`` consistently across full and lightweight paths."""
+        explicit_usubjid = (
+            top_explicit_usubjid or rec_dict.get("USUBJID") or rec_dict.get("usubjid")
+        )
         usubjid_raw = (
             explicit_usubjid
             or rec_dict.get("subjectKey")
@@ -3256,6 +3336,349 @@ class _SdtmNormalizer:
             )
         ):
             usubjid = _MASKED_SENTINEL
+        return usubjid
+
+    def _unpack_ordering_payload(
+        self,
+        rec: Any,
+    ) -> tuple[
+        Mapping[str, Any],
+        type[BaseModel] | None,
+        dict[str, str],
+        dict[str, set[str]],
+        frozenset[str] | set[str],
+        Any,
+        Any,
+        Any,
+    ]:
+        """Lightweight payload view for ordering-key extraction without copying dicts when safe."""
+        if not self._ordering_needs_pipeline:
+            if isinstance(rec, BaseModel):
+                rec_ns = rec.__dict__
+                direct_rd = rec_ns.get("record_data")
+                if (
+                    isinstance(direct_rd, Mapping)
+                    and "record_data" not in direct_rd
+                    and "recordData" not in direct_rd
+                ):
+                    raw_record_id = rec_ns.get("record_id")
+                    if raw_record_id is None:
+                        raw_record_id = rec_ns.get("recordId")
+                    if raw_record_id is None:
+                        raw_record_id = self._resolve_fallback_record_id(rec, direct_rd)
+                    subj_fallback = rec_ns.get("subject_key") or rec_ns.get("subjectKey")
+                    return (
+                        direct_rd,
+                        None,
+                        {},
+                        {},
+                        _BASE_SDTM_CONSUMED_KEYS,
+                        raw_record_id,
+                        subj_fallback,
+                        None,
+                    )
+            elif isinstance(rec, Mapping):
+                has_rd = "record_data" in rec
+                has_camel_rd = "recordData" in rec
+                if not has_rd and not has_camel_rd:
+                    raw_record_id = self._resolve_fallback_record_id(rec, rec)
+                    return (
+                        rec,
+                        None,
+                        {},
+                        {},
+                        _BASE_SDTM_CONSUMED_KEYS,
+                        raw_record_id,
+                        None,
+                        None,
+                    )
+                if has_camel_rd and not has_rd and isinstance(rec["recordData"], Mapping):
+                    nested = rec["recordData"]
+                    if (
+                        "record_data" not in nested
+                        and "recordData" not in nested
+                        and all(
+                            k == "recordData" or k in _BASE_SDTM_EXACT_CONSUMED_KEYS for k in rec
+                        )
+                    ):
+                        top_explicit = rec.get("USUBJID") or rec.get("usubjid")
+                        subj_fallback = rec.get("subjectKey") or rec.get("subject_key")
+                        raw_record_id = None
+                        for key in ("recordId", "record_id", "RECORD_ID"):
+                            if key in rec:
+                                raw_record_id = rec.get(key)
+                                break
+                        if raw_record_id is None:
+                            for key in ("recordId", "record_id", "RECORD_ID"):
+                                if key in nested:
+                                    raw_record_id = nested.get(key)
+                                    break
+                        if raw_record_id is None:
+                            raw_record_id = (
+                                rec.get("recordOid")
+                                or rec.get("record_oid")
+                                or nested.get("recordOid")
+                                or nested.get("record_oid")
+                            )
+                        return (
+                            nested,
+                            None,
+                            {},
+                            {},
+                            _BASE_SDTM_CONSUMED_KEYS,
+                            raw_record_id,
+                            subj_fallback,
+                            top_explicit,
+                        )
+
+        (
+            rec_dict,
+            model_cls,
+            model_field_to_serialized,
+            all_field_aliases,
+            base_consumed,
+            raw_record_id,
+            _raw_visit_id,
+            subj_fallback,
+        ) = self._unpack_record_payload(rec)
+        return (
+            rec_dict,
+            model_cls,
+            model_field_to_serialized,
+            all_field_aliases,
+            base_consumed,
+            raw_record_id,
+            subj_fallback,
+            None,
+        )
+
+    def extract_ordering_key(
+        self,
+        rec: Any,
+        orig_idx: int,
+    ) -> tuple[str | None, _SdtmSortKey] | None:
+        """Compute ``(usubjid, sort_key)`` without building a normalized SDTM row."""
+        if not self.include_deleted and _is_deleted_record(rec):
+            return None
+
+        (
+            rec_dict,
+            model_cls,
+            model_field_to_serialized,
+            all_field_aliases,
+            base_consumed,
+            raw_record_id,
+            subj_fallback,
+            top_explicit_usubjid,
+        ) = self._unpack_ordering_payload(rec)
+
+        rec_form_id: int | None = None
+        rec_form_key: str | None = None
+        form_ref_extracted = False
+        form_label_ctx: _FormLabelContext | None = None
+
+        def _ensure_form_label_ctx() -> _FormLabelContext | None:
+            nonlocal rec_form_id, rec_form_key, form_ref_extracted, form_label_ctx
+            if form_label_ctx is not None or not self._has_variable_labels:
+                return form_label_ctx
+            if not form_ref_extracted:
+                rec_form_id, rec_form_key = extract_record_form_ref(rec)
+                form_ref_extracted = True
+            form_label_ctx = self._get_form_label_context(rec_form_key, rec_form_id)
+            return form_label_ctx
+
+        if self._ordering_needs_pipeline and self.pipeline is not None:
+            rec_form_id, rec_form_key = extract_record_form_ref(rec)
+            form_ref_extracted = True
+            rec_dict = self._run_enrichment_pipeline(
+                rec_dict if isinstance(rec_dict, dict) else dict(rec_dict),
+                rec_form_id=rec_form_id,
+                rec_form_key=rec_form_key,
+            )
+
+        if self._has_variable_labels and self._has_usubjid_label_rules:
+            _ensure_form_label_ctx()
+
+        usubjid = self._resolve_usubjid(
+            rec_dict,
+            model_field_to_serialized=model_field_to_serialized,
+            subj_fallback=subj_fallback,
+            form_label_ctx=form_label_ctx,
+            top_explicit_usubjid=top_explicit_usubjid,
+        )
+
+        lower_rec_dict: dict[str, tuple[str, Any]] | None = None
+        unmasked_topic_map: dict[str, Any] = {}
+        canonical_dtc_for_sort: str | None = None
+        ordering_consumed: set[str] | None = None
+        serialized_sets_fn = _get_model_var_serialized_set
+        apply_term = self._ordering_needs_terminology
+
+        for spec_entry in self._compiled_ordering_std_vars:
+            (
+                var_name,
+                var_lower,
+                _var_collapsed,
+                cand_pairs,
+                cand_names,
+                all_lower_set,
+                all_lower_tuple,
+                is_dtc,
+                _is_birth_dtc,
+                _is_flag,
+                _is_var_exempt,
+                _is_var_sensitive,
+                is_topic,
+            ) = spec_entry
+            found_key: str | None = None
+            val: Any = None
+            if var_name in rec_dict:
+                found_key = var_name
+                val = rec_dict[var_name]
+            else:
+                if lower_rec_dict is None:
+                    lower_rec_dict = {k.lower(): (k, v) for k, v in rec_dict.items()}
+                if not all_lower_set.isdisjoint(lower_rec_dict) or (
+                    model_cls is not None
+                    and not serialized_sets_fn(model_cls, all_lower_tuple).isdisjoint(rec_dict)
+                ):
+                    found_key, val = self._resolve_candidate_value(
+                        var_name,
+                        var_lower,
+                        cand_pairs,
+                        rec_dict if isinstance(rec_dict, dict) else dict(rec_dict),
+                        lower_rec_dict,
+                        model_field_to_serialized,
+                    )
+            if found_key:
+                if ordering_consumed is None:
+                    ordering_consumed = set()
+                ordering_consumed.add(found_key)
+                ordering_consumed.update(cand_names)
+                if model_cls is not None:
+                    ordering_consumed.update(all_field_aliases.get(found_key, ()))
+                    ordering_consumed.update(_expand_model_var_consumed(model_cls, cand_names))
+
+            if apply_term:
+                val = self._apply_var_terminology(var_name, val)
+            if is_topic:
+                unmasked_topic_map[var_name] = val
+            if is_dtc:
+                full_dtc = format_iso8601_dtc(val, mask_phi=False)
+                if var_name == self.primary_dtc or (
+                    canonical_dtc_for_sort is None and full_dtc is not None
+                ):
+                    canonical_dtc_for_sort = full_dtc
+
+        if not (
+            self._all_topics_in_std
+            and self._primary_dtc_in_std
+            and canonical_dtc_for_sort is not None
+        ):
+            consumed_keys: set[str] = set(base_consumed)
+            consumed_keys.update(("RECORD_ID", "VISITNUM", "visitnum"))
+            if not self.include_seq:
+                consumed_keys.update(("DMSEQ", "dmseq"))
+            if ordering_consumed:
+                consumed_keys.update(ordering_consumed)
+            normalized_consumed = set(map(_normalize_key, consumed_keys))
+
+            for k, raw_v in rec_dict.items():
+                if (
+                    k in _BASE_SDTM_EXACT_CONSUMED_KEYS
+                    or k in consumed_keys
+                    or _normalize_key(k) in normalized_consumed
+                    or k.lower() in self._non_ordering_std_all_lower
+                ):
+                    continue
+                is_extra_topic = k in self._topic_set and k not in unmasked_topic_map
+                k_upper = k.upper()
+                is_birth = _is_birth_dtc_key(k)
+                is_extra_dtc = is_birth or k_upper == self.primary_dtc or k_upper.endswith("DTC")
+                if not is_extra_topic and not is_extra_dtc:
+                    continue
+
+                extra_val = self._apply_var_terminology(k, raw_v) if apply_term else raw_v
+                if is_extra_topic:
+                    unmasked_topic_map[k] = extra_val
+                if not is_extra_dtc:
+                    continue
+
+                if self.mask_phi and not self._is_exempt_key(k):
+                    if is_birth:
+                        if canonical_dtc_for_sort is None:
+                            canonical_dtc_for_sort = format_iso8601_dtc(extra_val, mask_phi=False)
+                        continue
+                    active_ctx = _ensure_form_label_ctx() if self._has_variable_labels else None
+                    if self._is_sensitive_key(k) or (
+                        active_ctx is not None
+                        and (
+                            _collapse_alnum_key(k) in active_ctx.sensitive_mapped_targets
+                            or self._is_key_label_sensitive(k, active_ctx)
+                        )
+                    ):
+                        continue
+
+                k_lower = k.lower()
+                if "date" in k_lower or "time" in k_lower or "dtc" in k_lower:
+                    formatted_extra_dtc = format_iso8601_dtc(extra_val, mask_phi=False)
+                    if k_upper == self.primary_dtc or (
+                        canonical_dtc_for_sort is None
+                        and k_upper.endswith("DTC")
+                        and formatted_extra_dtc is not None
+                    ):
+                        canonical_dtc_for_sort = formatted_extra_dtc
+
+        topic_vals = tuple(map(unmasked_topic_map.get, self.topic_vars))
+        sort_key: _SdtmSortKey = (
+            _dtc_sort_key(canonical_dtc_for_sort),
+            _topic_sort_key(topic_vals),
+            _record_id_sort_key(raw_record_id),
+            orig_idx,
+        )
+        return usubjid, sort_key
+
+    def prepare_record(self, rec: Any, orig_idx: int) -> _PreparedSdtmRow | None:
+        """Normalize a single clinical record and compute its Subject-group sort key."""
+        if not self.include_deleted and _is_deleted_record(rec):
+            return None
+
+        (
+            rec_dict,
+            model_cls,
+            model_field_to_serialized,
+            all_field_aliases,
+            base_consumed,
+            raw_record_id,
+            raw_visit_id,
+            subj_fallback,
+        ) = self._unpack_record_payload(rec)
+
+        need_pipeline = self.pipeline is not None and (
+            self.has_enrichment_transforms or not hasattr(self.pipeline, "terminology")
+        )
+        rec_form_id: int | None = None
+        rec_form_key: str | None = None
+        if need_pipeline or self._has_variable_labels:
+            rec_form_id, rec_form_key = extract_record_form_ref(rec)
+        form_label_ctx: _FormLabelContext | None = (
+            self._get_form_label_context(rec_form_key, rec_form_id)
+            if self._has_variable_labels
+            else None
+        )
+        if need_pipeline and self.pipeline is not None:
+            rec_dict = self._run_enrichment_pipeline(
+                rec_dict,
+                rec_form_id=rec_form_id,
+                rec_form_key=rec_form_key,
+            )
+
+        usubjid = self._resolve_usubjid(
+            rec_dict,
+            model_field_to_serialized=model_field_to_serialized,
+            subj_fallback=subj_fallback,
+            form_label_ctx=form_label_ctx,
+        )
 
         row: dict[str, Any] = {
             "STUDYID": self.study_key,
@@ -3681,6 +4104,24 @@ class _SdtmSubjectStreamOrderer:
                     break
 
         self.effective_ordered = bool(source_is_ordered and not remaps_usubjid)
+        self._next_idx: int = 0
+        self._current_usubjid: str | None = None
+        self._current_entries: list[_SdtmOrderEntry] = []
+        self._yielded_any: bool = False
+        self._buffered_groups: dict[str, list[_SdtmOrderEntry]] | None = None
+
+    @property
+    def is_buffering(self) -> bool:
+        """Return True when the orderer is buffering all subjects prior to final emission."""
+        return self._buffered_groups is not None
+
+    def begin_stream(self, *, materialize_all: bool = False) -> None:
+        """Reset subject-boundary state machine for a new record stream."""
+        self._next_idx = 0
+        self._current_usubjid = None
+        self._current_entries = []
+        self._yielded_any = False
+        self._buffered_groups = {} if (materialize_all or not self.effective_ordered) else None
 
     def _get_normalizer(self, dom: str) -> _SdtmNormalizer:
         norm = self.normalizers.get(dom)
@@ -3710,25 +4151,92 @@ class _SdtmSubjectStreamOrderer:
         _, fk = extract_record_form_ref(rec)
         return resolve_sdtm_domain(fk, fallback="AE")
 
-    def prepare_entry(self, rec: Any, idx: int) -> tuple[str, str, tuple[Any, ...], int, Any]:
+    def prepare_entry(self, rec: Any, idx: int) -> _SdtmOrderEntry:
         dom = self._resolve_rec_domain(rec)
         norm = self._get_normalizer(dom)
-        prepared = norm.prepare_record(rec, idx)
-        if prepared is not None:
-            return (prepared.usubjid or "", dom, prepared.sort_key, idx, rec)
+        extracted = norm.extract_ordering_key(rec, idx)
+        if extracted is not None:
+            usubjid, sort_key = extracted
+            return (usubjid or "", dom, sort_key, idx, rec)
         usubj, rec_id_sk = _extract_stream_usubjid_and_id(rec)
-        fallback_sk = ((1, ""), (), rec_id_sk, idx)
+        fallback_sk: _SdtmSortKey = (_dtc_sort_key(None), (), rec_id_sk, idx)
         return (usubj, dom, fallback_sk, idx, rec)
+
+    def _advance_state(self, entry: _SdtmOrderEntry) -> list[_SdtmOrderEntry] | None:
+        usubjid = entry[0]
+        if self._buffered_groups is not None:
+            self._buffered_groups.setdefault(usubjid, []).append(entry)
+            return None
+
+        if self._current_usubjid is None:
+            self._current_usubjid = usubjid
+            self._current_entries = [entry]
+            return None
+
+        if usubjid == self._current_usubjid:
+            self._current_entries.append(entry)
+            return None
+
+        if usubjid < self._current_usubjid:
+            if not self._yielded_any:
+                self._buffered_groups = {
+                    self._current_usubjid: self._current_entries,
+                }
+                self._buffered_groups.setdefault(usubjid, []).append(entry)
+                self._current_usubjid = None
+                self._current_entries = []
+                return None
+            raise ValueError(
+                f"Non-monotonic USUBJID order in SDTM stream with source_is_ordered=True: "
+                f"{usubjid!r} arrived after {self._current_usubjid!r}."
+            )
+
+        finished = self._current_entries
+        self._current_usubjid = usubjid
+        self._current_entries = [entry]
+        self._yielded_any = True
+        return finished
+
+    def ingest_record(self, rec: Any) -> list[_SdtmOrderEntry] | None:
+        """Prepare *rec* and advance the subject-boundary state machine."""
+        entry = self.prepare_entry(rec, self._next_idx)
+        self._next_idx += 1
+        return self._advance_state(entry)
+
+    def ingest_chunk(self, recs: Sequence[Any]) -> None:
+        """Prepare and buffer a bounded chunk of records when ``is_buffering`` is True."""
+        buffered = self._buffered_groups
+        if buffered is None:
+            raise RuntimeError("ingest_chunk requires buffering mode")
+        idx = self._next_idx
+        for rec in recs:
+            entry = self.prepare_entry(rec, idx)
+            idx += 1
+            buffered.setdefault(entry[0], []).append(entry)
+        self._next_idx = idx
+
+    def finish_stream(self) -> list[list[_SdtmOrderEntry]]:
+        """Flush remaining subject groups in sorted ``USUBJID`` order."""
+        if self._buffered_groups is not None:
+            groups = [self._buffered_groups[subj_key] for subj_key in sorted(self._buffered_groups)]
+            self._buffered_groups = None
+            return groups
+        if self._current_entries:
+            final_entries = self._current_entries
+            self._current_entries = []
+            self._current_usubjid = None
+            return [final_entries]
+        return []
 
     @staticmethod
     def sort_subject_entries(
-        entries: list[tuple[str, str, tuple[Any, ...], int, Any]],
+        entries: list[_SdtmOrderEntry],
     ) -> Iterator[Any]:
         if len(entries) <= 1:
             for item in entries:
                 yield item[4]
             return
-        by_dom: dict[str, list[tuple[str, str, tuple[Any, ...], int, Any]]] = {}
+        by_dom: dict[str, list[_SdtmOrderEntry]] = {}
         dom_order: list[str] = []
         for entry in entries:
             d = entry[1]
@@ -3747,6 +4255,52 @@ class _SdtmSubjectStreamOrderer:
             d_items.sort(key=lambda e: e[2])
             for item in d_items:
                 yield item[4]
+
+    @classmethod
+    def sort_subject_entries_list(cls, entries: list[_SdtmOrderEntry]) -> list[Any]:
+        """Materialize ``sort_subject_entries`` into a list for thread-offloaded sorting."""
+        return list(cls.sort_subject_entries(entries))
+
+    @classmethod
+    def sort_subject_groups(cls, groups: Sequence[list[_SdtmOrderEntry]]) -> list[Any]:
+        """Sort and flatten a batch of subject entry groups into raw clinical records."""
+        out: list[Any] = []
+        for group in groups:
+            out.extend(cls.sort_subject_entries(group))
+        return out
+
+
+async def _async_sort_subject_entries(
+    orderer: _SdtmSubjectStreamOrderer,
+    entries: list[_SdtmOrderEntry],
+) -> list[Any]:
+    if len(entries) >= _ASYNC_ORDER_INLINE_THRESHOLD:
+        return await maybe_to_thread(orderer.sort_subject_entries_list, entries)
+    return orderer.sort_subject_entries_list(entries)
+
+
+async def _async_emit_subject_groups(
+    orderer: _SdtmSubjectStreamOrderer,
+    groups: list[list[_SdtmOrderEntry]],
+) -> AsyncIterator[Any]:
+    batch: list[list[_SdtmOrderEntry]] = []
+    batch_entries = 0
+    for grp in groups:
+        batch.append(grp)
+        batch_entries += len(grp)
+        if batch_entries >= _ASYNC_ORDER_CHUNK_SIZE:
+            sorted_recs = await maybe_to_thread(orderer.sort_subject_groups, batch)
+            for sorted_rec in sorted_recs:
+                yield sorted_rec
+            batch = []
+            batch_entries = 0
+    if batch:
+        if batch_entries >= _ASYNC_ORDER_INLINE_THRESHOLD:
+            sorted_recs = await maybe_to_thread(orderer.sort_subject_groups, batch)
+        else:
+            sorted_recs = orderer.sort_subject_groups(batch)
+        for sorted_rec in sorted_recs:
+            yield sorted_rec
 
 
 def iter_subject_ordered_sdtm_records(
@@ -3782,62 +4336,15 @@ def iter_subject_ordered_sdtm_records(
         variable_labels=variable_labels,
         variable_labels_by_form=variable_labels_by_form,
     )
+    orderer.begin_stream(materialize_all=isinstance(records, (list, tuple)))
 
-    if not orderer.effective_ordered or isinstance(records, (list, tuple)):
-        grouped_all: dict[str, list[tuple[str, str, tuple[Any, ...], int, Any]]] = {}
-        for idx, rec in enumerate(records):
-            entry = orderer.prepare_entry(rec, idx)
-            grouped_all.setdefault(entry[0], []).append(entry)
-        for usubjid in sorted(grouped_all):
-            yield from orderer.sort_subject_entries(grouped_all[usubjid])
-        return
+    for rec in records:
+        finished = orderer.ingest_record(rec)
+        if finished is not None:
+            yield from orderer.sort_subject_entries(finished)
 
-    rec_iter = iter(records)
-    current_usubjid: str | None = None
-    current_entries: list[tuple[str, str, tuple[Any, ...], int, Any]] = []
-    yielded_any = False
-    idx = 0
-
-    for rec in rec_iter:
-        entry = orderer.prepare_entry(rec, idx)
-        idx += 1
-        usubjid = entry[0]
-
-        if current_usubjid is None:
-            current_usubjid = usubjid
-            current_entries = [entry]
-            continue
-
-        if usubjid == current_usubjid:
-            current_entries.append(entry)
-            continue
-
-        if usubjid < current_usubjid:
-            if not yielded_any:
-                fallback_groups: dict[str, list[tuple[str, str, tuple[Any, ...], int, Any]]] = {
-                    current_usubjid: current_entries,
-                }
-                fallback_groups.setdefault(usubjid, []).append(entry)
-                for tail_rec in rec_iter:
-                    tail_entry = orderer.prepare_entry(tail_rec, idx)
-                    idx += 1
-                    fallback_groups.setdefault(tail_entry[0], []).append(tail_entry)
-                for subj_key in sorted(fallback_groups):
-                    yield from orderer.sort_subject_entries(fallback_groups[subj_key])
-                return
-            raise ValueError(
-                f"Non-monotonic USUBJID order in SDTM stream with source_is_ordered=True: "
-                f"{usubjid!r} arrived after {current_usubjid!r}."
-            )
-
-        finished = current_entries
-        current_usubjid = usubjid
-        current_entries = [entry]
-        yielded_any = True
-        yield from orderer.sort_subject_entries(finished)
-
-    if current_entries:
-        yield from orderer.sort_subject_entries(current_entries)
+    for group in orderer.finish_stream():
+        yield from orderer.sort_subject_entries(group)
 
 
 async def async_iter_subject_ordered_sdtm_records(
@@ -3867,76 +4374,53 @@ async def async_iter_subject_ordered_sdtm_records(
         variable_labels=variable_labels,
         variable_labels_by_form=variable_labels_by_form,
     )
+    orderer.begin_stream(materialize_all=isinstance(records, (list, tuple)))
 
-    async def _as_async(source: AsyncIterable[Any] | Iterable[Any]) -> AsyncIterator[Any]:
-        if isinstance(source, AsyncIterable):
-            async for item in source:
-                yield item
+    chunk: list[Any] = []
+    inline_sync_count = 0
+
+    async def _flush_ingest_chunk() -> None:
+        if not chunk:
+            return
+        to_process = chunk.copy()
+        chunk.clear()
+        if len(to_process) >= _ASYNC_ORDER_INLINE_THRESHOLD:
+            await maybe_to_thread(orderer.ingest_chunk, to_process)
         else:
-            for item in source:
-                yield item
+            orderer.ingest_chunk(to_process)
 
-    if not orderer.effective_ordered or isinstance(records, (list, tuple)):
-        grouped_all: dict[str, list[tuple[str, str, tuple[Any, ...], int, Any]]] = {}
-        idx = 0
-        async for rec in _as_async(records):
-            entry = orderer.prepare_entry(rec, idx)
-            idx += 1
-            grouped_all.setdefault(entry[0], []).append(entry)
-        for usubjid in sorted(grouped_all):
-            for sorted_rec in orderer.sort_subject_entries(grouped_all[usubjid]):
-                yield sorted_rec
-        return
+    if isinstance(records, AsyncIterable):
+        async for rec in records:
+            if orderer.is_buffering:
+                chunk.append(rec)
+                if len(chunk) >= _ASYNC_ORDER_CHUNK_SIZE:
+                    await _flush_ingest_chunk()
+                continue
+            finished = orderer.ingest_record(rec)
+            if finished is not None:
+                for sorted_rec in await _async_sort_subject_entries(orderer, finished):
+                    yield sorted_rec
+    else:
+        for rec in records:
+            if orderer.is_buffering:
+                chunk.append(rec)
+                if len(chunk) >= _ASYNC_ORDER_CHUNK_SIZE:
+                    await _flush_ingest_chunk()
+                continue
+            finished = orderer.ingest_record(rec)
+            inline_sync_count += 1
+            if finished is not None:
+                for sorted_rec in await _async_sort_subject_entries(orderer, finished):
+                    yield sorted_rec
+                inline_sync_count = 0
+            elif inline_sync_count >= _ASYNC_ORDER_CHUNK_SIZE:
+                await asyncio.sleep(0)
+                inline_sync_count = 0
 
-    rec_aiter = _as_async(records).__aiter__()
-    current_usubjid: str | None = None
-    current_entries: list[tuple[str, str, tuple[Any, ...], int, Any]] = []
-    yielded_any = False
-    idx = 0
-
-    async for rec in rec_aiter:
-        entry = orderer.prepare_entry(rec, idx)
-        idx += 1
-        usubjid = entry[0]
-
-        if current_usubjid is None:
-            current_usubjid = usubjid
-            current_entries = [entry]
-            continue
-
-        if usubjid == current_usubjid:
-            current_entries.append(entry)
-            continue
-
-        if usubjid < current_usubjid:
-            if not yielded_any:
-                fallback_groups: dict[str, list[tuple[str, str, tuple[Any, ...], int, Any]]] = {
-                    current_usubjid: current_entries,
-                }
-                fallback_groups.setdefault(usubjid, []).append(entry)
-                async for tail_rec in rec_aiter:
-                    tail_entry = orderer.prepare_entry(tail_rec, idx)
-                    idx += 1
-                    fallback_groups.setdefault(tail_entry[0], []).append(tail_entry)
-                for subj_key in sorted(fallback_groups):
-                    for sorted_rec in orderer.sort_subject_entries(fallback_groups[subj_key]):
-                        yield sorted_rec
-                return
-            raise ValueError(
-                f"Non-monotonic USUBJID order in SDTM stream with source_is_ordered=True: "
-                f"{usubjid!r} arrived after {current_usubjid!r}."
-            )
-
-        finished = current_entries
-        current_usubjid = usubjid
-        current_entries = [entry]
-        yielded_any = True
-        for sorted_rec in orderer.sort_subject_entries(finished):
-            yield sorted_rec
-
-    if current_entries:
-        for sorted_rec in orderer.sort_subject_entries(current_entries):
-            yield sorted_rec
+    await _flush_ingest_chunk()
+    remaining_groups = orderer.finish_stream()
+    async for sorted_rec in _async_emit_subject_groups(orderer, remaining_groups):
+        yield sorted_rec
 
 
 def get_sdtm_domain_variables(domain: str) -> list[str]:
