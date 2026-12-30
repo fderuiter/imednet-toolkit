@@ -5,17 +5,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_TIMEOUT_SECONDS = 60
+DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_RETRY_BACKOFF_SECONDS = 2.0
 LOCAL_SOURCE_KEYS = frozenset({"editable", "virtual", "directory", "path"})
 FALSY_ENV_VALUES = frozenset({"", "0", "false", "no"})
 LOCKED_AUDIT_CMD_PREFIX: tuple[str, ...] = (
@@ -29,6 +33,34 @@ LOCKED_AUDIT_CMD_PREFIX: tuple[str, ...] = (
 )
 
 CommandRunner = Callable[[list[str], Path, Mapping[str, str]], subprocess.CompletedProcess[str]]
+SleepFn = Callable[[float], None]
+
+_NON_TRANSIENT_STDERR_PATTERN = re.compile(
+    r"(?:usage:|unrecognized\s+arguments|error:\s+argument|invalid\s+choice|"
+    r"\b4(?:0\d|1\d|2[0-8]|3\d|5\d)\s+client\s+error\b|"
+    r"\b(?:http(?:\s+status|\s+error)?|status(?:\s+code)?)\s*[:=]?\s*"
+    r"4(?:0\d|1\d|2[0-8]|3\d|5\d)\b)",
+    re.IGNORECASE,
+)
+_TRANSIENT_OSV_STDERR_PATTERN = re.compile(
+    r"(?:\b5\d{2}\s+(?:server\s+error|bad\s+gateway|service\s+unavailable|"
+    r"gateway\s+time-?out|internal\s+server\s+error)\b|"
+    r"\b(?:http(?:\s+status|\s+error)?|status(?:\s+code)?)\s*[:=]?\s*(?:429|5\d{2})\b|"
+    r"\b429\s+(?:client\s+error|too\s+many\s+requests)\b|"
+    r"\btoo\s+many\s+requests\b|"
+    r"\b(?:bad\s+gateway|service\s+unavailable|gateway\s+time-?out|"
+    r"internal\s+server\s+error)\b|"
+    r"\b(?:connectionerror|connectionreseterror|connectionabortederror|"
+    r"connectionrefusederror|remotedisconnected|readtimeout|connecttimeout|"
+    r"timeouterror|readtimeouterror|connecttimeouterror|maxretryerror|"
+    r"protocolerror|chunkedencodingerror|sslerror|ssleoferror)\b|"
+    r"(?<!-)\b(?:timeout|network\s+timeout|timed\s+out|connection\s+reset|"
+    r"connection\s+timed\s+out|connection\s+aborted|"
+    r"temporary\s+failure\s+in\s+name\s+resolution|"
+    r"failed\s+to\s+establish\s+a\s+new\s+connection|"
+    r"name\s+or\s+service\s+not\s+known)\b)",
+    re.IGNORECASE,
+)
 
 
 class AuditDependencyError(RuntimeError):
@@ -306,14 +338,33 @@ def build_pip_audit_command(
     return audit_cmd
 
 
+def _is_transient_osv_failure(result: subprocess.CompletedProcess[str]) -> bool:
+    """Return ``True`` when ``pip-audit`` failed due to a transient OSV or network error.
+
+    Only non-zero exits with empty ``stdout`` and matching transient HTTP 5xx/429 or
+    transport error messages in ``stderr`` are classified as retryable.
+    """
+    if result.returncode == 0 or result.stdout.strip():
+        return False
+
+    stderr = result.stderr.strip()
+    if not stderr or _NON_TRANSIENT_STDERR_PATTERN.search(stderr):
+        return False
+
+    return _TRANSIENT_OSV_STDERR_PATTERN.search(stderr) is not None
+
+
 def audit_locked_dependencies(
     *,
     repo_root: Path,
     pip_audit_spec: str | None = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     osv_url: str | None = None,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
     env: Mapping[str, str] | None = None,
     runner: CommandRunner | None = None,
+    sleep_fn: SleepFn | None = None,
 ) -> int:
     """Verify ``uv.lock``, export PEP 751 ``pylock.toml``, and audit every external package.
 
@@ -324,8 +375,13 @@ def audit_locked_dependencies(
             locked ``audit`` dependency group; otherwise falls back to ``uvx --from``.
         timeout: Socket timeout in seconds passed to ``pip-audit --timeout``.
         osv_url: Optional OSV query endpoint override passed to ``pip-audit --osv-url``.
+        max_attempts: Maximum number of ``pip-audit`` attempts for transient OSV/network
+            failures (must be >= 1).
+        retry_backoff_seconds: Base backoff delay in seconds before exponential retry
+            backoff ``retry_backoff_seconds * (2 ** (attempt - 1))`` (must be >= 0).
         env: Optional environment mapping override.
         runner: Optional subprocess runner override for deterministic unit testing.
+        sleep_fn: Optional sleep callback override (defaults to ``time.sleep``).
 
     Returns:
         ``0`` when all external packages in ``uv.lock`` are audited cleanly, or ``1`` otherwise.
@@ -336,6 +392,14 @@ def audit_locked_dependencies(
     resolved_root = repo_root.resolve()
     if not resolved_root.is_dir():
         raise AuditDependencyError(f"Repository root does not exist: {repo_root}")
+
+    if max_attempts < 1:
+        raise AuditDependencyError(f"max_attempts must be at least 1, got {max_attempts}.")
+
+    if not math.isfinite(retry_backoff_seconds) or retry_backoff_seconds < 0:
+        raise AuditDependencyError(
+            f"retry_backoff_seconds must be a finite number >= 0, got {retry_backoff_seconds}."
+        )
 
     active_env = dict(os.environ if env is None else env)
     uv_no_config = active_env.get("UV_NO_CONFIG", "").strip().lower()
@@ -355,6 +419,7 @@ def audit_locked_dependencies(
 
     expected_packages = collect_locked_external_packages(resolved_root / "uv.lock")
     exec_cmd = runner or _default_runner
+    sleep = time.sleep if sleep_fn is None else sleep_fn
 
     lock_check = exec_cmd(["uv", "lock", "--check"], resolved_root, active_env)
     if lock_check.returncode != 0:
@@ -394,7 +459,19 @@ def audit_locked_dependencies(
             osv_url=osv_url,
         )
 
-        audit_res = exec_cmd(audit_cmd, resolved_root, active_env)
+        attempt = 1
+        while True:
+            audit_res = exec_cmd(audit_cmd, resolved_root, active_env)
+            if not _is_transient_osv_failure(audit_res) or attempt >= max_attempts:
+                break
+            delay = retry_backoff_seconds * (2 ** (attempt - 1))
+            print(
+                f"Warning: pip-audit encountered a transient OSV/network error on attempt "
+                f"{attempt}/{max_attempts}; retrying in {delay:g}s...",
+                file=sys.stderr,
+            )
+            sleep(delay)
+            attempt += 1
 
     if not audit_res.stdout.strip() and audit_res.returncode != 0:
         detail = audit_res.stderr.strip() or f"exit status {audit_res.returncode}"
@@ -460,6 +537,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional OSV API query URL override.",
     )
+    parser.add_argument(
+        "--max-attempts",
+        type=int,
+        default=DEFAULT_MAX_ATTEMPTS,
+        help=(
+            "Maximum pip-audit attempts for transient OSV/network failures "
+            f"(default: {DEFAULT_MAX_ATTEMPTS})."
+        ),
+    )
+    parser.add_argument(
+        "--retry-backoff-seconds",
+        type=float,
+        default=DEFAULT_RETRY_BACKOFF_SECONDS,
+        help=(
+            "Base exponential backoff delay in seconds between transient retries "
+            f"(default: {DEFAULT_RETRY_BACKOFF_SECONDS})."
+        ),
+    )
     return parser
 
 
@@ -468,6 +563,7 @@ def main(
     *,
     env: Mapping[str, str] | None = None,
     runner: CommandRunner | None = None,
+    sleep_fn: SleepFn | None = None,
 ) -> int:
     """CLI entrypoint for unified workspace lockfile auditing.
 
@@ -475,6 +571,7 @@ def main(
         argv: Optional CLI argument sequence (defaults to ``sys.argv[1:]``).
         env: Optional environment variable mapping override.
         runner: Optional subprocess runner override for tests.
+        sleep_fn: Optional sleep callback override for tests.
 
     Returns:
         Process exit status (``0`` when clean, ``1`` on vulnerabilities or audit errors).
@@ -494,8 +591,11 @@ def main(
             pip_audit_spec=args.pip_audit_spec,
             timeout=args.timeout,
             osv_url=args.osv_url,
+            max_attempts=args.max_attempts,
+            retry_backoff_seconds=args.retry_backoff_seconds,
             env=env,
             runner=runner,
+            sleep_fn=sleep_fn,
         )
     except AuditDependencyError as exc:
         print(f"Error: {exc}", file=sys.stderr)

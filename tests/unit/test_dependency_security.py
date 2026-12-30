@@ -583,7 +583,14 @@ def test_audit_dependencies_error_paths_and_edge_cases(
 
     assert (
         audit_dependencies.main(
-            ["--repo-root", str(repo), "--osv-url", "http://127.0.0.1:9/v1/query"],
+            [
+                "--repo-root",
+                str(repo),
+                "--osv-url",
+                "http://127.0.0.1:9/v1/query",
+                "--max-attempts",
+                "1",
+            ],
             env=clean_env,
             runner=_make_audit_stage_runner(2, "", "network timeout"),
         )
@@ -715,3 +722,347 @@ def test_audit_dependencies_locked_group_default_and_uvx_override(
         "-f",
         "json",
     ]
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "expected"),
+    [
+        (
+            1,
+            "",
+            "502 Server Error: Bad Gateway for url: https://api.osv.dev/v1/query",
+            True,
+        ),
+        (1, "", "500 Internal Server Error for url: https://api.osv.dev/v1/query", True),
+        (1, "", "503 Service Unavailable", True),
+        (1, "", "504 Gateway Timeout", True),
+        (1, "", "429 Client Error: Too Many Requests for url: https://api.osv.dev/v1/query", True),
+        (1, "", "HTTP 429 Too Many Requests", True),
+        (1, "", "requests.exceptions.ConnectionError: Connection aborted", True),
+        (1, "", "requests.exceptions.ReadTimeout: Read timed out", True),
+        (1, "", "requests.exceptions.ConnectTimeout: Connect timed out", True),
+        (1, "", "requests.exceptions.Timeout: timed out", True),
+        (1, "", "ConnectionResetError: [Errno 104] Connection reset by peer", True),
+        (2, "", "network timeout", True),
+        (0, "", "502 Server Error", False),
+        (1, '{"dependencies": []}', "502 Server Error", False),
+        (1, "{malformed", "503 Service Unavailable", False),
+        (1, "", "", False),
+        (1, "", "400 Client Error: Bad Request for url: https://api.osv.dev/v1/query", False),
+        (1, "", "401 Client Error: Unauthorized", False),
+        (1, "", "403 Client Error: Forbidden", False),
+        (1, "", "404 Client Error: Not Found for url: https://api.osv.dev/v1/query", False),
+        (2, "", "pip-audit: error: argument --timeout: invalid int value: 'abc'", False),
+        (2, "", "usage: pip-audit [-h]\npip-audit: error: unrecognized arguments: --bogus", False),
+        (1, "", "unexpected failure", False),
+    ],
+)
+def test_is_transient_osv_failure_classification(
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    expected: bool,
+) -> None:
+    """Transient OSV classifier matches only empty-stdout non-zero 5xx/429/transport errors."""
+    result = subprocess.CompletedProcess(["pip-audit"], returncode, stdout, stderr)
+    assert audit_dependencies._is_transient_osv_failure(result) is expected
+
+
+def test_audit_dependencies_retries_transient_osv_errors_with_exponential_backoff(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Transient OSV failures retry with exponential backoff and reuse exported pylock.toml."""
+    repo = tmp_path / "mini_repo"
+    repo.mkdir()
+    (repo / "uv.lock").write_text(
+        '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "UV_NO_CONFIG"}
+    clean_json = json.dumps(
+        {"dependencies": [{"name": "pkg", "version": "1.0.0", "vulns": []}], "fixes": []}
+    )
+
+    lock_calls = 0
+    export_calls = 0
+    audit_targets: list[str] = []
+    audit_responses = iter(
+        [
+            subprocess.CompletedProcess(
+                ["pip-audit"],
+                1,
+                "",
+                "pip_audit._service.interface.ServiceError: 502 Server Error: Bad Gateway "
+                "for url: https://api.osv.dev/v1/query",
+            ),
+            subprocess.CompletedProcess(
+                ["pip-audit"],
+                1,
+                "",
+                "429 Client Error: Too Many Requests for url: https://api.osv.dev/v1/query",
+            ),
+            subprocess.CompletedProcess(["pip-audit"], 0, clean_json, ""),
+        ]
+    )
+
+    def _runner(
+        cmd: list[str],
+        cwd: Path,
+        env: audit_dependencies.Mapping[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal lock_calls, export_calls
+        if cmd[:2] == ["uv", "lock"]:
+            lock_calls += 1
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["uv", "export"]:
+            export_calls += 1
+            Path(cmd[cmd.index("--output-file") + 1]).write_text(
+                'lock-version = "1.0"\npackages = []\n', encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        audit_targets.append(cmd[-1])
+        assert (Path(cmd[-1]) / "pylock.toml").is_file()
+        return next(audit_responses)
+
+    sleeps: list[float] = []
+    rc = audit_dependencies.main(
+        ["--repo-root", str(repo)],
+        env=clean_env,
+        runner=_runner,
+        sleep_fn=sleeps.append,
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 0
+    assert lock_calls == 1
+    assert export_calls == 1
+    assert len(audit_targets) == 3
+    assert len(set(audit_targets)) == 1
+    assert sleeps == [2.0, 4.0]
+    assert "attempt 1/3; retrying in 2s" in captured.err
+    assert "attempt 2/3; retrying in 4s" in captured.err
+    assert "Audited 1 locked external packages" in captured.out
+
+
+def test_audit_dependencies_exhausted_retries_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Persistent transient OSV errors fail closed with exit code 1 after max_attempts."""
+    repo = tmp_path / "mini_repo"
+    repo.mkdir()
+    (repo / "uv.lock").write_text(
+        '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "UV_NO_CONFIG"}
+    audit_calls = 0
+
+    def _runner(
+        cmd: list[str],
+        cwd: Path,
+        env: audit_dependencies.Mapping[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal audit_calls
+        if cmd[:2] == ["uv", "lock"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["uv", "export"]:
+            Path(cmd[cmd.index("--output-file") + 1]).write_text(
+                'lock-version = "1.0"\npackages = []\n', encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        audit_calls += 1
+        return subprocess.CompletedProcess(
+            cmd,
+            1,
+            "",
+            "503 Service Unavailable for url: https://api.osv.dev/v1/query",
+        )
+
+    sleeps: list[float] = []
+    rc = audit_dependencies.main(
+        ["--repo-root", str(repo), "--max-attempts", "3", "--retry-backoff-seconds", "1.5"],
+        env=clean_env,
+        runner=_runner,
+        sleep_fn=sleeps.append,
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 1
+    assert audit_calls == 3
+    assert sleeps == [1.5, 3.0]
+    assert "pip-audit failed without JSON output: 503 Service Unavailable" in captured.err
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "expected_err"),
+    [
+        (
+            1,
+            "",
+            "400 Client Error: Bad Request for url: https://api.osv.dev/v1/query",
+            "pip-audit failed without JSON output: 400 Client Error",
+        ),
+        (
+            1,
+            "",
+            "404 Client Error: Not Found for url: https://api.osv.dev/v1/query",
+            "pip-audit failed without JSON output: 404 Client Error",
+        ),
+        (
+            2,
+            "",
+            "pip-audit: error: argument --timeout: invalid int value: 'bad'",
+            "pip-audit failed without JSON output:",
+        ),
+        (
+            1,
+            json.dumps(
+                {
+                    "dependencies": [
+                        {
+                            "name": "pkg",
+                            "version": "1.0.0",
+                            "vulns": [{"id": "GHSA-TEST-1", "fix_versions": ["1.0.1"]}],
+                        }
+                    ],
+                    "fixes": [],
+                }
+            ),
+            "502 Server Error",
+            "GHSA-TEST-1",
+        ),
+        (
+            1,
+            "{not-valid-json",
+            "503 Service Unavailable",
+            "Invalid JSON output from pip-audit",
+        ),
+    ],
+)
+def test_audit_dependencies_does_not_retry_non_transient_failures(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    expected_err: str,
+) -> None:
+    """Non-transient errors and runs emitting stdout/JSON exit immediately without retries."""
+    repo = tmp_path / "mini_repo"
+    repo.mkdir()
+    (repo / "uv.lock").write_text(
+        '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "UV_NO_CONFIG"}
+    audit_calls = 0
+
+    def _runner(
+        cmd: list[str],
+        cwd: Path,
+        env: audit_dependencies.Mapping[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal audit_calls
+        if cmd[:2] == ["uv", "lock"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["uv", "export"]:
+            Path(cmd[cmd.index("--output-file") + 1]).write_text(
+                'lock-version = "1.0"\npackages = []\n', encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        audit_calls += 1
+        return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
+
+    sleeps: list[float] = []
+    rc = audit_dependencies.main(
+        ["--repo-root", str(repo), "--max-attempts", "3", "--retry-backoff-seconds", "2.0"],
+        env=clean_env,
+        runner=_runner,
+        sleep_fn=sleeps.append,
+    )
+    captured = capsys.readouterr()
+
+    assert rc == 1
+    assert audit_calls == 1
+    assert sleeps == []
+    assert expected_err in captured.err
+
+
+def test_audit_dependencies_validates_retry_cli_arguments(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Invalid --max-attempts and --retry-backoff-seconds values fail closed before subprocesses."""
+    repo = tmp_path / "mini_repo"
+    repo.mkdir()
+    (repo / "uv.lock").write_text(
+        '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
+        encoding="utf-8",
+    )
+
+    clean_env = {k: v for k, v in os.environ.items() if k != "UV_NO_CONFIG"}
+    runner_called = False
+
+    def _fail_if_called(
+        cmd: list[str],
+        cwd: Path,
+        env: audit_dependencies.Mapping[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal runner_called
+        runner_called = True
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    for bad_args, expected_msg in (
+        (["--max-attempts", "0"], "max_attempts must be at least 1"),
+        (["--max-attempts", "-2"], "max_attempts must be at least 1"),
+        (["--retry-backoff-seconds", "-0.5"], "retry_backoff_seconds must be a finite number >= 0"),
+        (["--retry-backoff-seconds", "nan"], "retry_backoff_seconds must be a finite number >= 0"),
+        (["--retry-backoff-seconds", "inf"], "retry_backoff_seconds must be a finite number >= 0"),
+    ):
+        rc = audit_dependencies.main(
+            ["--repo-root", str(repo), *bad_args],
+            env=clean_env,
+            runner=_fail_if_called,
+        )
+        assert rc == 1
+        assert expected_msg in capsys.readouterr().err
+        assert not runner_called
+
+    clean_json = json.dumps(
+        {"dependencies": [{"name": "pkg", "version": "1.0.0", "vulns": []}], "fixes": []}
+    )
+    audit_calls = 0
+
+    def _zero_backoff_runner(
+        cmd: list[str],
+        cwd: Path,
+        env: audit_dependencies.Mapping[str, str],
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal audit_calls
+        if cmd[:2] == ["uv", "lock"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if cmd[:2] == ["uv", "export"]:
+            Path(cmd[cmd.index("--output-file") + 1]).write_text(
+                'lock-version = "1.0"\npackages = []\n', encoding="utf-8"
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        audit_calls += 1
+        if audit_calls == 1:
+            return subprocess.CompletedProcess(cmd, 1, "", "ConnectionError: reset")
+        return subprocess.CompletedProcess(cmd, 0, clean_json, "")
+
+    sleeps: list[float] = []
+    rc = audit_dependencies.main(
+        ["--repo-root", str(repo), "--max-attempts", "2", "--retry-backoff-seconds", "0"],
+        env=clean_env,
+        runner=_zero_backoff_runner,
+        sleep_fn=sleeps.append,
+    )
+    assert rc == 0
+    assert audit_calls == 2
+    assert sleeps == [0.0]
