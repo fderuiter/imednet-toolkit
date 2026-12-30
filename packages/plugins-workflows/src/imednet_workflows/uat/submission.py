@@ -901,21 +901,21 @@ class _BulkRecordSubmissionBase:
         return _PreExistingSubjectsSnapshot(keys, ids, oids)
 
     @staticmethod
-    def _correlate_enrolled_subjects_from_data(
+    async def _correlate_enrolled_subjects_from_data(
         *,
         batch_item_groups: list[tuple[BatchSubmission, list[_SubmittedRegistrationItem]]],
         summary: JobPollSummary | None,
         pre_existing: _PreExistingSubjectsSnapshot,
         allow_record_lookup: bool,
-        load_subjects: Callable[[], list[Any] | None],
-        load_records: Callable[[], list[Any] | None],
+        load_subjects: Callable[[], list[Any] | Awaitable[list[Any] | None] | None],
+        load_records: Callable[[], list[Any] | Awaitable[list[Any] | None] | None],
     ) -> tuple[list[str] | None, str | None]:
         """Correlate submitted registration items to enrolled subject keys, or fail closed."""
         total_submitted = sum(len(items) for _, items in batch_item_groups)
         if total_submitted == 0:
             return [], None
 
-        def _subject_key_from_subject_lookup(
+        async def _subject_key_from_subject_lookup(
             subj_id: int | None,
             subj_oid: str | None,
             item: _SubmittedRegistrationItem | None = None,
@@ -926,7 +926,7 @@ class _BulkRecordSubmissionBase:
                 return None
             if subj_oid and subj_oid in pre_existing.subject_oids:
                 return None
-            subjects = load_subjects()
+            subjects: list[Any] | None = await _await_if_needed(load_subjects())
             if not subjects:
                 return None
             matches: list[str] = []
@@ -955,12 +955,12 @@ class _BulkRecordSubmissionBase:
                     matches.append(cand_key)
             return matches[0] if len(matches) == 1 else None
 
-        def _subject_key_from_record_lookup(
+        async def _subject_key_from_record_lookup(
             rec_id: int | None,
             rec_oid: str | None,
             item: _SubmittedRegistrationItem,
         ) -> str | None:
-            records = load_records()
+            records: list[Any] | None = await _await_if_needed(load_records())
             if not records:
                 return None
             matches: list[str] = []
@@ -986,7 +986,7 @@ class _BulkRecordSubmissionBase:
                     continue
                 cand_key = _clean_str(_get_attr_or_key(rec, "subject_key", "subjectKey"))
                 if not cand_key:
-                    cand_key = _subject_key_from_subject_lookup(
+                    cand_key = await _subject_key_from_subject_lookup(
                         _clean_int(_get_attr_or_key(rec, "subject_id", "subjectId")),
                         _clean_str(_get_attr_or_key(rec, "subject_oid", "subjectOid")),
                         item,
@@ -1044,12 +1044,14 @@ class _BulkRecordSubmissionBase:
                         rec_id = _clean_int(_get_attr_or_key(entry, "recordId", "record_id"))
                         rec_oid = _clean_str(_get_attr_or_key(entry, "recordOid", "record_oid"))
                         if rec_id is not None or rec_oid is not None:
-                            subj_key = _subject_key_from_record_lookup(rec_id, rec_oid, item)
+                            subj_key = await _subject_key_from_record_lookup(rec_id, rec_oid, item)
                     if not subj_key:
                         subj_id = _clean_int(_get_attr_or_key(entry, "subjectId", "subject_id"))
                         subj_oid = _clean_str(_get_attr_or_key(entry, "subjectOid", "subject_oid"))
                         if subj_id is not None or subj_oid is not None:
-                            subj_key = _subject_key_from_subject_lookup(subj_id, subj_oid, item)
+                            subj_key = await _subject_key_from_subject_lookup(
+                                subj_id, subj_oid, item
+                            )
 
                 if not subj_key:
                     return (
@@ -1078,7 +1080,7 @@ class _BulkRecordSubmissionBase:
             remaining: list[tuple[int, _SubmittedRegistrationItem]] = []
             for idx, item in unresolved:
                 if item.subject_oid:
-                    oid_match = _subject_key_from_subject_lookup(None, item.subject_oid, item)
+                    oid_match = await _subject_key_from_subject_lookup(None, item.subject_oid, item)
                     if (
                         oid_match
                         and oid_match not in pre_existing.subject_keys
@@ -1097,7 +1099,7 @@ class _BulkRecordSubmissionBase:
                         "payload lacks distinguishing data to correlate batch ownership.",
                     )
 
-                records = load_records()
+                records: list[Any] | None = await _await_if_needed(load_records())
                 if not records:
                     return (
                         None,
@@ -1105,7 +1107,7 @@ class _BulkRecordSubmissionBase:
                         "unavailable to correlate enrolled subjects to this batch.",
                     )
 
-                subjects = load_subjects()
+                subjects: list[Any] | None = await _await_if_needed(load_subjects())
                 subjects_by_key: dict[str, Any] = {}
                 if subjects is not None:
                     for subj in subjects:
@@ -1119,7 +1121,7 @@ class _BulkRecordSubmissionBase:
                         continue
                     sk = _clean_str(_get_attr_or_key(rec, "subject_key", "subjectKey"))
                     if not sk:
-                        sk = _subject_key_from_subject_lookup(
+                        sk = await _subject_key_from_subject_lookup(
                             _clean_int(_get_attr_or_key(rec, "subject_id", "subjectId")),
                             _clean_str(_get_attr_or_key(rec, "subject_oid", "subjectOid")),
                         )
@@ -1431,7 +1433,7 @@ class BulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
             return True
         return not _is_unconfigured_mock_method(getattr(self.sdk, "get_records", None))
 
-    def _correlate_enrolled_subjects(
+    async def _correlate_enrolled_subjects(
         self,
         *,
         study_key: str,
@@ -1468,7 +1470,7 @@ class BulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
                         cached_records = res
             return cached_records
 
-        return self._correlate_enrolled_subjects_from_data(
+        return await self._correlate_enrolled_subjects_from_data(
             batch_item_groups=batch_item_groups,
             summary=summary,
             pre_existing=pre_existing,
@@ -1665,23 +1667,38 @@ class AsyncBulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
         pre_existing: _PreExistingSubjectsSnapshot,
         allow_record_lookup: bool,
     ) -> tuple[list[str] | None, str | None]:
-        subjects: list[Any] | None = None
-        records: list[Any] | None = None
-        if self._has_sdk_method("get_subjects"):
-            res_s = await call_async_facade_method(self.sdk, "get_subjects", study_key)
-            if isinstance(res_s, list):
-                subjects = res_s
-        if allow_record_lookup and self._has_sdk_method("get_records"):
-            res_r = await call_async_facade_method(self.sdk, "get_records", study_key)
-            if isinstance(res_r, list):
-                records = res_r
-        return self._correlate_enrolled_subjects_from_data(
+        subjects_loaded = False
+        cached_subjects: list[Any] | None = None
+        records_loaded = False
+        cached_records: list[Any] | None = None
+
+        async def _load_subjects() -> list[Any] | None:
+            nonlocal subjects_loaded, cached_subjects
+            if not subjects_loaded:
+                subjects_loaded = True
+                if self._has_sdk_method("get_subjects"):
+                    res = await call_async_facade_method(self.sdk, "get_subjects", study_key)
+                    if isinstance(res, list):
+                        cached_subjects = res
+            return cached_subjects
+
+        async def _load_records() -> list[Any] | None:
+            nonlocal records_loaded, cached_records
+            if not records_loaded:
+                records_loaded = True
+                if allow_record_lookup and self._has_sdk_method("get_records"):
+                    res = await call_async_facade_method(self.sdk, "get_records", study_key)
+                    if isinstance(res, list):
+                        cached_records = res
+            return cached_records
+
+        return await self._correlate_enrolled_subjects_from_data(
             batch_item_groups=batch_item_groups,
             summary=summary,
             pre_existing=pre_existing,
             allow_record_lookup=allow_record_lookup,
-            load_subjects=lambda: subjects,
-            load_records=lambda: records,
+            load_subjects=_load_subjects,
+            load_records=_load_records,
         )
 
     async def _find_existing_uat_subjects(

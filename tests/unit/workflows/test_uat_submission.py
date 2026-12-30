@@ -1743,3 +1743,513 @@ def test_uat_submission_unwraps_items_and_results_and_excludes_rejected_entries(
         assert wf_bad.phase == SubmissionPhase.FAILED
         # Phase 2 was never called
         assert len(calls_for_bad) == 1
+
+
+@pytest.mark.asyncio
+async def test_async_correlate_tier1_subject_key_skips_sdk_fetches():
+    """Tier-1 direct subjectKey correlation in async mode makes zero get_subjects/get_records calls."""
+    from unittest.mock import AsyncMock
+
+    from imednet.spi.utils import JobPollSummary
+    from imednet_workflows.uat import AsyncBulkRecordSubmissionWorkflow
+    from imednet_workflows.uat.submission import (
+        _PreExistingSubjectsSnapshot,
+        _SubmittedRegistrationItem,
+    )
+
+    sdk = MagicMock()
+    sdk.get_subjects = AsyncMock(return_value=[])
+    sdk.get_records = AsyncMock(return_value=[])
+    wf = AsyncBulkRecordSubmissionWorkflow(sdk, skip_existing_subjects=False)
+
+    batch = BatchSubmission(
+        phase="registration",
+        record_count=2,
+        job=Job(batch_id="b_tier1", state="COMPLETED"),
+    )
+    items = [
+        _SubmittedRegistrationItem(
+            placeholder_key="UAT-1",
+            form_key="REG",
+            site_name="Site1",
+            site_id=1,
+            subject_oid=None,
+            data={"AGE": 30},
+            batch_id="b_tier1",
+        ),
+        _SubmittedRegistrationItem(
+            placeholder_key="UAT-2",
+            form_key="REG",
+            site_name="Site1",
+            site_id=1,
+            subject_oid=None,
+            data={"AGE": 31},
+            batch_id="b_tier1",
+        ),
+    ]
+    summary = JobPollSummary(
+        study_key="study1",
+        results={
+            "b_tier1": JobStatus(
+                batch_id="b_tier1",
+                state="COMPLETED",
+                results=[{"subjectKey": "SUBJ-101"}, {"subjectKey": "SUBJ-102"}],
+            )
+        },
+        failures={},
+        elapsed_total=0.0,
+    )
+    pre_existing = _PreExistingSubjectsSnapshot(set(), set(), set())
+
+    # Two-phase (allow_record_lookup=True)
+    keys, err = await wf._correlate_enrolled_subjects(
+        study_key="study1",
+        batch_item_groups=[(batch, items)],
+        summary=summary,
+        pre_existing=pre_existing,
+        allow_record_lookup=True,
+    )
+    assert err is None
+    assert keys == ["SUBJ-101", "SUBJ-102"]
+    sdk.get_subjects.assert_not_called()
+    sdk.get_records.assert_not_called()
+
+    # Registration-only (allow_record_lookup=False)
+    keys_reg_only, err_reg_only = await wf._correlate_enrolled_subjects(
+        study_key="study1",
+        batch_item_groups=[(batch, items)],
+        summary=summary,
+        pre_existing=pre_existing,
+        allow_record_lookup=False,
+    )
+    assert err_reg_only is None
+    assert keys_reg_only == ["SUBJ-101", "SUBJ-102"]
+    sdk.get_subjects.assert_not_called()
+    sdk.get_records.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_correlate_tier2_subject_id_and_oid_fetches_subjects_once_and_skips_records():
+    """Tier-2 subjectId/subjectOid correlation calls get_subjects once (memoized) and never calls get_records."""
+    from unittest.mock import AsyncMock
+
+    from imednet.spi.utils import JobPollSummary
+    from imednet_workflows.uat import AsyncBulkRecordSubmissionWorkflow
+    from imednet_workflows.uat.submission import (
+        _PreExistingSubjectsSnapshot,
+        _SubmittedRegistrationItem,
+    )
+
+    sdk = MagicMock()
+    sdk.get_subjects = AsyncMock(
+        return_value=[
+            Subject(subject_id=41, subject_key="SUBJ-041", subject_oid="OID-41", site_name="Site1"),
+            Subject(subject_id=42, subject_key="SUBJ-042", subject_oid="OID-42", site_name="Site1"),
+        ]
+    )
+    sdk.get_records = AsyncMock(return_value=[])
+    wf = AsyncBulkRecordSubmissionWorkflow(sdk, skip_existing_subjects=False)
+
+    batch = BatchSubmission(
+        phase="registration",
+        record_count=2,
+        job=Job(batch_id="b_tier2", state="COMPLETED"),
+    )
+    items = [
+        _SubmittedRegistrationItem(
+            placeholder_key="UAT-1",
+            form_key="REG",
+            site_name="Site1",
+            site_id=None,
+            subject_oid=None,
+            data={"AGE": 30},
+            batch_id="b_tier2",
+        ),
+        _SubmittedRegistrationItem(
+            placeholder_key="UAT-2",
+            form_key="REG",
+            site_name="Site1",
+            site_id=None,
+            subject_oid=None,
+            data={"AGE": 31},
+            batch_id="b_tier2",
+        ),
+    ]
+    summary = JobPollSummary(
+        study_key="study1",
+        results={
+            "b_tier2": JobStatus(
+                batch_id="b_tier2",
+                state="COMPLETED",
+                results=[
+                    {"subjectId": 41, "status": "SUCCESS"},
+                    {"subjectOid": "OID-42", "status": "SUCCESS"},
+                ],
+            )
+        },
+        failures={},
+        elapsed_total=0.0,
+    )
+
+    keys, err = await wf._correlate_enrolled_subjects(
+        study_key="study1",
+        batch_item_groups=[(batch, items)],
+        summary=summary,
+        pre_existing=_PreExistingSubjectsSnapshot(set(), set(), set()),
+        allow_record_lookup=True,
+    )
+    assert err is None
+    assert keys == ["SUBJ-041", "SUBJ-042"]
+    sdk.get_subjects.assert_awaited_once_with("study1")
+    sdk.get_records.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_correlate_tier3_payload_fallback_memoizes_both_loaders():
+    """Tier-3 payload fallback calls get_records and get_subjects once each across multiple items."""
+    from unittest.mock import AsyncMock
+
+    from imednet.models.records import Record
+    from imednet.spi.utils import JobPollSummary
+    from imednet_workflows.uat import AsyncBulkRecordSubmissionWorkflow
+    from imednet_workflows.uat.submission import (
+        _PreExistingSubjectsSnapshot,
+        _SubmittedRegistrationItem,
+    )
+
+    sdk = MagicMock()
+    sdk.get_subjects = AsyncMock(
+        return_value=[
+            Subject(subject_id=101, subject_key="SUBJ-A", site_name="Site1"),
+            Subject(subject_id=102, subject_key="SUBJ-B", site_name="Site1"),
+        ]
+    )
+    sdk.get_records = AsyncMock(
+        return_value=[
+            Record(record_id=1, form_key="REG", subject_id=101, record_data={"CODE": "AAA"}),
+            Record(record_id=2, form_key="REG", subject_id=102, record_data={"CODE": "BBB"}),
+        ]
+    )
+    wf = AsyncBulkRecordSubmissionWorkflow(sdk, skip_existing_subjects=False)
+
+    batch = BatchSubmission(
+        phase="registration",
+        record_count=2,
+        job=Job(batch_id="b_tier3", state="COMPLETED"),
+    )
+    items = [
+        _SubmittedRegistrationItem(
+            placeholder_key="UAT-1",
+            form_key="REG",
+            site_name="Site1",
+            site_id=None,
+            subject_oid=None,
+            data={"CODE": "AAA"},
+            batch_id="b_tier3",
+        ),
+        _SubmittedRegistrationItem(
+            placeholder_key="UAT-2",
+            form_key="REG",
+            site_name="Site1",
+            site_id=None,
+            subject_oid=None,
+            data={"CODE": "BBB"},
+            batch_id="b_tier3",
+        ),
+    ]
+    summary = JobPollSummary(
+        study_key="study1",
+        results={
+            "b_tier3": JobStatus(
+                batch_id="b_tier3",
+                state="COMPLETED",
+                results=[{"status": "SUCCESS"}, {"status": "SUCCESS"}],
+            )
+        },
+        failures={},
+        elapsed_total=0.0,
+    )
+
+    keys, err = await wf._correlate_enrolled_subjects(
+        study_key="study1",
+        batch_item_groups=[(batch, items)],
+        summary=summary,
+        pre_existing=_PreExistingSubjectsSnapshot(set(), set(), set()),
+        allow_record_lookup=True,
+    )
+    assert err is None
+    assert keys == ["SUBJ-A", "SUBJ-B"]
+    sdk.get_records.assert_awaited_once_with("study1")
+    sdk.get_subjects.assert_awaited_once_with("study1")
+
+
+@pytest.mark.asyncio
+async def test_async_correlate_allow_record_lookup_false_and_non_list_memoization():
+    """allow_record_lookup=False never calls get_records, and non-list responses memoize None without retrying."""
+    from unittest.mock import AsyncMock
+
+    from imednet.spi.utils import JobPollSummary
+    from imednet_workflows.uat import AsyncBulkRecordSubmissionWorkflow
+    from imednet_workflows.uat.submission import (
+        _PreExistingSubjectsSnapshot,
+        _SubmittedRegistrationItem,
+    )
+
+    # 1. allow_record_lookup=False with recordId result entry must not call get_records
+    sdk_no_rec = MagicMock()
+    sdk_no_rec.get_subjects = AsyncMock(return_value=[])
+    sdk_no_rec.get_records = AsyncMock(return_value=[])
+    wf_no_rec = AsyncBulkRecordSubmissionWorkflow(sdk_no_rec, skip_existing_subjects=False)
+
+    batch = BatchSubmission(
+        phase="registration",
+        record_count=1,
+        job=Job(batch_id="b_rec", state="COMPLETED"),
+    )
+    item = _SubmittedRegistrationItem(
+        placeholder_key="UAT-1",
+        form_key="REG",
+        site_name="Site1",
+        site_id=None,
+        subject_oid=None,
+        data={"AGE": 30},
+        batch_id="b_rec",
+    )
+    summary_rec = JobPollSummary(
+        study_key="study1",
+        results={
+            "b_rec": JobStatus(
+                batch_id="b_rec",
+                state="COMPLETED",
+                results=[{"recordId": 501, "status": "SUCCESS"}],
+            )
+        },
+        failures={},
+        elapsed_total=0.0,
+    )
+
+    keys, err = await wf_no_rec._correlate_enrolled_subjects(
+        study_key="study1",
+        batch_item_groups=[(batch, [item])],
+        summary=summary_rec,
+        pre_existing=_PreExistingSubjectsSnapshot(set(), set(), set()),
+        allow_record_lookup=False,
+    )
+    assert keys is None
+    assert err is not None
+    sdk_no_rec.get_records.assert_not_called()
+    sdk_no_rec.get_subjects.assert_not_called()
+
+    # 2. Non-list return from get_subjects caches None across multiple unresolved subject_oid items
+    sdk_bad_type = MagicMock()
+    sdk_bad_type.get_subjects = AsyncMock(return_value={"unexpected": "dict"})
+    sdk_bad_type.get_records = AsyncMock(return_value=None)
+    wf_bad = AsyncBulkRecordSubmissionWorkflow(sdk_bad_type, skip_existing_subjects=False)
+
+    items_oid = [
+        _SubmittedRegistrationItem(
+            placeholder_key="UAT-1",
+            form_key="REG",
+            site_name="Site1",
+            site_id=None,
+            subject_oid="OID-1",
+            data={"AGE": 30},
+            batch_id="b_oid",
+        ),
+        _SubmittedRegistrationItem(
+            placeholder_key="UAT-2",
+            form_key="REG",
+            site_name="Site1",
+            site_id=None,
+            subject_oid="OID-2",
+            data={"AGE": 31},
+            batch_id="b_oid",
+        ),
+    ]
+    batch_oid = BatchSubmission(
+        phase="registration",
+        record_count=2,
+        job=Job(batch_id="b_oid", state="COMPLETED"),
+    )
+    summary_empty = JobPollSummary(
+        study_key="study1",
+        results={"b_oid": JobStatus(batch_id="b_oid", state="COMPLETED", results=None)},
+        failures={},
+        elapsed_total=0.0,
+    )
+
+    keys2, err2 = await wf_bad._correlate_enrolled_subjects(
+        study_key="study1",
+        batch_item_groups=[(batch_oid, items_oid)],
+        summary=summary_empty,
+        pre_existing=_PreExistingSubjectsSnapshot(set(), set(), set()),
+        allow_record_lookup=True,
+    )
+    assert keys2 is None
+    assert err2 is not None
+    sdk_bad_type.get_subjects.assert_awaited_once_with("study1")
+    sdk_bad_type.get_records.assert_awaited_once_with("study1")
+
+
+@pytest.mark.asyncio
+async def test_async_correlate_legacy_async_facade_methods_lazy():
+    """Legacy async_get_subjects and async_get_records facade methods work lazily."""
+    from imednet.models.records import Record
+    from imednet.spi.utils import JobPollSummary
+    from imednet_workflows.uat import AsyncBulkRecordSubmissionWorkflow
+    from imednet_workflows.uat.submission import (
+        _PreExistingSubjectsSnapshot,
+        _SubmittedRegistrationItem,
+    )
+
+    class _LegacyAsyncSdk:
+        def __init__(self) -> None:
+            self.subjects_calls = 0
+            self.records_calls = 0
+
+        async def async_get_subjects(self, study_key: str) -> list[Subject]:
+            self.subjects_calls += 1
+            return [Subject(subject_id=77, subject_key="SUBJ-77", site_name="Site1")]
+
+        async def async_get_records(self, study_key: str) -> list[Record]:
+            self.records_calls += 1
+            return [
+                Record(record_id=700, form_key="REG", subject_key="SUBJ-77", record_data={"K": "V"})
+            ]
+
+    sdk = _LegacyAsyncSdk()
+    wf = AsyncBulkRecordSubmissionWorkflow(sdk, skip_existing_subjects=False)  # type: ignore[arg-type]
+    batch = BatchSubmission(
+        phase="registration",
+        record_count=1,
+        job=Job(batch_id="b_leg", state="COMPLETED"),
+    )
+    item = _SubmittedRegistrationItem(
+        placeholder_key="UAT-1",
+        form_key="REG",
+        site_name="Site1",
+        site_id=None,
+        subject_oid=None,
+        data={"K": "V"},
+        batch_id="b_leg",
+    )
+    pre_existing = _PreExistingSubjectsSnapshot(set(), set(), set())
+
+    # Tier-1: 0 legacy calls
+    keys1, err1 = await wf._correlate_enrolled_subjects(
+        study_key="study1",
+        batch_item_groups=[(batch, [item])],
+        summary=JobPollSummary(
+            study_key="study1",
+            results={
+                "b_leg": JobStatus(
+                    batch_id="b_leg", state="COMPLETED", results=[{"subjectKey": "SUBJ-77"}]
+                )
+            },
+            failures={},
+            elapsed_total=0.0,
+        ),
+        pre_existing=pre_existing,
+        allow_record_lookup=True,
+    )
+    assert err1 is None
+    assert keys1 == ["SUBJ-77"]
+    assert sdk.subjects_calls == 0
+    assert sdk.records_calls == 0
+
+    # Tier-2 subjectId: 1 async_get_subjects call, 0 async_get_records calls
+    keys2, err2 = await wf._correlate_enrolled_subjects(
+        study_key="study1",
+        batch_item_groups=[(batch, [item])],
+        summary=JobPollSummary(
+            study_key="study1",
+            results={
+                "b_leg": JobStatus(batch_id="b_leg", state="COMPLETED", results=[{"subjectId": 77}])
+            },
+            failures={},
+            elapsed_total=0.0,
+        ),
+        pre_existing=pre_existing,
+        allow_record_lookup=True,
+    )
+    assert err2 is None
+    assert keys2 == ["SUBJ-77"]
+    assert sdk.subjects_calls == 1
+    assert sdk.records_calls == 0
+
+    # Tier-3 fallback: 1 more call to each
+    keys3, err3 = await wf._correlate_enrolled_subjects(
+        study_key="study1",
+        batch_item_groups=[(batch, [item])],
+        summary=JobPollSummary(
+            study_key="study1",
+            results={"b_leg": JobStatus(batch_id="b_leg", state="COMPLETED", results=None)},
+            failures={},
+            elapsed_total=0.0,
+        ),
+        pre_existing=pre_existing,
+        allow_record_lookup=True,
+    )
+    assert err3 is None
+    assert keys3 == ["SUBJ-77"]
+    assert sdk.subjects_calls == 2
+    assert sdk.records_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_async_submit_two_phase_tier1_skips_correlation_fetches():
+    """Full two-phase AsyncBulkRecordSubmissionWorkflow.submit() skips correlation fetches on Tier-1 hit."""
+    from unittest.mock import AsyncMock
+
+    from imednet_workflows.uat import AsyncBulkRecordSubmissionWorkflow
+
+    sdk = MagicMock()
+    submitted_payloads: list[list[dict[str, object]]] = []
+
+    async def _create_record(
+        study_key: str,
+        payloads: list[dict[str, object]],
+        email_notify: object = None,
+    ) -> Job:
+        submitted_payloads.append(payloads)
+        return Job(batch_id=f"batch_{len(submitted_payloads)}", state="PENDING")
+
+    sdk.create_record = AsyncMock(side_effect=_create_record)
+    sdk.get_job = AsyncMock(
+        return_value=JobStatus(
+            batch_id="batch_1",
+            state="COMPLETED",
+            results=[{"subjectKey": "SUBJ-TIER1-001"}],
+        )
+    )
+    sdk.get_subjects = AsyncMock(return_value=[])
+    sdk.get_records = AsyncMock(return_value=[])
+
+    wf = AsyncBulkRecordSubmissionWorkflow(
+        sdk,
+        skip_existing_subjects=False,
+        registration_poll_interval=0.0,
+    )
+    rs_reg = GeneratedRecordSet(
+        form_key="REG",
+        form_name="Registration",
+        test_type=RecordTestType.REGISTER_SUBJECT,
+        payloads=[{"formKey": "REG", "siteName": "Site1", "data": {"AGE": 29}}],
+        subject_keys=["UAT-PH-1"],
+    )
+    rs_data = GeneratedRecordSet(
+        form_key="VIS",
+        form_name="Visit",
+        test_type=RecordTestType.CREATE_NEW_RECORD,
+        payloads=[{"formKey": "VIS", "subjectKey": "UAT-PH-1", "data": {"BP": 120}}],
+        subject_keys=["UAT-PH-1"],
+    )
+
+    result = await wf.submit("study1", [rs_reg, rs_data])
+
+    assert result.enrolled_subject_keys == ["SUBJ-TIER1-001"]
+    assert len(submitted_payloads) == 2
+    assert submitted_payloads[1][0]["subjectKey"] == "SUBJ-TIER1-001"
+    # Only the single pre-existing snapshot call before Phase 1; zero correlation fetches
+    sdk.get_subjects.assert_awaited_once_with("study1")
+    sdk.get_records.assert_not_called()
