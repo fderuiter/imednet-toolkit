@@ -80,6 +80,29 @@ class VaultField:
     editable: bool
     max_length: int | None = None
     picklist: str | None = None
+    custom: bool = False
+    help_text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectSummary:
+    """One entry in the Vault's list of objects."""
+
+    name: str
+    label: str
+    active: bool
+    custom: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectType:
+    """An object type, which decides the fields a record has and which are required."""
+
+    name: str
+    label: str
+    active: bool
+    default: bool
+    fields: dict[str, bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +112,7 @@ class VaultObject:
     name: str
     fields: dict[str, VaultField]
     references: dict[str, tuple[str, ...]]
+    label: str = ""
 
     def reference_field(self, target: str) -> str | None:
         """Return the field that points at *target*, or None when missing or ambiguous."""
@@ -145,6 +169,16 @@ def _error_from(payload: Mapping[str, Any]) -> VeevaApiError:
     )
 
 
+def _is_active(raw: Mapping[str, Any]) -> bool:
+    """Return False only when Vault says that a component is inactive."""
+    status = raw.get("status")
+    return not status or "active__v" in status
+
+
+def _is_custom(raw: Mapping[str, Any]) -> bool:
+    return raw.get("source") == "custom" or str(raw["name"]).endswith("__c")
+
+
 def _parse_field(raw: Mapping[str, Any]) -> VaultField:
     max_length = raw.get("max_length")
     picklist = raw.get("picklist")
@@ -154,9 +188,27 @@ def _parse_field(raw: Mapping[str, Any]) -> VaultField:
         type=str(raw.get("type") or ""),
         required=bool(raw.get("required")),
         unique=bool(raw.get("unique")),
-        editable=bool(raw.get("editable")) and not raw.get("system_managed_name"),
+        editable=bool(raw.get("editable"))
+        and not raw.get("system_managed_name")
+        and _is_active(raw),
         max_length=max_length if isinstance(max_length, int) else None,
         picklist=str(picklist) if picklist else None,
+        custom=_is_custom(raw),
+        help_text=str(raw.get("help_content") or raw.get("description") or "") or None,
+    )
+
+
+def _parse_type(raw: Mapping[str, Any]) -> ObjectType:
+    return ObjectType(
+        name=str(raw["name"]),
+        label=str(raw.get("label") or raw["name"]),
+        active=bool(raw.get("active", True)),
+        default=bool(raw.get("default_type")),
+        fields={
+            str(f["name"]): bool(f.get("required"))
+            for f in raw.get("type_fields") or []
+            if f.get("name")
+        },
     )
 
 
@@ -306,6 +358,44 @@ class VeevaClient:
                 raise VeevaError("Vault returned a next page on a different host.")
             payload = self._send("POST", f"{parts.path}?{parts.query}")
 
+    def objects(self) -> list[ObjectSummary]:
+        """List every object in the Vault, sorted by label."""
+        raw = self._send("GET", f"{self._prefix}/metadata/vobjects")
+        found = [
+            ObjectSummary(
+                name=str(item["name"]),
+                label=str(item.get("label") or item["name"]),
+                active=_is_active(item),
+                custom=_is_custom(item),
+            )
+            for item in raw.get("objects") or []
+            if item.get("name")
+        ]
+        return sorted(found, key=lambda item: (item.label.casefold(), item.name))
+
+    def object_types(self) -> dict[str, tuple[ObjectType, ...]]:
+        """Return the types of every object, by object name."""
+        raw = self._send("GET", f"{self._prefix}/configuration/Objecttype")
+        found: dict[str, tuple[ObjectType, ...]] = {}
+        for item in raw.get("data") or []:
+            if item.get("name") and item.get("object"):
+                owner = str(item["object"])
+                found[owner] = (*found.get(owner, ()), _parse_type(item))
+        return found
+
+    def permissions(self, object_name: str) -> dict[str, bool]:
+        """Return what this user may do with an object, such as ``{"create": True}``."""
+        name = f"object.{vql_name(object_name)}.object_actions"
+        raw = self._send(
+            "GET",
+            f"{self._prefix}/objects/users/me/permissions",
+            params={"filter": f"name__v::{name}"},
+        )
+        for item in raw.get("data") or []:
+            if item.get("name__v") == name:
+                return {str(k): bool(v) for k, v in (item.get("permissions") or {}).items()}
+        return {}
+
     def describe(self, object_name: str) -> VaultObject:
         """Read an object's fields and outbound references."""
         raw = self._send("GET", f"{self._prefix}/metadata/vobjects/{vql_name(object_name)}")
@@ -319,6 +409,7 @@ class VeevaClient:
             name=object_name,
             fields={f["name"]: _parse_field(f) for f in meta.get("fields") or [] if f.get("name")},
             references=references,
+            label=str(meta.get("label") or object_name),
         )
 
     def picklist(self, name: str) -> dict[str, str]:

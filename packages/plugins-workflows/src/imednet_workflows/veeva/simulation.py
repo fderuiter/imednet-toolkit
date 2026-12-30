@@ -33,6 +33,17 @@ STATUSES = {
     "complete__v": "Complete",
 }
 
+OBJECT_LABELS = {
+    "country__v": "Country",
+    "milestone__v": "Milestone",
+    "site__v": "Study Site",
+    "study__v": "Study",
+    "study_country__v": "Study Country",
+    "subject__clin": "Subject",
+    "visit__v": "Subject Visit",
+    "visit_def__v": "Visit Definition",
+}
+
 _VQL_RE = re.compile(
     r"^SELECT (?P<cols>[\w, ]+) FROM (?P<obj>\w+)(?: WHERE (?P<field>\w+) = '(?P<value>\w+)')?$"
 )
@@ -72,6 +83,8 @@ def _schema() -> dict[str, Row]:
     country = _reference("study_country__v")
     site = _reference("site__v")
     return {
+        "country__v": _object([]),
+        "milestone__v": _object([_field("planned_finish_date__v", "Date")], study),
         "study__v": _object([]),
         "study_country__v": _object([], study),
         "site__v": _object([], study, country),
@@ -81,13 +94,20 @@ def _schema() -> dict[str, Row]:
                 edc_id,
                 _field("subject_status__clin", "Picklist", picklist=STATUS_PICKLIST),
                 _field("enrolled_date__v", "Date"),
+                _field("screened_date__v", "Date"),
+                _field("subject_oid__c", label="Subject OID", max_length=100, source="custom"),
             ],
             study,
             country,
             site,
         ),
         "visit__v": _object(
-            [edc_id, _field("visit_date__v", "Date"), _field("planned_date__v", "Date")],
+            [
+                edc_id,
+                _field("visit_date__v", "Date"),
+                _field("planned_date__v", "Date"),
+                _field("visit_end_date__c", "Date", source="custom"),
+            ],
             study,
             country,
             site,
@@ -177,13 +197,50 @@ class SimulatedVault:
             return {"picklistValues": [{"name": k, "label": v} for k, v in STATUSES.items()]}
         if path == "/session":
             return {}
-        return self._route_object(request, path, name)
+        return self._route_setup(request, path) or self._route_object(request, path, name)
+
+    def _route_setup(self, request: httpx.Request, path: str) -> Row | None:
+        """Answer questions about the Vault's setup. Each object has one type with all fields."""
+        if path == "/objects/users/me/permissions":
+            wanted = request.url.params["filter"].removeprefix("name__v::")
+            allowed = {"read": True, "edit": True, "create": True, "delete": False}
+            return {"data": [{"name__v": wanted, "permissions": allowed}]}
+        if path == "/metadata/vobjects":
+            return {
+                "objects": [
+                    {
+                        "name": name,
+                        "label": OBJECT_LABELS.get(name, name),
+                        "source": "standard",
+                        "status": ["active__v"],
+                    }
+                    for name in self.schema
+                ]
+            }
+        if path != "/configuration/Objecttype":
+            return None
+        return {
+            "data": [
+                {
+                    "name": "base__v",
+                    "object": name,
+                    "label": f"Base {OBJECT_LABELS.get(name, name)}",
+                    "active": True,
+                    "default_type": True,
+                    "type_fields": [
+                        {"name": f["name"], "required": bool(f.get("required"))}
+                        for f in schema["fields"]
+                    ],
+                }
+                for name, schema in self.schema.items()
+            ]
+        }
 
     def _route_object(self, request: httpx.Request, path: str, name: str) -> Row:
         if name not in self.schema:
             return _failure("INVALID_DATA", f"Object [{name}] does not exist.")
         if path.startswith("/metadata/"):
-            return {"object": self.schema[name]}
+            return {"object": {"label": OBJECT_LABELS.get(name, name), **self.schema[name]}}
         rows = json.loads(request.content)
         return {"data": [self._write(name, row, request.url.params.get("idParam")) for row in rows]}
 

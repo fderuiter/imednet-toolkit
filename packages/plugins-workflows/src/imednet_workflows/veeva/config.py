@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -21,8 +22,26 @@ from .._store_paths import (
 )
 from .client import DEFAULT_API_VERSION, validate_host, vql_id, vql_name
 
-SUBJECT_SOURCES = frozenset({"subject_key", "subject_status", "enrollment_start_date"})
-VISIT_SOURCES = frozenset({"interval_name", "visit_date", "start_date", "end_date", "due_date"})
+SUBJECT_SOURCES = {
+    "subject_key": "Subject key",
+    "subject_status": "Subject status",
+    "enrollment_start_date": "Enrollment start date",
+    "subject_id": "Subject ID",
+    "subject_oid": "Subject OID",
+    "site_name": "Site name",
+}
+VISIT_SOURCES = {
+    "interval_name": "Interval name",
+    "visit_date": "Visit date",
+    "due_date": "Due date",
+    "start_date": "Start date",
+    "end_date": "End date",
+    "visit_id": "Visit ID",
+    "interval_id": "Interval ID",
+    "subject_key": "Subject key",
+}
+# Vault accepts this dotted name for choosing the type of a new record.
+OBJECT_TYPE_FIELD = "object_type__v.api_name__v"
 
 
 class _Strict(BaseModel):
@@ -44,11 +63,19 @@ class ObjectMapping(_Strict):
     def _check_name(cls, value: str) -> str:
         return vql_name(value)
 
-    @field_validator("fields", "constants")
+    @field_validator("fields")
     @classmethod
     def _check_field_names(cls, value: dict[str, Any]) -> dict[str, Any]:
         for name in value:
             vql_name(name)
+        return value
+
+    @field_validator("constants")
+    @classmethod
+    def _check_constant_names(cls, value: dict[str, Any]) -> dict[str, Any]:
+        for name in value:
+            if name != OBJECT_TYPE_FIELD:
+                vql_name(name)
         return value
 
 
@@ -125,8 +152,8 @@ class VeevaStudyConfig(_Strict):
         return None if value is None else _require_sources(value, VISIT_SOURCES)
 
 
-def _require_sources(mapping: ObjectMapping, allowed: frozenset[str]) -> ObjectMapping:
-    unknown = sorted(set(mapping.fields.values()) - allowed)
+def _require_sources(mapping: ObjectMapping, allowed: Mapping[str, str]) -> ObjectMapping:
+    unknown = sorted(set(mapping.fields.values()) - set(allowed))
     if unknown:
         raise ValueError(f"unknown iMednet attribute {unknown}; choose from {sorted(allowed)}")
     return mapping

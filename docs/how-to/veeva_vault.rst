@@ -46,6 +46,8 @@ nothing leaves your computer:
    imednet veeva sync DEMO-STUDY --simulation
    imednet veeva sync DEMO-STUDY --simulation --apply --yes
    imednet veeva dashboard DEMO-STUDY --simulation --open
+   imednet veeva inspect DEMO-STUDY --simulation
+   imednet veeva map DEMO-STUDY --simulation
 
 Each command starts with a fresh simulated Vault, so the same changes appear every time.
 
@@ -105,17 +107,89 @@ Connect a Study
    imednet veeva setup STUDY
 
 Setup asks for the Vault, finds the Vault Study, and matches your iMednet statuses to the
-statuses in that Vault. It asks only about statuses with no clear match. It then saves a mapping file and checks it. For scripts, pass the
-answers as options:
+statuses in that Vault. It asks only about what has no clear match. It then saves a mapping
+file and checks it. For scripts, pass the answers as options:
 
 .. code-block:: bash
 
    imednet veeva setup STUDY --vault-dns mycompany-ctms.veevavault.com \
        --vault-id 1234 --vault-study "PROTOCOL-001"
 
-Add ``--no-visits`` to sync Subjects only. Every setting in the file is described in
-:doc:`/reference/veeva_mapping`. Run ``imednet veeva check STUDY`` after editing it. The
-check compares the file with the live Vault and changes nothing.
+Add ``--no-visits`` to sync Subjects only. At a terminal, setup also offers matches for
+anything else it could not settle. Press Enter to skip one and come back to it later.
+
+.. _veeva-inspect:
+
+See how your Vault is set up
+----------------------------
+
+Every Vault is configured differently. ``inspect`` shows what yours has, without changing
+it:
+
+.. code-block:: bash
+
+   imednet veeva inspect STUDY                          # the objects the sync uses
+   imednet veeva inspect STUDY --object subject__clin   # every field of one object
+   imednet veeva inspect STUDY --search "enroll"        # find a field by name, label or choice
+   imednet veeva inspect STUDY --all                    # every object in the Vault
+
+For each field you see its label, type, limits, choices, whether Vault requires it, and which
+iMednet value fills it. For each object you see its types and what your Vault user may do.
+
+* Before setup, add ``--vault-dns`` and ``--vault-id`` to look at a Vault first.
+* Add ``--output fields.csv`` to save the fields for a spreadsheet, for example to agree on
+  the mapping with your CTMS team.
+* ``--object`` accepts a name or a label, and can be repeated.
+
+Only the Vault's setup is read, not its Subject or Visit records.
+
+.. _veeva-map:
+
+Match iMednet to your Vault
+---------------------------
+
+``map`` compares your Study with the Vault. It lists every field, status, Site and interval,
+what each one is matched to, and what the connector suggests:
+
+.. code-block:: bash
+
+   imednet veeva map STUDY          # review, changes nothing
+   imednet veeva map STUDY --edit   # go through what needs attention
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - State
+     - Meaning
+   * - Fix
+     - Something cannot sync until you match it.
+   * - Review
+     - Nothing is blocked, but there is a suggestion or a field that Vault requires.
+   * - OK
+     - Matched.
+   * - Not synced
+     - An iMednet value that you do not send. That is fine.
+
+With ``--edit``, type the number of a choice or its Vault name. Type ``-`` for none, or press
+Enter to skip. You confirm before the file is saved. Suggestions are never applied without
+you.
+
+For scripts, set matches with options. Each one is checked against the Vault first. If any is
+wrong, nothing is saved:
+
+.. code-block:: bash
+
+   imednet veeva map STUDY --set "subjects.enrollment_date__c=enrollment_start_date"
+   imednet veeva map STUDY --set "status.Closed=Withdrawn"
+   imednet veeva map STUDY --set "site.102=Boston General"
+   imednet veeva map STUDY --set "interval.Week 4=Week 04"
+   imednet veeva map STUDY --constant "subjects.source_system__c=iMednet"
+   imednet veeva map STUDY --remove "site.102"
+
+``map`` changes only the mapping file, never the Vault. :doc:`/reference/veeva_mapping`
+describes every setting. Afterwards, run ``imednet veeva check STUDY``. It compares the file
+with the live Vault and changes nothing.
 
 Preview, then sync
 ------------------
@@ -163,10 +237,21 @@ In ``imednet tui``, select a Study and press ``v``.
 
 * Move through the rows to see each value before and after.
 * ``a`` asks for confirmation, then ``y`` writes and ``n`` cancels.
+* ``m`` opens the mapping, see below.
 * ``r`` compares again, ``u`` shows rows that already match, and ``Esc`` closes.
 
 If no Vault credentials are set, the screen asks you to sign in. It uses the same mapping
 file as the CLI, so run ``imednet veeva setup`` once first.
+
+Press ``m`` to match iMednet to your Vault without leaving the terminal UI:
+
+.. image:: /assets/veeva-mapping-tui.svg
+   :alt: Terminal window listing each iMednet item with its state and Vault match. Below, a list offers the Vault field Subject OID, marked as having the same label.
+
+* Rows that need attention come first. ``Enter`` lists the choices in your Vault, and a second
+  ``Enter`` picks one and saves the mapping file.
+* ``f`` shows every Vault field of the objects in use. ``/`` filters them.
+* ``Esc`` goes back. If you changed something, the preview is compared again.
 
 Build a dashboard
 -----------------
@@ -244,9 +329,11 @@ Fix rows that need attention
    * - Message
      - What to do
    * - Site has no matching Vault Study Site
-     - The names differ. Add the pair to ``site_map``, or create the Study Site in Vault.
+     - The names differ. Match them with ``imednet veeva map STUDY --edit``, or create the
+       Study Site in Vault.
    * - Status has no mapping
-     - Add it to ``status_map``. Use ``""`` to leave the Vault status alone.
+     - Match it with ``imednet veeva map STUDY --edit``. Choose none to leave the Vault status
+       alone.
    * - Vault requires a value which is empty in iMednet
      - Enter the value in iMednet.
    * - Longer than Vault's limit
@@ -277,7 +364,7 @@ Other problems
    * - ``INSUFFICIENT_ACCESS``
      - The integration user lacks a permission from `Before you start`_.
    * - A field does not exist or is not editable
-     - Run ``imednet veeva check STUDY`` and correct the field name in the mapping file.
+     - Run ``imednet veeva map STUDY --edit`` and choose another field.
    * - Outcome unknown, run the sync again
      - The connection dropped during a write. Running again is safe.
 
@@ -311,6 +398,8 @@ Sandbox checklist
 Complete this on a sandbox Vault before production, with a Study you can afford to change:
 
 #. ``imednet veeva setup`` finds the right Study and maps every status.
+#. ``imednet veeva inspect`` shows the objects, fields and types your CTMS team expects.
+#. ``imednet veeva map`` shows nothing to fix.
 #. ``imednet veeva check`` reports no errors, and you have read every warning.
 #. The preview shows the number of Subjects and Visits you expect.
 #. After ``--apply``, open a few Subjects and Visits in Vault. The status, dates, Site and

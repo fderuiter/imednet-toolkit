@@ -155,8 +155,17 @@ def scalar(value: Any) -> str | None:
     return str(value)
 
 
-def _fold(value: Any) -> str:
+def fold(value: Any) -> str:
+    """Ignore capitals and extra spaces when comparing names."""
     return " ".join(str(value or "").split()).casefold()
+
+
+def index_by_name(rows: Iterable[Mapping[str, Any]]) -> dict[str, list[str]]:
+    """Return ``{folded name: record IDs}``. More than one ID means the name is ambiguous."""
+    found: dict[str, list[str]] = defaultdict(list)
+    for row in rows:
+        found[fold(row.get("name__v"))].append(str(row["id"]))
+    return found
 
 
 def _fit(value: Any, target: VaultField) -> str:
@@ -180,14 +189,12 @@ class _Planner:
         self.warnings: list[str] = []
         self.claimed: set[str] = set()
         self.unmatched_intervals: set[str] = set()
-        self.status_map = {_fold(k): v for k, v in config.status_map.items()}
+        self.status_map = {fold(k): v for k, v in config.status_map.items()}
         self.site_rows = {str(row["id"]): row for row in vault.sites}
 
     def match_sites(self) -> dict[int, str]:
         """Match iMednet Sites to Vault Study Sites by explicit map, then by name."""
-        by_name: dict[str, list[str]] = defaultdict(list)
-        for row in self.vault.sites:
-            by_name[_fold(row.get("name__v"))].append(str(row["id"]))
+        by_name = index_by_name(self.vault.sites)
         matched: dict[int, str] = {}
         for site in self.source.sites:
             if site.site_id is None:
@@ -197,7 +204,7 @@ class _Planner:
                 if explicit in self.site_rows:
                     matched[site.site_id] = explicit
                 continue
-            candidates = by_name.get(_fold(site.site_name), [])
+            candidates = by_name.get(fold(site.site_name), [])
             if site.site_name and len(candidates) == 1:
                 matched[site.site_id] = candidates[0]
         return matched
@@ -210,7 +217,7 @@ class _Planner:
             if value is None or not str(value).strip():
                 continue
             if source_attr == "subject_status":
-                mapped = self.status_map.get(_fold(value))
+                mapped = self.status_map.get(fold(value))
                 if mapped is None:
                     raise _BlockedError(f"Status '{value}' has no mapping. Add it to status_map.")
                 if not mapped:
@@ -277,9 +284,7 @@ class _Planner:
         by_key = {scalar(r.get(key_field)): r for r in self.vault.subjects}
         by_site_name: dict[tuple[str | None, str], list[Mapping[str, Any]]] = defaultdict(list)
         for record in self.vault.subjects:
-            by_site_name[scalar(record.get(site_field)), _fold(record.get("name__v"))].append(
-                record
-            )
+            by_site_name[scalar(record.get(site_field)), fold(record.get("name__v"))].append(record)
         planned: dict[int, PlannedChange] = {}
         for subject in self.source.subjects:
             if subject.subject_id is None or subject.subject_id in planned:
@@ -302,7 +307,7 @@ class _Planner:
                 site_id = self.subject_site(subject, sites)
                 if existing is None:
                     existing = self.pick_unlinked(
-                        by_site_name[site_id, _fold(subject.subject_key)], key_field, "Subject"
+                        by_site_name[site_id, fold(subject.subject_key)], key_field, "Subject"
                     )
                 elif scalar(existing.get(site_field)) != site_id:
                     raise _BlockedError(MOVED_REASON)
@@ -344,16 +349,13 @@ class _Planner:
         by_subject: dict[str | None, list[Mapping[str, Any]]] = defaultdict(list)
         for record in self.vault.visits:
             by_subject[scalar(record.get(subject_field))].append(record)
-        definitions: dict[str, list[str]] = defaultdict(list)
-        for row in self.vault.visit_definitions:
-            definitions[_fold(row.get("name__v"))].append(str(row["id"]))
         return _VisitIndex(
             target=target,
             subject_field=subject_field,
             definition_field=target.meta.reference_field(VISIT_DEFINITION_OBJECT),
             by_key={scalar(r.get(target.mapping.key_field)): r for r in self.vault.visits},
             by_subject=by_subject,
-            definitions=definitions,
+            definitions=index_by_name(self.vault.visit_definitions),
         )
 
     def plan_visits(
@@ -449,7 +451,7 @@ class _Planner:
         explicit = self.config.visit_definition_map.get(visit.interval_name or "")
         if explicit:
             return explicit
-        found = definitions.get(_fold(visit.interval_name), [])
+        found = definitions.get(fold(visit.interval_name), [])
         return found[0] if visit.interval_name and len(found) == 1 else None
 
     @staticmethod
@@ -463,7 +465,7 @@ class _Planner:
         if definition and definition_field:
             same = [r for r in records if scalar(r.get(definition_field)) == definition]
         elif "name__v" in desired:
-            same = [r for r in records if _fold(r.get("name__v")) == _fold(desired["name__v"][0])]
+            same = [r for r in records if fold(r.get("name__v")) == fold(desired["name__v"][0])]
         else:
             return []
         dated = next((name for name, (_, src) in desired.items() if src == "visit_date"), None)

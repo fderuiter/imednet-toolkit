@@ -18,6 +18,7 @@ from imednet.errors import ConfigurationError
 from .._store_paths import ensure_secure_directory
 from .client import (
     MAX_BATCH_SIZE,
+    ObjectType,
     RowResult,
     VaultField,
     VaultObject,
@@ -27,7 +28,7 @@ from .client import (
     vql_id,
     vql_name,
 )
-from .config import ObjectMapping, VeevaStudyConfig
+from .config import OBJECT_TYPE_FIELD, ObjectMapping, VeevaStudyConfig, save_config
 from .planner import (
     COUNTRY_OBJECT,
     DATE_TYPES,
@@ -57,6 +58,10 @@ STATUS_SUGGESTIONS = {
     "Screen Failed": ("Screen Failure", "Screen Failed"),
 }
 STATUS_FIELD_NAMES = ("subject_status__clin", "subject_status__v", "subject_status_clin")
+
+
+class MappingError(ConfigurationError):
+    """Raised when a mapping does not fit the Vault it points at."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,7 +127,7 @@ def adapt_mapping(mapping: ObjectMapping, meta: VaultObject) -> list[str]:
     return dropped
 
 
-def _field_problem(target: VaultField | None, source: str) -> str | None:
+def field_problem(target: VaultField | None, source: str) -> str | None:
     """Explain why a Vault field cannot hold an iMednet attribute, or return None."""
     if target is None or not target.editable:
         return "does not exist or is not editable by this user."
@@ -152,12 +157,68 @@ class VeevaConnector:
         self.config = config
         self._state_path = state_path
         self._meta: dict[str, VaultObject] = {}
+        self._picklists: dict[str, dict[str, str]] = {}
+        self._types: dict[str, tuple[ObjectType, ...]] | None = None
+
+    def save_mapping(self) -> Path | None:
+        """Save the mapping file. A simulated connector has none, so nothing is saved."""
+        if self.simulated or self._state_path is None:
+            return None
+        save_config(self.config, self._state_path)
+        return self._state_path
 
     def describe(self, object_name: str) -> VaultObject:
         """Return cached metadata for an object."""
         if object_name not in self._meta:
             self._meta[object_name] = self.client.describe(object_name)
         return self._meta[object_name]
+
+    def picklist(self, name: str) -> dict[str, str]:
+        """Return a picklist's cached values as ``{name: label}``."""
+        if name not in self._picklists:
+            self._picklists[name] = self.client.picklist(name)
+        return self._picklists[name]
+
+    def types(self, object_name: str) -> tuple[ObjectType, ...]:
+        """Return an object's active types, or nothing when this user may not read them."""
+        if self._types is None:
+            try:
+                self._types = self.client.object_types()
+            except VeevaApiError:
+                self._types = {}
+        return tuple(t for t in self._types.get(object_name, ()) if t.active)
+
+    def record_type(self, mapping: ObjectMapping) -> ObjectType | None:
+        """Return the type that new records get: the mapped one, or the Vault's default."""
+        types = self.types(mapping.object_name)
+        chosen = mapping.constants.get(OBJECT_TYPE_FIELD)
+        if chosen is None and "object_type__v" in mapping.constants:
+            return None  # Set by record ID, which the type list does not include.
+        return next((t for t in types if (t.name == chosen if chosen else t.default)), None)
+
+    def names(self, object_name: str) -> dict[str, str]:
+        """Return this Study's records of an object as ``{id: name}``."""
+        study_field = self.describe(object_name).reference_field(STUDY_OBJECT)
+        rows = self._rows(object_name, ("name__v",), study_field)
+        return {str(row["id"]): str(row.get("name__v") or row["id"]) for row in rows}
+
+    def unfilled_fields(self, mapping: ObjectMapping) -> list[VaultField]:
+        """Return required fields that neither the mapping nor the connector fills in."""
+        meta = self.describe(mapping.object_name)
+        kind = self.record_type(mapping)
+        linked = [STUDY_OBJECT, COUNTRY_OBJECT, SITE_OBJECT]
+        if mapping is self.config.visits:
+            linked += [self.config.subjects.object_name, VISIT_DEFINITION_OBJECT]
+        supplied = {mapping.key_field, *mapping.fields, *mapping.constants}
+        supplied |= {meta.reference_field(name) or "" for name in linked}
+        return [
+            target
+            for name, target in meta.fields.items()
+            if name not in supplied
+            and name != "object_type__v"  # Vault falls back to the default type.
+            and target.editable
+            and (target.required or (kind is not None and kind.fields.get(name, False)))
+        ]
 
     def check(self) -> list[ReadinessIssue]:
         """Compare the mapping with the Vault's live configuration. Read-only."""
@@ -187,26 +248,37 @@ class VeevaConnector:
                 f"{where}.{mapping.key_field} must exist, be unique and be editable by this user.",
             )
         for name, source in mapping.fields.items():
-            problem = _field_problem(meta.fields.get(name), source)
+            problem = field_problem(meta.fields.get(name), source)
             if problem:
                 yield ReadinessIssue("error", f"{where}.{name} {problem}")
-        for name in mapping.constants:
-            if name not in meta.fields:
-                yield ReadinessIssue("error", f"{where}.{name} (constant) does not exist.")
+        yield from self._check_constants(mapping)
         for target_object in references:
             if meta.reference_field(target_object) is None:
                 yield ReadinessIssue("error", f"{where} has no clear reference to {target_object}.")
-        linked = (*references, COUNTRY_OBJECT, VISIT_DEFINITION_OBJECT, SITE_OBJECT)
-        supplied = {mapping.key_field, *mapping.fields, *mapping.constants} | {
-            meta.reference_field(target_object) for target_object in linked
-        }
-        for name, target in meta.fields.items():
-            if target.required and target.editable and name not in supplied:
+        kind = self.record_type(mapping)
+        for name in (mapping.key_field, *mapping.fields):
+            if kind is not None and kind.fields and name not in kind.fields:
                 yield ReadinessIssue(
-                    "warning",
-                    f"{where}.{name} ({target.label}) is required in Vault but not mapped. "
-                    "Add it to 'constants' unless Vault fills it in.",
+                    "warning", f"{where}.{name} is not used by the object type '{kind.label}'."
                 )
+        for target in self.unfilled_fields(mapping):
+            yield ReadinessIssue(
+                "warning",
+                f"{where}.{target.name} ({target.label}) is required in Vault but not mapped. "
+                "Give it a value with 'imednet veeva map' unless Vault fills it in.",
+            )
+
+    def _check_constants(self, mapping: ObjectMapping) -> Iterator[ReadinessIssue]:
+        meta = self.describe(mapping.object_name)
+        types = self.types(mapping.object_name)
+        for name, value in mapping.constants.items():
+            if name == OBJECT_TYPE_FIELD:
+                if types and value not in {t.name for t in types}:
+                    yield ReadinessIssue(
+                        "error", f"{meta.name} has no active object type '{value}'."
+                    )
+            elif name not in meta.fields:
+                yield ReadinessIssue("error", f"{meta.name}.{name} (constant) does not exist.")
 
     def _check_statuses(self) -> Iterator[ReadinessIssue]:
         mapping = self.config.subjects
@@ -220,7 +292,7 @@ class VeevaConnector:
                     "warning", f"Vault did not report the picklist for {name}; values unchecked."
                 )
                 continue
-            allowed = self.client.picklist(target.picklist)
+            allowed = self.picklist(target.picklist)
             for status, value in self.config.status_map.items():
                 if value and value not in allowed:
                     yield ReadinessIssue(
@@ -236,7 +308,7 @@ class VeevaConnector:
         picklist = meta.fields[name].picklist if name else None
         if not picklist:
             return {}, {}
-        values = self.client.picklist(picklist)
+        values = self.picklist(picklist)
         by_label = {label.casefold(): value for value, label in values.items()}
         suggested = {
             status: by_label[label.casefold()]
@@ -311,11 +383,11 @@ class VeevaConnector:
         )
 
     def plan(self, source: SourceData) -> SyncPlan:
-        """Build a preview. Raises ConfigurationError when the mapping cannot work."""
+        """Build a preview. Raises MappingError when the mapping cannot work."""
         issues = self.check()
         errors = [issue.message for issue in issues if issue.level == "error"]
         if errors:
-            raise ConfigurationError("The Veeva mapping needs attention: " + " ".join(errors))
+            raise MappingError("The Veeva mapping needs attention: " + " ".join(errors))
         plan = build_plan(self.config, source, self._read_vault())
         plan.warnings = [i.message for i in issues] + plan.warnings
         return plan

@@ -34,9 +34,19 @@ from imednet.spi.cli import (
 
 from .._workflow_helpers import is_simulation_mode_active
 from ..wizard import print_progress, prompt_confirm, prompt_input
-from .client import VeevaClient, VeevaCredentials, validate_host
+from .cli_mapping import (
+    ask_for_matches,
+    item_row,
+    print_fields,
+    print_objects,
+    print_review,
+    save_fields,
+)
+from .client import ObjectSummary, VeevaApiError, VeevaClient, VeevaCredentials, validate_host
 from .config import (
+    ObjectMapping,
     VeevaStudyConfig,
+    load_config,
     resolve_config_path,
     save_config,
     write_private_text,
@@ -51,7 +61,18 @@ from .connector import (
     read_history,
 )
 from .dashboard import build_dashboard, render_dashboard
+from .discovery import (
+    VaultSetup,
+    connector_objects,
+    field_rows,
+    find_objects,
+    inspect_vault,
+    matches_search,
+    object_row,
+    resolve_object,
+)
 from .export import export_vault
+from .mapping import MappingEditor, confident_field
 from .planner import PlannedChange, SourceData, SyncAction, SyncPlan
 from .session import environment_credentials, open_connector
 
@@ -208,33 +229,223 @@ def _setup(sdk: ImednetSDK, study_key: str, options: argparse.Namespace) -> None
         )
         if not options.visits:
             config.visits = None
+        _use_vault_objects(client, config, options)
         connector = VeevaConnector(client, config)
         _fit_mapping(connector)
         config.status_map = _map_statuses(connector, source, options)
+        _match_rest(connector, source, options)
         save_config(config, path)
         _say(f"Saved {path}")
         ready = _print_issues(connector)
     _say(
         f"Next: imednet veeva sync {study_key}"
         if ready
-        else f"Edit the file, then run: imednet veeva check {study_key}"
+        else f"See what to fix: imednet veeva map {study_key}"
     )
+
+
+def _match_rest(connector: VeevaConnector, source: SourceData, options: argparse.Namespace) -> None:
+    """Offer matches for whatever setup could not settle by itself."""
+    editor = MappingEditor(connector, source)
+    items = [i for i in editor.review() if i.needs_attention and i.section != "status"]
+    if items and _can_prompt(options):
+        _say(f"{len(items)} more to look at. You can change these later.")
+        ask_for_matches(editor, items, prompt_input)
+    elif items:
+        print_progress(
+            f"{len(items)} more to look at: imednet veeva map {connector.config.study_key}"
+        )
+
+
+def _use_vault_objects(
+    client: VeevaClient, config: VeevaStudyConfig, options: argparse.Namespace
+) -> None:
+    """Choose the Subject and Visit objects by flag, or by what this Vault has."""
+    try:
+        catalog = client.objects()
+    except VeevaApiError as exc:
+        print_progress(f"Could not list this Vault's objects: {exc.vault_message}")
+        return
+    subject, visit = find_objects(catalog)
+    if options.subject_object:
+        subject = resolve_object(catalog, options.subject_object)
+    if options.visit_object:
+        visit = resolve_object(catalog, options.visit_object)
+    if subject is None:
+        raise ConfigurationError(
+            "This Vault has no Subject object that you can see. Pass --subject-object."
+        )
+    config.subjects.object_name = subject
+    if config.visits is not None and visit is None:
+        print_progress("This Vault has no Subject Visit object, so Visits are left out.")
+        config.visits = None
+    elif config.visits is not None and visit is not None:
+        config.visits.object_name = visit
 
 
 def _fit_mapping(connector: VeevaConnector) -> None:
     """Adjust the default field names to what this Vault actually has."""
     subjects = connector.config.subjects
-    meta = connector.describe(subjects.object_name)
-    status_field = find_status_field(meta)
+    status_field = find_status_field(connector.describe(subjects.object_name))
     if status_field and status_field not in subjects.fields:
         subjects.fields.pop("subject_status__clin", None)
         subjects.fields[status_field] = "subject_status"
-    dropped = adapt_mapping(subjects, meta)
+    _fit_fields(connector, "subjects", subjects)
     if connector.config.visits is not None:
-        visits = connector.config.visits
-        dropped += adapt_mapping(visits, connector.describe(visits.object_name))
-    if dropped:
-        print_progress(f"Left out, because this Vault cannot accept them: {', '.join(dropped)}")
+        _fit_fields(connector, "visits", connector.config.visits)
+
+
+def _fit_fields(connector: VeevaConnector, entity: str, mapping: ObjectMapping) -> None:
+    """Replace default fields this Vault lacks with a clear match, or leave them out."""
+    meta = connector.describe(mapping.object_name)
+    before = dict(mapping.fields)
+    left_out: list[str] = []
+    for name in adapt_mapping(mapping, meta):
+        found = confident_field(entity, before[name], meta, mapping)
+        if found is None:
+            left_out.append(name)
+            continue
+        mapping.fields[found] = before[name]
+        print_progress(f"Using {found} instead of {name}, which this Vault does not have.")
+    if left_out:
+        print_progress(f"Left out, because this Vault cannot accept them: {', '.join(left_out)}")
+
+
+# --- inspect and map -------------------------------------------------------------------------
+
+
+@contextmanager
+def _any_vault(
+    sdk: ImednetSDK, study_key: str, options: argparse.Namespace
+) -> Iterator[tuple[VeevaClient, VeevaStudyConfig | None]]:
+    """Connect using the Study's mapping, or using the address flags before there is one."""
+    if options.vault_dns and options.vault_id and not is_simulation_mode_active(sdk):
+        path = _config_path(sdk, study_key, options)
+        host = validate_host(options.vault_dns)
+        config = load_config(path) if path.exists() else None
+        if config is not None and (config.vault_dns, config.vault_id) != (host, options.vault_id):
+            config = None
+        with VeevaClient(host, options.vault_id, _credentials(options)) as client:
+            yield client, config
+        return
+    with _connector(sdk, study_key, options) as connector:
+        yield connector.client, connector.config
+
+
+def _inspect(sdk: ImednetSDK, study_key: str, options: argparse.Namespace) -> None:
+    if bool(options.vault_dns) != bool(options.vault_id):
+        raise ConfigurationError("Pass --vault-dns and --vault-id together.")
+    wants_fields = bool(options.object or options.search or options.output)
+    with _any_vault(sdk, study_key, options) as (client, config):
+        catalog = client.objects()
+        uses: dict[str, str | None] = dict(connector_objects(config, catalog))
+        if options.all and not wants_fields:
+            _show_catalog(catalog, uses, options)
+            return
+        if options.object:
+            names = [resolve_object(catalog, text) for text in options.object]
+            uses = {name: uses.get(name) for name in names}
+        elif options.all:
+            uses = {o.name: uses.get(o.name) for o in catalog if o.active}
+        setup = inspect_vault(
+            client, uses, on_object=lambda name: print_progress(f"Reading {name}")
+        )
+    for note in setup.notes:
+        print_progress(note)
+    for name, reason in setup.missing.items():
+        print_progress(f"Not available: {name}: {reason}")
+    if wants_fields:
+        _show_fields(setup, config, options)
+    elif resolve_output_format(options.output_format) == "json":
+        emit_json([object_row(item) for item in setup.objects], "veeva_objects")
+    else:
+        print_objects(setup.objects)
+        _say(f"This Vault has {len(catalog)} objects. List them with --all.")
+        _say("See an object's fields: --object NAME. Find a field: --search TEXT.")
+
+
+def _show_catalog(
+    catalog: list[ObjectSummary], uses: dict[str, str | None], options: argparse.Namespace
+) -> None:
+    rows = [
+        {
+            "object": item.name,
+            "label": item.label,
+            "active": item.active,
+            "custom": item.custom,
+            "use": uses.get(item.name),
+        }
+        for item in catalog
+    ]
+    if resolve_output_format(options.output_format) == "json":
+        emit_json(rows, "veeva_objects")
+    else:
+        display_list(rows, "Vault objects", interactive=False, output_format="table")
+
+
+def _show_fields(
+    setup: VaultSetup, config: VeevaStudyConfig | None, options: argparse.Namespace
+) -> None:
+    rows = [row for item in setup.objects for row in field_rows(item, config)]
+    if options.search:
+        rows = [row for row in rows if matches_search(row, options.search)]
+    if options.output:
+        path = Path(options.output).expanduser().resolve()
+        save_fields(rows, path)
+        print_progress(f"Saved {len(rows)} fields to {path}")
+    if resolve_output_format(options.output_format) == "json":
+        emit_json(rows, "veeva_fields")
+    elif not options.output:
+        print_fields(rows, show_object=len(setup.objects) > 1)
+
+
+def _map(sdk: ImednetSDK, study_key: str, options: argparse.Namespace) -> None:
+    as_json = resolve_output_format(options.output_format) == "json"
+    if options.edit and (as_json or not _can_prompt(options)):
+        raise ConfigurationError(
+            "--edit asks questions, so it needs a terminal. Use --set instead."
+        )
+    source = _fetch(sdk, study_key, options)
+    with _connector(sdk, study_key, options, source) as connector:
+        editor = MappingEditor(connector, source)
+        changed = 0
+        for text in options.remove or ():
+            editor.remove(text)
+            changed += 1
+        for text in options.set or ():
+            editor.assign(text)
+            changed += 1
+        for text in options.constant or ():
+            editor.assign_constant(text)
+            changed += 1
+        if options.edit:
+            items = [item for item in editor.review() if options.all or item.needs_attention]
+            if not items:
+                _say("Everything is matched. Add --all to go through every item.")
+            changed += ask_for_matches(editor, items, prompt_input)
+        review = editor.review()
+    if as_json:
+        emit_json([item_row(item) for item in review], "veeva_mapping")
+    else:
+        print_review(review, show_all=options.all)
+    if changed:
+        _save_mapping(sdk, study_key, options, connector.config)
+    elif not as_json and any(item.needs_attention for item in review):
+        _say(f"Choose matches: imednet veeva map {study_key} --edit")
+
+
+def _save_mapping(
+    sdk: ImednetSDK, study_key: str, options: argparse.Namespace, config: VeevaStudyConfig
+) -> None:
+    if is_simulation_mode_active(sdk):
+        print_progress("Simulation: the changes were not saved.")
+        return
+    path = _config_path(sdk, study_key, options)
+    if options.edit and not prompt_confirm(f"Save the changes to {path}?"):
+        print_progress("Nothing was saved.")
+        return
+    save_config(config, path)
+    print_progress(f"Saved {path}. Next: imednet veeva check {study_key}")
 
 
 # --- check, sync, status ---------------------------------------------------------------------
@@ -502,7 +713,52 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         default=True,
         help="Sync Visits as well as Subjects (default: enabled).",
     )
+    setup.add_argument(
+        "--subject-object", help="Vault object for Subjects (default: found automatically)."
+    )
+    setup.add_argument(
+        "--visit-object", help="Vault object for Visits (default: found automatically)."
+    )
     setup.add_argument("--replace", action="store_true", help="Replace an existing mapping file.")
+
+    inspect = _add_command(
+        commands, "inspect", "Show how the Vault is set up. Read-only.", _inspect
+    )
+    inspect.add_argument(
+        "--object", action="append", metavar="NAME", help="Show an object's fields. Repeatable."
+    )
+    inspect.add_argument(
+        "--search", metavar="TEXT", help="Find fields by name, label, help text or choice."
+    )
+    inspect.add_argument(
+        "--all", action="store_true", help="Cover every object, not only the ones used."
+    )
+    inspect.add_argument("--output", metavar="FILE", help="Save the fields as a CSV file.")
+    inspect.add_argument("--vault-dns", help="Look at this Vault, for example before setup.")
+    inspect.add_argument("--vault-id", type=int, help="Numeric ID of that Vault.")
+
+    mapping = _add_command(
+        commands, "map", "Review the mapping, see suggestions and change it.", _map
+    )
+    mapping.add_argument("--edit", action="store_true", help="Answer questions to match items.")
+    mapping.add_argument(
+        "--set",
+        action="append",
+        metavar="SECTION.NAME=VALUE",
+        help="Match one item, such as subjects.enrolled_date__v=enrollment_start_date.",
+    )
+    mapping.add_argument(
+        "--constant",
+        action="append",
+        metavar="SECTION.FIELD=VALUE",
+        help="Give a Vault field a fixed value on new records.",
+    )
+    mapping.add_argument(
+        "--remove", action="append", metavar="SECTION.NAME", help="Remove one mapping entry."
+    )
+    mapping.add_argument(
+        "--all", action="store_true", help="Also list matched Sites and intervals."
+    )
 
     _add_command(commands, "check", "Check the mapping against the Vault. Read-only.", _check)
 

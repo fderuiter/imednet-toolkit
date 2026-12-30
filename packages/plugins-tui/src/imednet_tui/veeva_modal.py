@@ -17,6 +17,8 @@ from imednet.errors import ImednetError
 from imednet.spi.cli import redact_cli_secrets
 from imednet.spi.utils import SensitivityRegistry
 
+from .veeva_mapping_modal import VeevaMappingModal
+
 if TYPE_CHECKING:
     from textual.app import ComposeResult
 
@@ -85,6 +87,7 @@ class VeevaSyncModal(ModalScreen[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "back", "Close"),
         Binding("a", "ask_apply", "Apply", show=False),
+        Binding("m", "open_mapping", "Mapping", show=False),
         Binding("r", "refresh_preview", "Refresh", show=False),
         Binding("u", "toggle_unchanged", "Show in sync", show=False),
         Binding("y", "confirm", "Yes", show=False),
@@ -106,6 +109,7 @@ class VeevaSyncModal(ModalScreen[None]):
         self._veeva: Any = None
         self._credentials: Any = None
         self._connector: Any = None
+        self._source: Any = None
         self._plan: Any = None
         self._errors: dict[int, str] = {}
         self._written: set[int] = set()
@@ -135,6 +139,7 @@ class VeevaSyncModal(ModalScreen[None]):
                     yield Button("Cancel (n)", id="veeva-no")
             with Horizontal(classes="veeva-buttons"):
                 yield Button("Apply (a)", id="veeva-apply", variant="primary", disabled=True)
+                yield Button("Mapping (m)", id="veeva-mapping", disabled=True)
                 yield Button("Refresh (r)", id="veeva-refresh")
                 yield Button("Show in sync (u)", id="veeva-unchanged")
                 yield Button("Close (Esc)", id="veeva-close")
@@ -172,7 +177,7 @@ class VeevaSyncModal(ModalScreen[None]):
 
     async def _preview(self) -> None:
         try:
-            source = await self._fetch_source()
+            source = self._source = await self._fetch_source()
             if self._connector is None:
                 self._connector = await asyncio.to_thread(
                     self._veeva.open_connector,
@@ -188,8 +193,12 @@ class VeevaSyncModal(ModalScreen[None]):
             self.query_one("#veeva-username", Input).focus()
             return
         except ImednetError as exc:
-            await self._reset_connection()
-            self._set_busy(False, f"Could not preview: {redact_cli_secrets(str(exc))}")
+            message = f"Could not preview: {redact_cli_secrets(str(exc))}"
+            if isinstance(exc, self._veeva.MappingError):
+                message += " Press m to fix the mapping."  # Uses the open connection.
+            else:
+                await self._reset_connection()
+            self._set_busy(False, message)
             return
         self._errors, self._written = {}, set()
         self._show_plan()
@@ -279,6 +288,20 @@ class VeevaSyncModal(ModalScreen[None]):
             self._set_visible("veeva-confirm", False)
             self.query_one(DataTable).focus()
 
+    # --- mapping ---------------------------------------------------------------------------
+
+    def action_open_mapping(self) -> None:
+        """Look at the Vault's setup and change what is matched to what."""
+        if self._busy or self._connector is None or self._source is None:
+            return
+        self._set_visible("veeva-confirm", False)
+        modal = VeevaMappingModal(self._connector, self._source, registry=self._registry)
+        self.app.push_screen(modal, self._after_mapping)
+
+    def _after_mapping(self, changed: bool | None) -> None:
+        if changed:
+            self.action_refresh_preview()
+
     # --- display ---------------------------------------------------------------------------
 
     def _pending(self) -> list[Any]:
@@ -367,6 +390,7 @@ class VeevaSyncModal(ModalScreen[None]):
         can_apply = not busy and self._plan is not None and bool(self._pending())
         self.query_one("#veeva-apply", Button).disabled = not can_apply
         self.query_one("#veeva-refresh", Button).disabled = busy
+        self.query_one("#veeva-mapping", Button).disabled = busy or self._connector is None
 
     def _set_visible(self, widget_id: str, visible: bool) -> None:
         self.query_one(f"#{widget_id}").set_class(visible, "visible")
@@ -379,6 +403,7 @@ class VeevaSyncModal(ModalScreen[None]):
         event.stop()
         actions = {
             "veeva-apply": self.action_ask_apply,
+            "veeva-mapping": self.action_open_mapping,
             "veeva-refresh": self.action_refresh_preview,
             "veeva-unchanged": self.action_toggle_unchanged,
             "veeva-close": self.action_back,
