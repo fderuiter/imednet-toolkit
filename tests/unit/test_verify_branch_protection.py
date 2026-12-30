@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 from scripts import verify_branch_protection as vbp
 
-LEGACY_SEVEN_CHECKS = [
+CANONICAL_SEVEN_CHECKS = [
     "Workspace Quality & Security",
     "Semantic PR Title",
     "Plan CI Execution",
@@ -21,6 +21,15 @@ LEGACY_SEVEN_CHECKS = [
     "Validate Package Consumption",
     "Build Documentation",
 ]
+
+CONSOLIDATED_TWO_CHECKS = [
+    "CI Gate",
+    "Semantic PR Title",
+]
+
+MISSING_SIX_FROM_CONSOLIDATED = tuple(
+    ctx for ctx in CANONICAL_SEVEN_CHECKS if ctx != "Semantic PR Title"
+)
 
 
 def _branch_rules_payload(
@@ -66,7 +75,7 @@ def test_load_default_branch_protection_contract() -> None:
     assert contract.branch == "main"
     assert contract.ruleset_id == 5921443
     assert contract.ruleset_name == "Protect main"
-    assert contract.contexts == ("CI Gate", "Semantic PR Title")
+    assert contract.contexts == tuple(CANONICAL_SEVEN_CHECKS)
 
 
 def test_load_contract_rejects_duplicate_or_malformed_entries(tmp_path: Path) -> None:
@@ -97,9 +106,9 @@ def test_load_contract_rejects_duplicate_or_malformed_entries(tmp_path: Path) ->
         vbp.load_branch_protection_contract(bad_cfg)
 
 
-def test_compare_passes_when_consolidated_checks_present() -> None:
+def test_compare_passes_when_canonical_checks_present() -> None:
     contract = vbp.load_branch_protection_contract()
-    payload = _branch_rules_payload(["CI Gate", "Semantic PR Title"])
+    payload = _branch_rules_payload(CANONICAL_SEVEN_CHECKS)
 
     report = vbp.compare_required_checks(contract, payload, ruleset_id=5921443, exact=True)
     assert report.ok is True
@@ -108,19 +117,19 @@ def test_compare_passes_when_consolidated_checks_present() -> None:
     assert report.errors == ()
 
 
-def test_compare_fails_when_ci_gate_is_missing_from_ruleset_5921443() -> None:
+def test_compare_fails_when_canonical_checks_are_missing_from_ruleset_5921443() -> None:
     contract = vbp.load_branch_protection_contract()
-    payload = _branch_rules_payload(LEGACY_SEVEN_CHECKS)
+    payload = _branch_rules_payload(CONSOLIDATED_TWO_CHECKS)
 
     report = vbp.compare_required_checks(contract, payload, ruleset_id=5921443)
     assert report.ok is False
-    assert report.missing == ("CI Gate",)
-    assert "Workspace Quality & Security" in report.extra
+    assert report.missing == MISSING_SIX_FROM_CONSOLIDATED
+    assert report.extra == ("CI Gate",)
 
 
 def test_compare_fails_when_semantic_pr_title_is_missing() -> None:
     contract = vbp.load_branch_protection_contract()
-    payload = _branch_rules_payload(["CI Gate"])
+    payload = _branch_rules_payload(list(MISSING_SIX_FROM_CONSOLIDATED))
 
     report = vbp.compare_required_checks(contract, payload, ruleset_id=5921443)
     assert report.ok is False
@@ -129,12 +138,12 @@ def test_compare_fails_when_semantic_pr_title_is_missing() -> None:
 
 def test_compare_cutover_transition_state_passes_non_exact_and_fails_exact() -> None:
     contract = vbp.load_branch_protection_contract()
-    payload = _branch_rules_payload(["CI Gate", *LEGACY_SEVEN_CHECKS])
+    payload = _branch_rules_payload(["CI Gate", *CANONICAL_SEVEN_CHECKS])
 
     non_exact = vbp.compare_required_checks(contract, payload, ruleset_id=5921443, exact=False)
     assert non_exact.ok is True
     assert non_exact.missing == ()
-    assert len(non_exact.extra) == 6
+    assert non_exact.extra == ("CI Gate",)
 
     exact = vbp.compare_required_checks(contract, payload, ruleset_id=5921443, exact=True)
     assert exact.ok is False
@@ -143,23 +152,23 @@ def test_compare_cutover_transition_state_passes_non_exact_and_fails_exact() -> 
 
 def test_compare_fails_when_expected_ruleset_id_not_active() -> None:
     contract = vbp.load_branch_protection_contract()
-    payload = _branch_rules_payload(["CI Gate", "Semantic PR Title"], ruleset_id=9999999)
+    payload = _branch_rules_payload(CANONICAL_SEVEN_CHECKS, ruleset_id=9999999)
 
     report = vbp.compare_required_checks(contract, payload, ruleset_id=5921443)
     assert report.ok is False
     assert any("Ruleset 5921443 was not found" in err for err in report.errors)
-    assert report.missing == ("CI Gate", "Semantic PR Title")
+    assert report.missing == tuple(CANONICAL_SEVEN_CHECKS)
 
 
 def test_compare_ruleset_object_requires_active_enforcement() -> None:
     contract = vbp.load_branch_protection_contract()
-    inactive = _ruleset_payload(["CI Gate", "Semantic PR Title"], enforcement="evaluate")
+    inactive = _ruleset_payload(CANONICAL_SEVEN_CHECKS, enforcement="evaluate")
 
     report = vbp.compare_required_checks(contract, inactive, ruleset_id=5921443)
     assert report.ok is False
     assert any("enforcement 'active'" in err for err in report.errors)
 
-    active = _ruleset_payload(["CI Gate", "Semantic PR Title"], enforcement="active")
+    active = _ruleset_payload(CANONICAL_SEVEN_CHECKS, enforcement="active")
     ok_report = vbp.compare_required_checks(contract, active, ruleset_id=5921443, exact=True)
     assert ok_report.ok is True
 
@@ -229,7 +238,7 @@ def test_cli_main_with_rules_json_snapshot(
 ) -> None:
     ok_snapshot = tmp_path / "ok.json"
     ok_snapshot.write_text(
-        json.dumps(_branch_rules_payload(["CI Gate", "Semantic PR Title"])),
+        json.dumps(_branch_rules_payload(CANONICAL_SEVEN_CHECKS)),
         encoding="utf-8",
     )
     assert vbp.main(["--rules-json", str(ok_snapshot), "--exact"]) == 0
@@ -237,15 +246,15 @@ def test_cli_main_with_rules_json_snapshot(
 
     drifted_snapshot = tmp_path / "drifted.json"
     drifted_snapshot.write_text(
-        json.dumps(_branch_rules_payload(LEGACY_SEVEN_CHECKS)),
+        json.dumps(_branch_rules_payload(CONSOLIDATED_TWO_CHECKS)),
         encoding="utf-8",
     )
     assert vbp.main(["--rules-json", str(drifted_snapshot)]) == 1
-    assert "Missing required checks:  CI Gate" in capsys.readouterr().err
+    assert "Missing required checks:  Workspace Quality & Security" in capsys.readouterr().err
 
     transition_snapshot = tmp_path / "transition.json"
     transition_snapshot.write_text(
-        json.dumps(_branch_rules_payload(["CI Gate", *LEGACY_SEVEN_CHECKS])),
+        json.dumps(_branch_rules_payload(["CI Gate", *CANONICAL_SEVEN_CHECKS])),
         encoding="utf-8",
     )
     assert vbp.main(["--rules-json", str(transition_snapshot)]) == 0
@@ -342,16 +351,15 @@ def _full_live_ruleset_payload(
 
 def test_reconciliation_plan_preserves_all_non_status_check_rules_and_metadata() -> None:
     contract = vbp.load_branch_protection_contract()
-    live = _full_live_ruleset_payload(LEGACY_SEVEN_CHECKS)
+    live = _full_live_ruleset_payload(CONSOLIDATED_TWO_CHECKS)
     original_snapshot = json.loads(json.dumps(live))
 
     plan = vbp.build_ruleset_reconciliation_plan(contract, live, mode="exact")
 
     assert live == original_snapshot
-    assert plan.additions == ("CI Gate",)
-    assert len(plan.removals) == 6
-    assert "Workspace Quality & Security" in plan.removals
-    assert plan.planned == ("CI Gate", "Semantic PR Title")
+    assert plan.additions == MISSING_SIX_FROM_CONSOLIDATED
+    assert plan.removals == ("CI Gate",)
+    assert plan.planned == tuple(CANONICAL_SEVEN_CHECKS)
     assert plan.has_changes is True
 
     put_payload = plan.payload
@@ -385,44 +393,44 @@ def test_reconciliation_plan_preserves_all_non_status_check_rules_and_metadata()
     assert status_params["strict_required_status_checks_policy"] is True
     assert status_params["do_not_enforce_on_create"] is False
     assert status_params["required_status_checks"] == [
-        {"context": "CI Gate", "integration_id": 15368},
-        {"context": "Semantic PR Title", "integration_id": 15368},
+        {"context": ctx, "integration_id": 15368} for ctx in CANONICAL_SEVEN_CHECKS
     ]
 
 
-def test_reconciliation_plan_additive_keeps_existing_and_adds_ci_gate() -> None:
+def test_reconciliation_plan_additive_keeps_existing_and_adds_missing_checks() -> None:
     contract = vbp.load_branch_protection_contract()
-    live = _full_live_ruleset_payload(LEGACY_SEVEN_CHECKS)
+    live = _full_live_ruleset_payload(CONSOLIDATED_TWO_CHECKS)
 
     plan = vbp.build_ruleset_reconciliation_plan(contract, live, mode="additive")
 
-    assert plan.additions == ("CI Gate",)
+    expected_planned = (*CONSOLIDATED_TWO_CHECKS, *MISSING_SIX_FROM_CONSOLIDATED)
+    assert plan.additions == MISSING_SIX_FROM_CONSOLIDATED
     assert plan.removals == ()
-    assert plan.planned == (*LEGACY_SEVEN_CHECKS, "CI Gate")
+    assert plan.planned == expected_planned
     status_rule = next(r for r in plan.payload["rules"] if r["type"] == "required_status_checks")
     assert status_rule["parameters"]["required_status_checks"] == [
-        {"context": ctx, "integration_id": 15368} for ctx in (*LEGACY_SEVEN_CHECKS, "CI Gate")
+        {"context": ctx, "integration_id": 15368} for ctx in expected_planned
     ]
 
 
 def test_reconciliation_plan_refuses_inactive_enforcement_missing_rule_or_wrong_id() -> None:
     contract = vbp.load_branch_protection_contract()
 
-    inactive = _full_live_ruleset_payload(LEGACY_SEVEN_CHECKS, enforcement="evaluate")
+    inactive = _full_live_ruleset_payload(CANONICAL_SEVEN_CHECKS, enforcement="evaluate")
     with pytest.raises(ValueError, match="expected enforcement 'active'"):
         vbp.build_ruleset_reconciliation_plan(contract, inactive, mode="exact")
 
     no_status_rule = _full_live_ruleset_payload(
-        LEGACY_SEVEN_CHECKS, include_status_checks_rule=False
+        CANONICAL_SEVEN_CHECKS, include_status_checks_rule=False
     )
     with pytest.raises(ValueError, match="does not contain a 'required_status_checks' rule"):
         vbp.build_ruleset_reconciliation_plan(contract, no_status_rule, mode="exact")
 
-    wrong_id = _full_live_ruleset_payload(LEGACY_SEVEN_CHECKS, ruleset_id=9999999)
+    wrong_id = _full_live_ruleset_payload(CANONICAL_SEVEN_CHECKS, ruleset_id=9999999)
     with pytest.raises(ValueError, match="expected ruleset id 5921443"):
         vbp.build_ruleset_reconciliation_plan(contract, wrong_id, mode="exact")
 
-    duplicate_rules = _full_live_ruleset_payload(LEGACY_SEVEN_CHECKS)
+    duplicate_rules = _full_live_ruleset_payload(CANONICAL_SEVEN_CHECKS)
     duplicate_rules["rules"].append(
         {
             "type": "required_status_checks",
@@ -464,7 +472,7 @@ def _make_fake_urlopen(
 
 
 def test_cli_dry_run_previews_diff_without_put(capsys: pytest.CaptureFixture[str]) -> None:
-    live = _full_live_ruleset_payload(LEGACY_SEVEN_CHECKS)
+    live = _full_live_ruleset_payload(CONSOLIDATED_TWO_CHECKS)
     requests: list[dict[str, Any]] = []
 
     with patch(
@@ -476,8 +484,8 @@ def test_cli_dry_run_previews_diff_without_put(capsys: pytest.CaptureFixture[str
     assert rc == 0
     out = capsys.readouterr().out
     assert "DRY-RUN, mode=exact" in out
-    assert "+ CI Gate" in out
-    assert "- Workspace Quality & Security" in out
+    assert "+ Workspace Quality & Security" in out
+    assert "- CI Gate" in out
     assert "Dry-run only: no changes were sent to GitHub." in out
     assert [r["method"] for r in requests] == ["GET"]
     assert requests[0]["url"] == (
@@ -490,7 +498,7 @@ def test_cli_cutover_additive_dry_run_and_apply_modes(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_token")  # pragma: allowlist secret
-    live = _full_live_ruleset_payload(LEGACY_SEVEN_CHECKS)
+    live = _full_live_ruleset_payload(CONSOLIDATED_TWO_CHECKS)
 
     # 1. Additive dry-run: no PUT sent, no removals planned
     dry_requests: list[dict[str, Any]] = []
@@ -501,11 +509,11 @@ def test_cli_cutover_additive_dry_run_and_apply_modes(
         assert vbp.main(["--cutover-additive", "--dry-run"]) == 0
     dry_out = capsys.readouterr().out
     assert "DRY-RUN, mode=additive" in dry_out
-    assert "+ CI Gate" in dry_out
-    assert "- Workspace Quality & Security" not in dry_out
+    assert "+ Workspace Quality & Security" in dry_out
+    assert "- CI Gate" not in dry_out
     assert [r["method"] for r in dry_requests] == ["GET"]
 
-    # 2. Additive apply: GET then PUT adding CI Gate alongside legacy checks
+    # 2. Additive apply: GET then PUT adding missing canonical checks alongside existing checks
     additive_requests: list[dict[str, Any]] = []
     with patch(
         "scripts.verify_branch_protection.urllib.request.urlopen",
@@ -520,11 +528,11 @@ def test_cli_cutover_additive_dry_run_and_apply_modes(
     assert isinstance(put_body, dict)
     status_rule = next(r for r in put_body["rules"] if r["type"] == "required_status_checks")
     assert [c["context"] for c in status_rule["parameters"]["required_status_checks"]] == [
-        *LEGACY_SEVEN_CHECKS,
-        "CI Gate",
+        *CONSOLIDATED_TWO_CHECKS,
+        *MISSING_SIX_FROM_CONSOLIDATED,
     ]
 
-    # 3. Exact apply: GET then PUT leaving only CI Gate and Semantic PR Title
+    # 3. Exact apply: GET then PUT leaving only the 7 canonical checks
     exact_requests: list[dict[str, Any]] = []
     with patch(
         "scripts.verify_branch_protection.urllib.request.urlopen",
@@ -538,8 +546,7 @@ def test_cli_cutover_additive_dry_run_and_apply_modes(
     assert isinstance(exact_body, dict)
     exact_status = next(r for r in exact_body["rules"] if r["type"] == "required_status_checks")
     assert exact_status["parameters"]["required_status_checks"] == [
-        {"context": "CI Gate", "integration_id": 15368},
-        {"context": "Semantic PR Title", "integration_id": 15368},
+        {"context": ctx, "integration_id": 15368} for ctx in CANONICAL_SEVEN_CHECKS
     ]
 
 
@@ -548,7 +555,7 @@ def test_cli_apply_skips_put_when_already_in_parity(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_token")  # pragma: allowlist secret
-    aligned = _full_live_ruleset_payload(["CI Gate", "Semantic PR Title"])
+    aligned = _full_live_ruleset_payload(CANONICAL_SEVEN_CHECKS)
     requests: list[dict[str, Any]] = []
 
     with patch(
@@ -569,7 +576,7 @@ def test_cli_reconciliation_refusal_guards(
 ) -> None:
     snapshot = tmp_path / "ruleset.json"
     snapshot.write_text(
-        json.dumps(_full_live_ruleset_payload(LEGACY_SEVEN_CHECKS)),
+        json.dumps(_full_live_ruleset_payload(CANONICAL_SEVEN_CHECKS)),
         encoding="utf-8",
     )
 
@@ -587,7 +594,7 @@ def test_cli_reconciliation_refusal_guards(
         mock_open.assert_not_called()
 
     # Refuses mutation when enforcement is not active
-    inactive = _full_live_ruleset_payload(LEGACY_SEVEN_CHECKS, enforcement="disabled")
+    inactive = _full_live_ruleset_payload(CANONICAL_SEVEN_CHECKS, enforcement="disabled")
     inactive_requests: list[dict[str, Any]] = []
     with patch(
         "scripts.verify_branch_protection.urllib.request.urlopen",
@@ -598,7 +605,9 @@ def test_cli_reconciliation_refusal_guards(
     assert [r["method"] for r in inactive_requests] == ["GET"]
 
     # Refuses mutation when required_status_checks rule is absent
-    missing_rule = _full_live_ruleset_payload(LEGACY_SEVEN_CHECKS, include_status_checks_rule=False)
+    missing_rule = _full_live_ruleset_payload(
+        CANONICAL_SEVEN_CHECKS, include_status_checks_rule=False
+    )
     missing_requests: list[dict[str, Any]] = []
     with patch(
         "scripts.verify_branch_protection.urllib.request.urlopen",
