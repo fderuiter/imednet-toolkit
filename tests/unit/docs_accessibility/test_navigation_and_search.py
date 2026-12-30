@@ -156,6 +156,12 @@ def test_navigation_keyboard_css_and_controller_contracts() -> None:
     assert ".content-icon-container .view-this-page a," in css_content
     assert ".content-icon-container .edit-this-page a {" in css_content
 
+    # 7. Theme toggle controls (button.theme-toggle) active mode aria-label & polite live region
+    assert "initThemeToggleAccessibility" in nav_js
+    assert "button.theme-toggle" in nav_js
+    assert "furo-theme-status" in nav_js
+    assert "data-theme-a11y-upgraded" in nav_js
+
 
 @pytest.mark.unit
 def test_search_page_heading_and_live_status_navigation_js() -> None:
@@ -529,3 +535,278 @@ def test_page_utility_landmark_navigation_js() -> None:
         {"attrs": {"role": "complementary"}, "setCount": 0},
     ]
     assert payload["empty"] == []
+
+
+@pytest.mark.unit
+def test_theme_toggle_accessibility_navigation_js() -> None:
+    """Verify navigation.js syncs button.theme-toggle aria-label and announces data-theme changes."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node binary not available for navigation.js vm verification")
+
+    js_probe = f"""
+    const fs = require("fs");
+    const vm = require("vm");
+    const source = fs.readFileSync({json.dumps(str(REPO_ROOT / "docs/_static/navigation.js"))}, "utf8");
+
+    function createNode(tagName, initialAttrs = {{}}) {{
+        const attrs = {{ ...initialAttrs }};
+        const children = [];
+        const node = {{
+            tagName: tagName.toUpperCase(),
+            id: attrs.id || "",
+            attrs,
+            children,
+            parentNode: null,
+            textContent: "",
+            hasAttribute: (k) => Object.prototype.hasOwnProperty.call(attrs, k),
+            getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+            setAttribute: (k, v) => {{
+                attrs[k] = String(v);
+                if (k === "id") {{
+                    node.id = String(v);
+                }}
+            }},
+            appendChild: (child) => {{
+                child.parentNode = node;
+                children.push(child);
+                return child;
+            }}
+        }};
+        return node;
+    }}
+
+    function runThemeScenario({{
+        buttonCount = 2,
+        initialTheme = null,
+        runTwice = false,
+        mutations = []
+    }}) {{
+        const bodyAttrs = initialTheme !== null ? {{ "data-theme": initialTheme }} : {{}};
+        const body = createNode("body", bodyAttrs);
+        const buttons = Array.from({{ length: buttonCount }}, () =>
+            createNode("button", {{ "aria-label": "Toggle Light / Dark / Auto color theme" }})
+        );
+
+        const observers = [];
+        class FakeMutationObserver {{
+            constructor(cb) {{
+                this.cb = cb;
+                this.observed = [];
+                observers.push(this);
+            }}
+            observe(target, opts) {{
+                this.observed.push({{ targetTag: target.tagName, opts }});
+            }}
+            trigger() {{
+                this.cb([]);
+            }}
+        }}
+
+        const doc = {{
+            readyState: "complete",
+            body,
+            getElementById: (id) => body.children.find((c) => c.id === id) || null,
+            querySelector: (sel) => {{
+                if (sel === "#furo-theme-status") {{
+                    return body.children.find((c) => c.id === "furo-theme-status") || null;
+                }}
+                return null;
+            }},
+            querySelectorAll: (sel) => (sel === "button.theme-toggle" ? buttons : []),
+            createElement: (tag) => createNode(tag),
+            addEventListener: () => {{}}
+        }};
+
+        const sandbox = {{
+            document: doc,
+            MutationObserver: FakeMutationObserver,
+            console
+        }};
+        sandbox.globalThis = sandbox;
+
+        vm.runInNewContext(source, sandbox);
+        if (runTwice) {{
+            vm.runInNewContext(source, sandbox);
+        }}
+
+        const initialLabels = buttons.map((b) => b.getAttribute("aria-label"));
+        const statusRegions = body.children.filter((c) => c.id === "furo-theme-status");
+        const statusRegion = statusRegions[0] || null;
+        const initialStatusText = statusRegion ? statusRegion.textContent : null;
+        const statusAttrs = statusRegion ? statusRegion.attrs : null;
+
+        const announcements = [];
+        for (const nextTheme of mutations) {{
+            if (nextTheme === null) {{
+                delete body.attrs["data-theme"];
+            }} else {{
+                body.setAttribute("data-theme", nextTheme);
+            }}
+            const beforeText = statusRegion ? statusRegion.textContent : null;
+            observers.forEach((obs) => obs.trigger());
+            const afterText = statusRegion ? statusRegion.textContent : null;
+            announcements.push({{
+                nextTheme,
+                labels: buttons.map((b) => b.getAttribute("aria-label")),
+                statusText: afterText,
+                changed: afterText !== beforeText
+            }});
+        }}
+
+        return {{
+            initialLabels,
+            initialStatusText,
+            statusRegionCount: statusRegions.length,
+            statusAttrs,
+            bodyAttrs: body.attrs,
+            observerCount: observers.length,
+            observedConfigs: observers.map((o) => o.observed),
+            announcements
+        }};
+    }}
+
+    const defaultCycle = runThemeScenario({{
+        buttonCount: 2,
+        initialTheme: null,
+        mutations: ["dark", "dark", "light", "auto", "invalid-mode"]
+    }});
+    const presetDark = runThemeScenario({{
+        buttonCount: 2,
+        initialTheme: "dark",
+        mutations: ["light"]
+    }});
+    const invalidInitial = runThemeScenario({{
+        buttonCount: 2,
+        initialTheme: "sepia"
+    }});
+    const idempotent = runThemeScenario({{
+        buttonCount: 2,
+        initialTheme: "auto",
+        runTwice: true,
+        mutations: ["dark"]
+    }});
+    const noToggle = runThemeScenario({{
+        buttonCount: 0,
+        initialTheme: "auto"
+    }});
+
+    console.log(JSON.stringify({{
+        defaultCycle,
+        presetDark,
+        invalidInitial,
+        idempotent,
+        noToggle
+    }}));
+    """
+
+    proc = subprocess.run([node_bin, "-e", js_probe], capture_output=True, text=True, check=True)
+    payload = json.loads(proc.stdout)
+
+    # 1. Default load syncs both buttons to Auto, leaves live region silent, and announces distinct mutations
+    cycle = payload["defaultCycle"]
+    assert cycle["initialLabels"] == [
+        "Toggle color theme (current: Auto)",
+        "Toggle color theme (current: Auto)",
+    ]
+    assert cycle["initialStatusText"] == ""
+    assert cycle["statusRegionCount"] == 1
+    assert cycle["statusAttrs"] == {
+        "id": "furo-theme-status",
+        "class": "visually-hidden",
+        "role": "status",
+        "aria-live": "polite",
+        "aria-atomic": "true",
+    }
+    assert cycle["bodyAttrs"]["data-theme-a11y-upgraded"] == "true"
+    assert cycle["observerCount"] == 1
+    assert cycle["observedConfigs"] == [
+        [{"targetTag": "BODY", "opts": {"attributes": True, "attributeFilter": ["data-theme"]}}]
+    ]
+    assert cycle["announcements"] == [
+        {
+            "nextTheme": "dark",
+            "labels": [
+                "Toggle color theme (current: Dark)",
+                "Toggle color theme (current: Dark)",
+            ],
+            "statusText": "Color theme set to Dark",
+            "changed": True,
+        },
+        {
+            "nextTheme": "dark",
+            "labels": [
+                "Toggle color theme (current: Dark)",
+                "Toggle color theme (current: Dark)",
+            ],
+            "statusText": "Color theme set to Dark",
+            "changed": False,
+        },
+        {
+            "nextTheme": "light",
+            "labels": [
+                "Toggle color theme (current: Light)",
+                "Toggle color theme (current: Light)",
+            ],
+            "statusText": "Color theme set to Light",
+            "changed": True,
+        },
+        {
+            "nextTheme": "auto",
+            "labels": [
+                "Toggle color theme (current: Auto)",
+                "Toggle color theme (current: Auto)",
+            ],
+            "statusText": "Color theme set to Auto",
+            "changed": True,
+        },
+        {
+            "nextTheme": "invalid-mode",
+            "labels": [
+                "Toggle color theme (current: Auto)",
+                "Toggle color theme (current: Auto)",
+            ],
+            "statusText": "Color theme set to Auto",
+            "changed": False,
+        },
+    ]
+
+    # 2. Pre-set data-theme="dark" reflects Dark on initial load without announcing
+    dark = payload["presetDark"]
+    assert dark["initialLabels"] == [
+        "Toggle color theme (current: Dark)",
+        "Toggle color theme (current: Dark)",
+    ]
+    assert dark["initialStatusText"] == ""
+    assert dark["announcements"] == [
+        {
+            "nextTheme": "light",
+            "labels": [
+                "Toggle color theme (current: Light)",
+                "Toggle color theme (current: Light)",
+            ],
+            "statusText": "Color theme set to Light",
+            "changed": True,
+        }
+    ]
+
+    # 3. Invalid initial data-theme normalizes to Auto
+    invalid = payload["invalidInitial"]
+    assert invalid["initialLabels"] == [
+        "Toggle color theme (current: Auto)",
+        "Toggle color theme (current: Auto)",
+    ]
+    assert invalid["initialStatusText"] == ""
+
+    # 4. Re-initialization is idempotent (single live region, single observer)
+    idem = payload["idempotent"]
+    assert idem["statusRegionCount"] == 1
+    assert idem["observerCount"] == 1
+    assert idem["announcements"][0]["statusText"] == "Color theme set to Dark"
+
+    # 5. Graceful no-op when no button.theme-toggle exists
+    none = payload["noToggle"]
+    assert none["initialLabels"] == []
+    assert none["statusRegionCount"] == 0
+    assert none["observerCount"] == 0
+    assert "data-theme-a11y-upgraded" not in none["bodyAttrs"]

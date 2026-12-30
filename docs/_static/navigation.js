@@ -15,12 +15,15 @@
  *      on p.search-summary without flooding AT from h2 or ul.search.
  *   5. Page utility controls (.content-icon-container) — named region landmark
  *      (role="region", aria-label="Page utilities") outside <article role="main">.
+ *   6. Theme toggle controls (button.theme-toggle) — active theme mode in aria-label
+ *      and polite status live region (#furo-theme-status) announcements on data-theme changes.
  */
 (function () {
     "use strict";
 
     const SIDEBAR_DRAWER_ID = "furo-sidebar-drawer";
     const TOC_DRAWER_ID = "furo-toc-drawer";
+    const THEME_STATUS_ID = "furo-theme-status";
     const FOCUSABLE_SELECTOR = [
         "a[href]",
         "button:not(:disabled)",
@@ -950,9 +953,153 @@
         });
     }
 
+    // -------------------------------------------------------------------------
+    // 6. Theme toggle controls (button.theme-toggle — WCAG 4.1.2, 4.1.3)
+    // -------------------------------------------------------------------------
+    function normalizeThemeMode(raw) {
+        if (typeof raw !== "string") {
+            return "auto";
+        }
+        const normalized = raw.trim().toLowerCase();
+        if (normalized === "light" || normalized === "dark" || normalized === "auto") {
+            return normalized;
+        }
+        return "auto";
+    }
+
+    function getActiveThemeMode() {
+        const body = document.body;
+        if (!body) {
+            return "auto";
+        }
+        let raw = null;
+        if (typeof body.getAttribute === "function") {
+            raw = body.getAttribute("data-theme");
+        }
+        if ((raw === null || raw === undefined || raw === "") && body.dataset) {
+            raw = body.dataset.theme;
+        }
+        return normalizeThemeMode(raw);
+    }
+
+    function formatThemeModeLabel(mode) {
+        if (mode === "light") {
+            return "Light";
+        }
+        if (mode === "dark") {
+            return "Dark";
+        }
+        return "Auto";
+    }
+
+    function syncThemeToggleLabels(mode) {
+        if (typeof document.querySelectorAll !== "function") {
+            return;
+        }
+        const label = "Toggle color theme (current: " + formatThemeModeLabel(mode) + ")";
+        const buttons = document.querySelectorAll("button.theme-toggle");
+        Array.from(buttons || []).forEach(function (button) {
+            if (!button || typeof button.setAttribute !== "function") {
+                return;
+            }
+            const currentLabel =
+                typeof button.getAttribute === "function"
+                    ? button.getAttribute("aria-label")
+                    : null;
+            if (currentLabel !== label) {
+                button.setAttribute("aria-label", label);
+            }
+        });
+    }
+
+    function ensureThemeStatusRegion() {
+        let region =
+            typeof document.getElementById === "function"
+                ? document.getElementById(THEME_STATUS_ID)
+                : typeof document.querySelector === "function"
+                  ? document.querySelector("#" + THEME_STATUS_ID)
+                  : null;
+        if (region) {
+            return region;
+        }
+        if (
+            !document.body ||
+            typeof document.body.appendChild !== "function" ||
+            typeof document.createElement !== "function"
+        ) {
+            return null;
+        }
+        region = document.createElement("div");
+        region.id = THEME_STATUS_ID;
+        if (typeof region.setAttribute === "function") {
+            region.setAttribute("id", THEME_STATUS_ID);
+            region.setAttribute("class", "visually-hidden");
+            region.setAttribute("role", "status");
+            region.setAttribute("aria-live", "polite");
+            region.setAttribute("aria-atomic", "true");
+        }
+        region.textContent = "";
+        document.body.appendChild(region);
+        return region;
+    }
+
+    function announceThemeMode(mode) {
+        const region = ensureThemeStatusRegion();
+        if (!region) {
+            return;
+        }
+        region.textContent = "Color theme set to " + formatThemeModeLabel(mode);
+    }
+
+    function initThemeToggleAccessibility() {
+        if (typeof document.querySelectorAll !== "function") {
+            return;
+        }
+        const buttons = Array.from(document.querySelectorAll("button.theme-toggle") || []);
+        if (buttons.length === 0) {
+            return;
+        }
+
+        const initialMode = getActiveThemeMode();
+        syncThemeToggleLabels(initialMode);
+        ensureThemeStatusRegion();
+
+        const body = document.body;
+        if (!body) {
+            return;
+        }
+        if (
+            typeof body.getAttribute === "function" &&
+            body.getAttribute("data-theme-a11y-upgraded") === "true"
+        ) {
+            return;
+        }
+        if (typeof body.setAttribute === "function") {
+            body.setAttribute("data-theme-a11y-upgraded", "true");
+        }
+
+        let lastMode = initialMode;
+        if (typeof MutationObserver !== "undefined") {
+            const observer = new MutationObserver(function () {
+                const nextMode = getActiveThemeMode();
+                if (nextMode === lastMode) {
+                    return;
+                }
+                lastMode = nextMode;
+                syncThemeToggleLabels(nextMode);
+                announceThemeMode(nextMode);
+            });
+            observer.observe(body, {
+                attributes: true,
+                attributeFilter: ["data-theme"]
+            });
+        }
+    }
+
     function initNavigation() {
         initMainContentFocus();
         initPageUtilityLandmark();
+        initThemeToggleAccessibility();
         initSearchPageAccessibility();
         initToctreeSwitches();
         initResponsiveDrawers();
