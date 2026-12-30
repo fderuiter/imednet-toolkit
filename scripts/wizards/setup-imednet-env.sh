@@ -467,10 +467,82 @@ _store_credentials_dotenv() {
   fi
 }
 
+_detect_active_profile() {
+  local status_out line active=""
+  if status_out=$(_run_imednet auth status 2>/dev/null); then
+    while IFS= read -r line; do
+      if [[ "$line" == "Active profile:"* ]]; then
+        active="${line#Active profile:}"
+        active="${active#"${active%%[![:space:]]*}"}"
+        active="${active%"${active##*[![:space:]]}"}"
+        break
+      fi
+    done <<< "$status_out"
+  fi
+  printf '%s' "$active"
+}
+
+_upsert_named_profile() {
+  local profile_name="$1" auth_mode_cli="$2" env_file_opt="${3:-}"
+  local profile_args=(
+    profile add "$profile_name"
+    --base-url "$IMEDNET_BASE_URL"
+    --auth-mode "$auth_mode_cli"
+    --use
+  )
+  if [[ -n "${IMEDNET_STUDY_KEY:-}" ]]; then
+    profile_args+=(--study-key "$IMEDNET_STUDY_KEY")
+  fi
+  if [[ -n "$env_file_opt" ]]; then
+    profile_args+=(--env-file "$env_file_opt")
+  fi
+  _run_imednet "${profile_args[@]}"
+}
+
+_write_live_study_key_env() {
+  if [[ -n "${IMEDNET_STUDY_KEY:-}" ]]; then
+    write_env IMEDNET_STUDY_KEY "$IMEDNET_STUDY_KEY"
+  else
+    say "No static study key set; SDK and scripts will discover study keys dynamically."
+  fi
+}
+
 _configure_live_credentials() {
   local auth_mode_cli="$1"
+  local use_named_profile="false"
+  local profile_name=""
+  local created_profile="false"
+  local existing_active_profile=""
+  local login_args=()
+  local login_hint=""
+
   _prompt_base_url
   write_env IMEDNET_SIMULATION_MODE "false"
+
+  say "Configure a default study key for local queries, CLI operations, and opt-in live tests."
+  step "In the EDC portal, look at the Study list for your trial identifier."
+  ask IMEDNET_STUDY_KEY "Enter default IMEDNET_STUDY_KEY (or press Enter to discover dynamically):"
+
+  if confirm "Save these settings as a named profile with 'imednet profile add'?"; then
+    ask IMEDNET_PROFILE_NAME "Enter profile name [press Enter for default]:"
+    profile_name="${IMEDNET_PROFILE_NAME:-default}"
+    use_named_profile="true"
+  else
+    existing_active_profile=$(_detect_active_profile)
+    if [[ -n "$existing_active_profile" ]]; then
+      warn "Active profile '$existing_active_profile' is currently selected."
+      note "Without clearing it, 'imednet auth login' and SDK configuration will target profile '$existing_active_profile' instead of the default unscoped slot or $ENV_FILE."
+      if confirm "Clear active profile '$existing_active_profile' with 'imednet profile clear' first?"; then
+        if _run_imednet profile clear; then
+          unset IMEDNET_PROFILE
+          say "✓ Cleared active profile '$existing_active_profile'."
+        else
+          warn "Could not clear active profile '$existing_active_profile' via 'imednet profile clear'."
+        fi
+      fi
+    fi
+  fi
+
   say "Choose where to store your credentials:"
   say "  1) Persistent CredentialStore via 'imednet auth login' (OS keyring or encrypted vault, default)"
   say "  2) Plaintext $ENV_FILE file (0600 permissions, fallback)"
@@ -480,22 +552,72 @@ _configure_live_credentials() {
   case "$IMEDNET_CREDENTIAL_STORAGE" in
     2|[Ee][Nn][Vv]|[Dd][Oo][Tt][Ee][Nn][Vv])
       _store_credentials_dotenv "$auth_mode_cli"
+      _write_live_study_key_env
+      if [[ "$use_named_profile" == "true" ]]; then
+        if _upsert_named_profile "$profile_name" "$auth_mode_cli" "$ENV_FILE"; then
+          unset IMEDNET_PROFILE
+          created_profile="true"
+          say "✓ Saved and activated profile '$profile_name' using $ENV_FILE."
+        else
+          warn "Could not create profile '$profile_name' via 'imednet profile add'."
+          SKIPPED+=("Named profile '$profile_name' (run 'uv run imednet profile add $profile_name --base-url $IMEDNET_BASE_URL --auth-mode $auth_mode_cli --env-file $ENV_FILE --use')")
+        fi
+      fi
       ;;
     *)
-      say "Launching 'imednet auth login --auth-mode $auth_mode_cli'..."
-      if _run_imednet auth login --auth-mode "$auth_mode_cli"; then
+      if [[ "$use_named_profile" == "true" ]]; then
+        if _upsert_named_profile "$profile_name" "$auth_mode_cli" ""; then
+          unset IMEDNET_PROFILE
+          created_profile="true"
+          say "✓ Saved and activated profile '$profile_name'."
+        else
+          warn "Could not create profile '$profile_name' via 'imednet profile add'."
+          SKIPPED+=("Named profile '$profile_name' (run 'uv run imednet profile add $profile_name --base-url $IMEDNET_BASE_URL --auth-mode $auth_mode_cli --use')")
+        fi
+        login_args=(auth login --profile "$profile_name" --auth-mode "$auth_mode_cli")
+        login_hint="uv run imednet auth login --profile $profile_name --auth-mode $auth_mode_cli"
+        say "Launching 'imednet auth login --profile $profile_name --auth-mode $auth_mode_cli'..."
+      else
+        login_args=(auth login --auth-mode "$auth_mode_cli")
+        login_hint="uv run imednet auth login --auth-mode $auth_mode_cli"
+        say "Launching 'imednet auth login --auth-mode $auth_mode_cli'..."
+      fi
+
+      if _run_imednet "${login_args[@]}"; then
         USED_DOTENV_FALLBACK="false"
         delete_env IMEDNET_API_KEY
         delete_env IMEDNET_SECURITY_KEY
         delete_env IMEDNET_OIDC_TOKEN
-        say "✓ Credentials stored via 'imednet auth login'."
+        if [[ "$created_profile" == "true" ]]; then
+          delete_env IMEDNET_BASE_URL
+          delete_env IMEDNET_STUDY_KEY
+          say "✓ Credentials stored for profile '$profile_name' via 'imednet auth login'."
+        else
+          write_env IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
+          _write_live_study_key_env
+          say "✓ Credentials stored via 'imednet auth login'."
+        fi
       else
         warn "Could not store credentials via 'imednet auth login' (CLI unavailable, unsynced .venv, or missing keyring/crypto extras)."
         if confirm "Fall back to storing credentials in $ENV_FILE (0600 permissions)?"; then
           _store_credentials_dotenv "$auth_mode_cli"
+          _write_live_study_key_env
+          if [[ "$use_named_profile" == "true" && "$created_profile" == "true" ]]; then
+            if _upsert_named_profile "$profile_name" "$auth_mode_cli" "$ENV_FILE"; then
+              say "✓ Updated profile '$profile_name' to load credentials from $ENV_FILE."
+            else
+              warn "Could not attach $ENV_FILE to profile '$profile_name'; clearing active profile so $ENV_FILE fallback works."
+              _run_imednet profile clear >/dev/null 2>&1 || true
+              created_profile="false"
+            fi
+          fi
         else
-          SKIPPED+=("Credentials (run 'uv run imednet auth login --auth-mode $auth_mode_cli' once ready)")
-          warn "Skipping credential storage. Run 'uv run imednet auth login --auth-mode $auth_mode_cli' when ready."
+          SKIPPED+=("Credentials (run '$login_hint' once ready)")
+          warn "Skipping credential storage. Run '$login_hint' when ready."
+          if [[ "$created_profile" != "true" ]]; then
+            write_env IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
+            _write_live_study_key_env
+          fi
         fi
       fi
       ;;
@@ -528,41 +650,6 @@ if [[ "$SIMULATION_MODE" == "true" ]]; then
     IMEDNET_STUDY_KEY="DEMO-STUDY"
   fi
   write_env IMEDNET_STUDY_KEY "$IMEDNET_STUDY_KEY"
-else
-  say "Configure a default study key for local queries, CLI operations, and opt-in live tests."
-  step "In the EDC portal, look at the Study list for your trial identifier."
-  ask IMEDNET_STUDY_KEY "Enter default IMEDNET_STUDY_KEY (or press Enter to discover dynamically):"
-
-  CREATED_PROFILE="false"
-  if confirm "Save these settings as a named profile with 'imednet profile add'?"; then
-    ask IMEDNET_PROFILE_NAME "Enter profile name [press Enter for default]:"
-    PROFILE_NAME="${IMEDNET_PROFILE_NAME:-default}"
-    PROFILE_ARGS=(profile add "$PROFILE_NAME" --base-url "$IMEDNET_BASE_URL" --use)
-    if [[ -n "$IMEDNET_STUDY_KEY" ]]; then
-      PROFILE_ARGS+=(--study-key "$IMEDNET_STUDY_KEY")
-    fi
-    if _run_imednet "${PROFILE_ARGS[@]}"; then
-      CREATED_PROFILE="true"
-      say "✓ Saved and activated profile '$PROFILE_NAME'."
-    else
-      warn "Could not create profile '$PROFILE_NAME' via 'imednet profile add'."
-      SKIPPED+=("Named profile '$PROFILE_NAME' (run 'uv run imednet profile add $PROFILE_NAME --base-url $IMEDNET_BASE_URL --use')")
-    fi
-  fi
-
-  if [[ "$CREATED_PROFILE" == "true" && "$USED_DOTENV_FALLBACK" == "false" ]]; then
-    delete_env IMEDNET_BASE_URL
-    delete_env IMEDNET_STUDY_KEY
-  else
-    if [[ "$USED_DOTENV_FALLBACK" != "true" ]]; then
-      write_env IMEDNET_BASE_URL "$IMEDNET_BASE_URL"
-    fi
-    if [[ -n "$IMEDNET_STUDY_KEY" ]]; then
-      write_env IMEDNET_STUDY_KEY "$IMEDNET_STUDY_KEY"
-    else
-      say "No static study key set; SDK and scripts will discover study keys dynamically."
-    fi
-  fi
 fi
 
 say "Configure runtime safety guardrails:"
