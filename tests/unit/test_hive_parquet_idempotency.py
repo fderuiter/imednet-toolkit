@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 from pathlib import Path
@@ -15,7 +16,7 @@ import pytest
 import respx
 
 import imednet.integrations.parquet as parquet_mod
-from imednet.integrations.parquet import export_to_hive_parquet
+from imednet.integrations.parquet import async_export_to_hive_parquet, export_to_hive_parquet
 from imednet.integrations.parquet_engine import PyArrowDatasetPartitionedStorageEngine
 from imednet.integrations.sink_base import SinkConfig
 from imednet.models.forms import Form
@@ -457,3 +458,585 @@ def test_hive_parquet_iter_parsed_rows_and_fetch_records_fallbacks(
     )
     assert len(list(b4_part.rglob("*.parquet"))) == 2
     assert len(_read_manifest_entries(b4_manifest)) == 3
+
+
+def _read_all_partition_rows(partition_dir: Path) -> pd.DataFrame:
+    """Read and concatenate all Parquet files under a Hive partition directory."""
+    files = sorted(partition_dir.rglob("*.parquet"))
+    assert files, f"Expected Parquet files in {partition_dir}"
+    return pd.concat([pd.read_parquet(pf, engine="pyarrow") for pf in files], ignore_index=True)
+
+
+def _make_sync_or_async_sdk(
+    *,
+    mode: str,
+    forms: list[Form],
+    variables: list[Variable],
+    records_fn: Any,
+) -> Any:
+    """Build a minimal sync or async SDK mock for Hive Parquet streaming tests."""
+    sdk = MagicMock(sinks=None)
+    sdk.forms.list.return_value = forms
+    sdk.get_forms.return_value = forms
+    sdk.variables.list.return_value = variables
+    sdk.get_variables.return_value = variables
+    sdk.get_intervals.return_value = []
+    sdk.records.list.side_effect = lambda **_kw: iter(records_fn())
+    if mode == "async":
+
+        async def _async_forms(*_a: Any, **_kw: Any) -> list[Form]:
+            return list(forms)
+
+        async def _async_vars(*_a: Any, **_kw: Any) -> list[Variable]:
+            return list(variables)
+
+        async def _async_records(*_a: Any, **_kw: Any) -> list[Record]:
+            return list(records_fn())
+
+        async def _async_empty(*_a: Any, **_kw: Any) -> list[Any]:
+            return []
+
+        sdk.forms.async_list = _async_forms
+        sdk.variables.async_list = _async_vars
+        sdk.records.async_list = _async_records
+        sdk.async_get_forms = _async_forms
+        sdk.async_get_variables = _async_vars
+        sdk.async_get_intervals = _async_empty
+        sdk.studies.async_list = _async_empty
+        sdk.async_get_studies = _async_empty
+    return sdk
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_hive_parquet_incremental_dm_stale_row_repro_sync_and_async(
+    tmp_path: Path, mode: str
+) -> None:
+    """Verify incremental DM reconciliation removes both updated RECORD_ID and coalesced STUDY1-S2 rows in one pass."""
+    pytest.importorskip("pyarrow")
+    study_key = "STUDY1"
+    forms = [Form(form_id=10, form_key="DM", form_name="Demographics", form_type="Enrollment")]
+    variables = [
+        Variable(
+            variable_id=1, variable_name="AGE", variable_type="integer", form_id=10, form_key="DM"
+        ),
+    ]
+    current_records: list[Record] = [
+        Record(
+            record_id=101,
+            study_key=study_key,
+            subject_key="STUDY1-S1",
+            form_id=10,
+            form_key="DM",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 1, 10, 0, tzinfo=dt.UTC),
+            record_data={"AGE": 30},
+        ),
+        Record(
+            record_id=102,
+            study_key=study_key,
+            subject_key="STUDY1-S2",
+            form_id=10,
+            form_key="DM",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 1, 10, 1, tzinfo=dt.UTC),
+            record_data={"AGE": 40},
+        ),
+        Record(
+            record_id=103,
+            study_key=study_key,
+            subject_key="STUDY1-S3",
+            form_id=10,
+            form_key="DM",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 1, 10, 2, tzinfo=dt.UTC),
+            record_data={"AGE": 50},
+        ),
+    ]
+    sdk = _make_sync_or_async_sdk(
+        mode=mode, forms=forms, variables=variables, records_fn=lambda: current_records
+    )
+    base_dir = tmp_path / f"dm_{mode}"
+    ledger_path = tmp_path / f"dm_{mode}_ledger.json"
+
+    def _run_export(incremental: bool) -> None:
+        kwargs: dict[str, Any] = {
+            "as_sdtm": True,
+            "idempotent": True,
+            "incremental": incremental,
+            "preserve_record_id": True,
+            "mask_phi": False,
+            "ledger_path": str(ledger_path),
+        }
+        if mode == "async":
+            asyncio.run(async_export_to_hive_parquet(sdk, study_key, str(base_dir), **kwargs))
+        else:
+            export_to_hive_parquet(sdk, study_key, str(base_dir), **kwargs)
+
+    # Run 1: initial incremental export writes S1, S2, S3 into one pre-existing DM Parquet file.
+    _run_export(incremental=True)
+    dm_part = base_dir / f"study_key={study_key}" / "form_key=DM"
+    assert len(list(dm_part.rglob("*.parquet"))) == 1
+
+    # Run 2: update S1 (RECORD_ID=101 -> triggers record ID pruning) and add a new DM record 202
+    # for S2 (coalesces STUDY1-S2 without putting 102 in updated_ids).
+    current_records[:] = [
+        Record(
+            record_id=101,
+            study_key=study_key,
+            subject_key="STUDY1-S1",
+            form_id=10,
+            form_key="DM",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 2, 10, 0, tzinfo=dt.UTC),
+            record_data={"AGE": 31},
+        ),
+        Record(
+            record_id=202,
+            study_key=study_key,
+            subject_key="STUDY1-S2",
+            form_id=10,
+            form_key="DM",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 2, 10, 5, tzinfo=dt.UTC),
+            record_data={"AGE": 45},
+        ),
+    ]
+    _run_export(incremental=True)
+
+    dm_df = _read_all_partition_rows(dm_part)
+    assert len(dm_df) == 3
+    s2_rows = dm_df[dm_df["USUBJID"] == "STUDY1-S2"]
+    assert len(s2_rows) == 1
+    assert int(s2_rows.iloc[0]["AGE"]) == 45
+    assert int(dm_df[dm_df["USUBJID"] == "STUDY1-S1"].iloc[0]["AGE"]) == 31
+    assert int(dm_df[dm_df["USUBJID"] == "STUDY1-S3"].iloc[0]["AGE"]) == 50
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_hive_parquet_incremental_ae_reassigned_key_stale_row_repro_sync_and_async(
+    tmp_path: Path, mode: str
+) -> None:
+    """Verify incremental AE reconciliation prunes updated RECORD_ID and reassigned AESEQ=1 from the same file."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    study_key = "STUDY1"
+    forms = [Form(form_id=20, form_key="AE", form_name="Adverse Events", form_type="Standard")]
+    variables = [
+        Variable(
+            variable_id=1, variable_name="AETERM", variable_type="text", form_id=20, form_key="AE"
+        ),
+    ]
+    current_records: list[Record] = [
+        Record(
+            record_id=301,
+            study_key=study_key,
+            subject_key="STUDY1-S1",
+            form_id=20,
+            form_key="AE",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 1, 10, 0, tzinfo=dt.UTC),
+            record_data={"AETERM": "Headache"},
+        ),
+        Record(
+            record_id=302,
+            study_key=study_key,
+            subject_key="STUDY1-S1",
+            form_id=20,
+            form_key="AE",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 1, 10, 1, tzinfo=dt.UTC),
+            record_data={"AETERM": "Nausea"},
+        ),
+        Record(
+            record_id=303,
+            study_key=study_key,
+            subject_key="STUDY1-S2",
+            form_id=20,
+            form_key="AE",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 1, 10, 2, tzinfo=dt.UTC),
+            record_data={"AETERM": "Fatigue"},
+        ),
+    ]
+    sdk = _make_sync_or_async_sdk(
+        mode=mode, forms=forms, variables=variables, records_fn=lambda: current_records
+    )
+    base_dir = tmp_path / f"ae_{mode}"
+    ledger_path = tmp_path / f"ae_{mode}_ledger.json"
+
+    def _run_export() -> None:
+        kwargs: dict[str, Any] = {
+            "as_sdtm": True,
+            "idempotent": True,
+            "incremental": True,
+            "preserve_record_id": True,
+            "mask_phi": False,
+            "ledger_path": str(ledger_path),
+        }
+        if mode == "async":
+            asyncio.run(async_export_to_hive_parquet(sdk, study_key, str(base_dir), **kwargs))
+        else:
+            export_to_hive_parquet(sdk, study_key, str(base_dir), **kwargs)
+
+    # Run 1: seed AE partition and lineage (301 -> STUDY1-S1 AESEQ=1, 302 -> STUDY1-S1 AESEQ=2, 303 -> STUDY1-S2 AESEQ=1).
+    _run_export()
+    ae_part = base_dir / f"study_key={study_key}" / "form_key=AE"
+    run1_files = sorted(ae_part.rglob("*.parquet"))
+    assert len(run1_files) == 1
+
+    # Give the pre-existing STUDY1-S1 AESEQ=1 row a non-matching RECORD_ID (999) so record-ID
+    # pruning alone cannot remove it; only reassigned_non_dm SDTM key pruning removes it.
+    seeded_df = pd.read_parquet(run1_files[0], engine="pyarrow")
+    seeded_df.loc[
+        (seeded_df["USUBJID"] == "STUDY1-S1") & (seeded_df["AESEQ"] == 1),
+        "RECORD_ID",
+    ] = 999
+    pq.write_table(pa.Table.from_pandas(seeded_df, preserve_index=False), run1_files[0])
+
+    # Run 2: update 302 (triggers record-ID rewrite on the file) and reassign 301 from S1 to S2
+    # (emits ("STUDY1", "AE", "STUDY1-S1", "AESEQ", 1) in reassigned_non_dm).
+    current_records[:] = [
+        Record(
+            record_id=302,
+            study_key=study_key,
+            subject_key="STUDY1-S1",
+            form_id=20,
+            form_key="AE",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 2, 10, 0, tzinfo=dt.UTC),
+            record_data={"AETERM": "Nausea updated"},
+        ),
+        Record(
+            record_id=301,
+            study_key=study_key,
+            subject_key="STUDY1-S2",
+            form_id=20,
+            form_key="AE",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 2, 10, 5, tzinfo=dt.UTC),
+            record_data={"AETERM": "Headache reassigned"},
+        ),
+    ]
+    _run_export()
+
+    ae_df = _read_all_partition_rows(ae_part)
+    stale_s1_seq1 = ae_df[(ae_df["USUBJID"] == "STUDY1-S1") & (ae_df["AESEQ"] == 1)]
+    assert stale_s1_seq1.empty
+    assert len(ae_df) == 3
+    s1_seq2 = ae_df[(ae_df["USUBJID"] == "STUDY1-S1") & (ae_df["AESEQ"] == 2)]
+    assert len(s1_seq2) == 1
+    assert s1_seq2.iloc[0]["AETERM"] == "Nausea updated"
+    s2_rows = ae_df[ae_df["USUBJID"] == "STUDY1-S2"].sort_values("AESEQ")
+    assert s2_rows["AETERM"].tolist() == ["Fatigue", "Headache reassigned"]
+
+
+def test_hive_parquet_single_pass_pruning_read_count_and_schema_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify multi-file pruning reads each eligible file at most once and skips ineligible files and empty rule sets."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    base_dir = tmp_path / "hive_reads"
+    part_dir = base_dir / "study_key=STUDY1" / "form_key=AE"
+    part_dir.mkdir(parents=True)
+
+    candidate_files: list[Path] = []
+    for idx in range(3):
+        pf = part_dir / f"cand_{idx}.parquet"
+        df = pd.DataFrame(
+            [
+                {
+                    "STUDYID": "STUDY1",
+                    "DOMAIN": "AE",
+                    "USUBJID": f"STUDY1-S{idx + 1}",
+                    "AESEQ": 1,
+                    "AETERM": f"Keep {idx}",
+                    "RECORD_ID": 100 + idx,
+                },
+                {
+                    "STUDYID": "STUDY1",
+                    "DOMAIN": "AE",
+                    "USUBJID": f"STUDY1-S{idx + 1}",
+                    "AESEQ": 2,
+                    "AETERM": f"Drop {idx}",
+                    "RECORD_ID": 200 + idx,
+                },
+            ]
+        )
+        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), pf)
+        candidate_files.append(pf)
+
+    ineligible_files: list[Path] = []
+    for idx in range(2):
+        pf = part_dir / f"ineligible_{idx}.parquet"
+        df = pd.DataFrame([{"UNRELATED_COL": f"val_{idx}", "SCORE": idx}])
+        pq.write_table(pa.Table.from_pandas(df, preserve_index=False), pf)
+        ineligible_files.append(pf)
+
+    read_paths: list[Path] = []
+    orig_read_parquet = pd.read_parquet
+
+    def _spy_read_parquet(path: Any, *args: Any, **kwargs: Any) -> pd.DataFrame:
+        read_paths.append(Path(path))
+        return orig_read_parquet(path, *args, **kwargs)
+
+    schema_paths: list[Path] = []
+    orig_read_schema = pq.read_schema
+
+    def _spy_read_schema(path: Any, *args: Any, **kwargs: Any) -> Any:
+        schema_paths.append(Path(path))
+        return orig_read_schema(path, *args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_parquet", _spy_read_parquet)
+    monkeypatch.setattr(pq, "read_schema", _spy_read_schema)
+
+    engine = PyArrowDatasetPartitionedStorageEngine()
+    all_files = candidate_files + ineligible_files
+
+    # Empty pruning sets must skip the partition with 0 schema reads and 0 data reads.
+    rewritten_empty = parquet_mod._prune_hive_partition_files(
+        all_files,
+        excluded_record_ids=set(),
+        always_sdtm_keys=set(),
+        legacy_sdtm_keys=set(),
+        pyarrow_module=pa,
+        storage_engine=engine,
+        base_dir=str(base_dir),
+        study_key="STUDY1",
+        form_key="AE",
+        as_sdtm=True,
+    )
+    assert rewritten_empty == set()
+    assert read_paths == []
+    assert schema_paths == []
+
+    # Active pruning sets across all categories must read each candidate at most once and skip ineligible files.
+    rewritten = parquet_mod._prune_hive_partition_files(
+        all_files,
+        excluded_record_ids={"200"},
+        always_sdtm_keys={
+            ("STUDY1", "DM", "STUDY1-S9", None, None),
+            ("STUDY1", "AE", "STUDY1-S2", "AESEQ", 2),
+        },
+        legacy_sdtm_keys={("STUDY1", "AE", "STUDY1-S3", "AESEQ", 2)},
+        pyarrow_module=pa,
+        storage_engine=engine,
+        base_dir=str(base_dir),
+        study_key="STUDY1",
+        form_key="AE",
+        as_sdtm=True,
+    )
+    assert len(read_paths) == len(candidate_files)
+    assert set(read_paths) == set(candidate_files)
+    assert all(pf not in read_paths for pf in ineligible_files)
+    # Candidate 0 pruned by record ID 200; Candidate 1 pruned by always_sdtm_keys; Candidate 2 untouched.
+    assert len(rewritten) == 2
+    assert not candidate_files[0].exists()
+    assert not candidate_files[1].exists()
+    assert candidate_files[2].exists()
+    assert all(pf.exists() for pf in ineligible_files)
+
+
+def test_hive_parquet_legacy_sdtm_pruning_skips_modern_files_with_record_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify legacy_non_dm prunes legacy files without RECORD_ID while skipping modern files with RECORD_ID."""
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+
+    base_dir = tmp_path / "hive_legacy"
+    part_dir = base_dir / "study_key=STUDY1" / "form_key=AE"
+    part_dir.mkdir(parents=True)
+
+    legacy_file = part_dir / "legacy_no_rid.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(
+            pd.DataFrame(
+                [
+                    {
+                        "STUDYID": "STUDY1",
+                        "DOMAIN": "AE",
+                        "USUBJID": "STUDY1-S1",
+                        "AESEQ": 1,
+                        "AETERM": "Legacy Drop",
+                    },
+                    {
+                        "STUDYID": "STUDY1",
+                        "DOMAIN": "AE",
+                        "USUBJID": "STUDY1-S1",
+                        "AESEQ": 2,
+                        "AETERM": "Legacy Keep",
+                    },
+                ]
+            ),
+            preserve_index=False,
+        ),
+        legacy_file,
+    )
+
+    modern_file = part_dir / "modern_with_rid.parquet"
+    pq.write_table(
+        pa.Table.from_pandas(
+            pd.DataFrame(
+                [
+                    {
+                        "STUDYID": "STUDY1",
+                        "DOMAIN": "AE",
+                        "USUBJID": "STUDY1-S1",
+                        "AESEQ": 1,
+                        "AETERM": "Modern Keep",
+                        "RECORD_ID": 501,
+                    },
+                ]
+            ),
+            preserve_index=False,
+        ),
+        modern_file,
+    )
+
+    read_paths: list[Path] = []
+    orig_read_parquet = pd.read_parquet
+
+    def _spy_read_parquet(path: Any, *args: Any, **kwargs: Any) -> pd.DataFrame:
+        read_paths.append(Path(path))
+        return orig_read_parquet(path, *args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_parquet", _spy_read_parquet)
+
+    engine = PyArrowDatasetPartitionedStorageEngine()
+    parquet_mod._prune_hive_partition_files(
+        [legacy_file, modern_file],
+        excluded_record_ids=set(),
+        always_sdtm_keys=set(),
+        legacy_sdtm_keys={("STUDY1", "AE", "STUDY1-S1", "AESEQ", 1)},
+        pyarrow_module=pa,
+        storage_engine=engine,
+        base_dir=str(base_dir),
+        study_key="STUDY1",
+        form_key="AE",
+        as_sdtm=True,
+    )
+
+    # Modern file with RECORD_ID must be skipped without reading its row data.
+    assert read_paths == [legacy_file]
+    assert modern_file.exists()
+    assert not legacy_file.exists()
+
+    combined = _read_all_partition_rows(part_dir)
+    assert set(combined["AETERM"].tolist()) == {"Legacy Keep", "Modern Keep"}
+
+
+def test_hive_parquet_needs_run_dedup_preserves_rewritten_preexisting_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify needs_run_dedup does not double-process or lose surviving rows from rewritten pre-existing files."""
+    pytest.importorskip("pyarrow")
+    study_key = "STUDY_DEDUP"
+    forms = [Form(form_id=10, form_key="DM", form_name="Demographics", form_type="Enrollment")]
+    variables = [
+        Variable(
+            variable_id=1, variable_name="AGE", variable_type="integer", form_id=10, form_key="DM"
+        ),
+    ]
+    current_records: list[Record] = [
+        Record(
+            record_id=1,
+            study_key=study_key,
+            subject_key="S1",
+            form_id=10,
+            form_key="DM",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 1, 10, 0, tzinfo=dt.UTC),
+            record_data={"AGE": 20},
+        ),
+        Record(
+            record_id=99,
+            study_key=study_key,
+            subject_key="S99",
+            form_id=10,
+            form_key="DM",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 1, 10, 1, tzinfo=dt.UTC),
+            record_data={"AGE": 77},
+        ),
+    ]
+    sdk = _make_sync_or_async_sdk(
+        mode="sync", forms=forms, variables=variables, records_fn=lambda: current_records
+    )
+    base_dir = tmp_path / "hive_dedup"
+    ledger_path = tmp_path / "hive_dedup_ledger.json"
+
+    export_to_hive_parquet(
+        sdk,
+        study_key,
+        str(base_dir),
+        incremental=True,
+        idempotent=True,
+        mask_phi=False,
+        ledger_path=str(ledger_path),
+    )
+    dm_part = base_dir / f"study_key={study_key}" / "form_key=DM"
+    pre_files = sorted(dm_part.rglob("*.parquet"))
+    assert len(pre_files) == 1
+
+    # Run 2: deliver record 1 twice across separate batches (chunk_size=1) so needs_run_dedup=True,
+    # while pre_files[0] is rewritten to retain record 99.
+    current_records[:] = [
+        Record(
+            record_id=1,
+            study_key=study_key,
+            subject_key="S1",
+            form_id=10,
+            form_key="DM",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 2, 10, 0, tzinfo=dt.UTC),
+            record_data={"AGE": 21},
+        ),
+        Record(
+            record_id=1,
+            study_key=study_key,
+            subject_key="S1",
+            form_id=10,
+            form_key="DM",
+            deleted=False,
+            date_modified=dt.datetime(2026, 6, 2, 10, 5, tzinfo=dt.UTC),
+            record_data={"AGE": 22},
+        ),
+    ]
+    read_paths: list[Path] = []
+    orig_read_parquet = pd.read_parquet
+
+    def _spy_read_parquet(path: Any, *args: Any, **kwargs: Any) -> pd.DataFrame:
+        read_paths.append(Path(path))
+        return orig_read_parquet(path, *args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_parquet", _spy_read_parquet)
+
+    export_to_hive_parquet(
+        sdk,
+        study_key,
+        str(base_dir),
+        incremental=True,
+        idempotent=True,
+        mask_phi=False,
+        chunk_size=1,
+        ledger_path=str(ledger_path),
+    )
+
+    # Pre-existing file was read once; its rewritten replacement was NOT re-read by needs_run_dedup.
+    assert read_paths.count(pre_files[0]) == 1
+    assert not pre_files[0].exists()
+    # Final files: 1 rewritten pre-existing file (record 99) + 1 deduped run file (record 1).
+    final_files = sorted(dm_part.rglob("*.parquet"))
+    assert len(final_files) == 2
+    # The rewritten pre-existing file (still on disk) must not have been read during needs_run_dedup.
+    assert all(pf not in read_paths for pf in final_files)
+
+    monkeypatch.setattr(pd, "read_parquet", orig_read_parquet)
+    result_df = _read_all_partition_rows(dm_part)
+    assert len(result_df) == 2
+    by_id = dict(zip(result_df["recordId"].astype(int), result_df["AGE"].astype(int), strict=True))
+    assert set(by_id) == {1, 99}
+    assert by_id[99] == 77
+    assert by_id[1] in {21, 22}

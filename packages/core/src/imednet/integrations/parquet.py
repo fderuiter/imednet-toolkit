@@ -92,6 +92,9 @@ _HIVE_RAW_PARTITION_COLS: tuple[str, ...] = (
 )
 
 
+_RECORD_ID_COLUMNS: tuple[str, ...] = ("recordId", "record_id", "RECORD_ID")
+
+
 def _drop_hive_partition_columns(df: Any, *, as_sdtm: bool = False) -> Any:
     """Drop Hive directory partition columns from an in-memory partition DataFrame."""
     candidates = ("study_key", "form_key") if as_sdtm else _HIVE_RAW_PARTITION_COLS
@@ -110,6 +113,24 @@ def _ensure_pyarrow() -> ModuleType:
     """
     try:
         return import_module("pyarrow")
+    except ImportError as error:
+        raise ImportError(
+            "PyArrow is required for Hive Parquet export. Install with "
+            "\"pip install 'imednet[export]'\"."
+        ) from error
+
+
+def _ensure_pyarrow_parquet() -> ModuleType:
+    """Ensure ``pyarrow.parquet`` is installed and return the module.
+
+    Returns:
+        ModuleType: The ``pyarrow.parquet`` module.
+
+    Raises:
+        ImportError: If pyarrow is not installed.
+    """
+    try:
+        return import_module("pyarrow.parquet")
     except ImportError as error:
         raise ImportError(
             "PyArrow is required for Hive Parquet export. Install with "
@@ -240,6 +261,121 @@ def _write_hive_form_rows(
     return len(df)
 
 
+def _schema_can_match_sdtm_keys(
+    schema_names_upper: set[str],
+    sdtm_keys: set[SdtmKeyTuple],
+) -> bool:
+    """Return True if a Parquet schema has the columns required for any key in ``sdtm_keys``."""
+    if not sdtm_keys or not ({"STUDYID", "DOMAIN", "USUBJID"} <= schema_names_upper):
+        return False
+    return any(sk[3] is None or sk[3].upper() in schema_names_upper for sk in sdtm_keys)
+
+
+def _prune_hive_partition_files(
+    files: list[Path],
+    *,
+    excluded_record_ids: set[str] | None = None,
+    always_sdtm_keys: set[SdtmKeyTuple] | None = None,
+    legacy_sdtm_keys: set[SdtmKeyTuple] | None = None,
+    pyarrow_module: ModuleType,
+    storage_engine: PyArrowDatasetPartitionedStorageEngine,
+    base_dir: str,
+    study_key: str,
+    form_key: str,
+    as_sdtm: bool = False,
+) -> set[Path]:
+    """Prune superseded record IDs and SDTM keys from Hive partition files in a single pass.
+
+    Inspects each file's Parquet footer schema via ``pyarrow.parquet.read_schema`` before
+    reading row data, skips schema-ineligible files without loading them, applies all
+    applicable filters in memory on a single DataFrame load, and rewrites each modified
+    file at most once.
+
+    Returns:
+        set[Path]: Newly committed replacement Parquet file paths written during pruning.
+    """
+    rec_ids = excluded_record_ids or set()
+    always_keys = always_sdtm_keys or set()
+    legacy_keys = legacy_sdtm_keys or set()
+    if not files or (not rec_ids and not always_keys and not legacy_keys):
+        return set()
+
+    pandas_module = _ensure_pandas()
+    pyarrow_parquet = _ensure_pyarrow_parquet()
+    partition_dir = Path(base_dir) / f"study_key={study_key}" / f"form_key={form_key}"
+    rewritten_files: set[Path] = set()
+
+    for pf in files:
+        if not pf.exists():
+            continue
+        schema = pyarrow_parquet.read_schema(pf)
+        schema_names = set(schema.names)
+        schema_names_upper = {name.upper() for name in schema.names}
+        has_record_id_col = any(col in schema_names for col in _RECORD_ID_COLUMNS)
+
+        apply_record_ids = bool(rec_ids) and has_record_id_col
+        applicable_sdtm_keys: set[SdtmKeyTuple] = set()
+        if always_keys and _schema_can_match_sdtm_keys(schema_names_upper, always_keys):
+            applicable_sdtm_keys.update(always_keys)
+        if (
+            not has_record_id_col
+            and legacy_keys
+            and _schema_can_match_sdtm_keys(schema_names_upper, legacy_keys)
+        ):
+            applicable_sdtm_keys.update(legacy_keys)
+
+        if not apply_record_ids and not applicable_sdtm_keys:
+            continue
+
+        existing_df = pandas_module.read_parquet(pf, engine="pyarrow")
+        filtered_df = existing_df
+        if apply_record_ids:
+            filtered_df = _filter_df_excluding_record_ids(
+                filtered_df,
+                rec_ids,
+                study_key=study_key,
+            )
+        if applicable_sdtm_keys and not filtered_df.empty:
+            filtered_df = _filter_df_excluding_sdtm_keys(
+                filtered_df,
+                applicable_sdtm_keys,
+            )
+        if len(filtered_df) == len(existing_df):
+            continue
+
+        if not filtered_df.empty:
+            filtered_df = _drop_hive_partition_columns(filtered_df, as_sdtm=as_sdtm)
+            replacement_table = pyarrow_module.Table.from_pandas(
+                filtered_df.reset_index(drop=True),
+                preserve_index=False,
+            )
+            before_write = (
+                set(partition_dir.rglob("*.parquet")) if partition_dir.exists() else set()
+            )
+            storage_engine.write_form_table(
+                replacement_table,
+                base_dir=base_dir,
+                study_key=study_key,
+                form_key=form_key,
+            )
+            if partition_dir.exists():
+                rewritten_files.update(set(partition_dir.rglob("*.parquet")) - before_write)
+        pf.unlink(missing_ok=True)
+        if pf.parent != partition_dir and pf.parent.exists() and not any(pf.parent.iterdir()):
+            with contextlib.suppress(OSError):
+                pf.parent.rmdir()
+
+    if partition_dir.exists() and not any(partition_dir.rglob("*.parquet")):
+        for child in sorted(partition_dir.rglob("*"), reverse=True):
+            if child.is_dir():
+                with contextlib.suppress(OSError):
+                    child.rmdir()
+        with contextlib.suppress(OSError):
+            partition_dir.rmdir()
+
+    return rewritten_files
+
+
 def _prune_hive_partition_record_ids(
     files: list[Path],
     excluded_ids: set[str],
@@ -252,44 +388,16 @@ def _prune_hive_partition_record_ids(
     as_sdtm: bool = False,
 ) -> None:
     """Prune superseded or voided record IDs from pre-existing Hive partition Parquet files."""
-    if not files or not excluded_ids:
-        return
-    pandas_module = _ensure_pandas()
-    partition_dir = Path(base_dir) / f"study_key={study_key}" / f"form_key={form_key}"
-    for pf in files:
-        if not pf.exists():
-            continue
-        existing_df = pandas_module.read_parquet(pf, engine="pyarrow")
-        filtered_df = _filter_df_excluding_record_ids(
-            existing_df,
-            excluded_ids,
-            study_key=study_key,
-        )
-        if len(filtered_df) == len(existing_df):
-            continue
-        if not filtered_df.empty:
-            filtered_df = _drop_hive_partition_columns(filtered_df, as_sdtm=as_sdtm)
-            replacement_table = pyarrow_module.Table.from_pandas(
-                filtered_df.reset_index(drop=True),
-                preserve_index=False,
-            )
-            storage_engine.write_form_table(
-                replacement_table,
-                base_dir=base_dir,
-                study_key=study_key,
-                form_key=form_key,
-            )
-        pf.unlink(missing_ok=True)
-        if pf.parent != partition_dir and pf.parent.exists() and not any(pf.parent.iterdir()):
-            with contextlib.suppress(OSError):
-                pf.parent.rmdir()
-    if partition_dir.exists() and not any(partition_dir.rglob("*.parquet")):
-        for child in sorted(partition_dir.rglob("*"), reverse=True):
-            if child.is_dir():
-                with contextlib.suppress(OSError):
-                    child.rmdir()
-        with contextlib.suppress(OSError):
-            partition_dir.rmdir()
+    _prune_hive_partition_files(
+        files,
+        excluded_record_ids=excluded_ids,
+        pyarrow_module=pyarrow_module,
+        storage_engine=storage_engine,
+        base_dir=base_dir,
+        study_key=study_key,
+        form_key=form_key,
+        as_sdtm=as_sdtm,
+    )
 
 
 def _prune_hive_partition_sdtm_keys(
@@ -303,40 +411,16 @@ def _prune_hive_partition_sdtm_keys(
     form_key: str,
 ) -> None:
     """Prune superseded or voided SDTM composite keys from pre-existing Hive partition Parquet files."""
-    if not files or not excluded_keys:
-        return
-    pandas_module = _ensure_pandas()
-    partition_dir = Path(base_dir) / f"study_key={study_key}" / f"form_key={form_key}"
-    for pf in files:
-        if not pf.exists():
-            continue
-        existing_df = pandas_module.read_parquet(pf, engine="pyarrow")
-        filtered_df = _filter_df_excluding_sdtm_keys(existing_df, excluded_keys)
-        if len(filtered_df) == len(existing_df):
-            continue
-        if not filtered_df.empty:
-            filtered_df = _drop_hive_partition_columns(filtered_df, as_sdtm=True)
-            replacement_table = pyarrow_module.Table.from_pandas(
-                filtered_df.reset_index(drop=True),
-                preserve_index=False,
-            )
-            storage_engine.write_form_table(
-                replacement_table,
-                base_dir=base_dir,
-                study_key=study_key,
-                form_key=form_key,
-            )
-        pf.unlink(missing_ok=True)
-        if pf.parent != partition_dir and pf.parent.exists() and not any(pf.parent.iterdir()):
-            with contextlib.suppress(OSError):
-                pf.parent.rmdir()
-    if partition_dir.exists() and not any(partition_dir.rglob("*.parquet")):
-        for child in sorted(partition_dir.rglob("*"), reverse=True):
-            if child.is_dir():
-                with contextlib.suppress(OSError):
-                    child.rmdir()
-        with contextlib.suppress(OSError):
-            partition_dir.rmdir()
+    _prune_hive_partition_files(
+        files,
+        always_sdtm_keys=excluded_keys,
+        pyarrow_module=pyarrow_module,
+        storage_engine=storage_engine,
+        base_dir=base_dir,
+        study_key=study_key,
+        form_key=form_key,
+        as_sdtm=True,
+    )
 
 
 def _prepare_hive_parquet_setup(
@@ -966,14 +1050,30 @@ def _make_hive_streaming_callbacks(
                 study_key=study_key,
             )
             return
-        pandas_module = _ensure_pandas()
         for ctx in contexts:
             fk = ctx.form_key
             pre_files = preexisting_files.get(fk, [])
             pre_set = set(pre_files)
-            _prune_hive_partition_record_ids(
+            excluded_record_ids = updated_ids[fk] | voided_ids[fk]
+            if config.as_sdtm and superseded_sdtm_keys[fk]:
+                dm_skeys = {sk for sk in superseded_sdtm_keys[fk] if sk[1] == "DM"}
+                non_dm_skeys = {sk for sk in superseded_sdtm_keys[fk] if sk[1] != "DM"}
+                reassigned_non_dm = (
+                    {sk for sk in reassigned_sdtm_keys[fk] if sk[1] != "DM"}
+                    if non_dm_skeys
+                    else set()
+                )
+                legacy_non_dm = non_dm_skeys - reassigned_non_dm
+            else:
+                dm_skeys = set()
+                reassigned_non_dm = set()
+                legacy_non_dm = set()
+
+            rewritten_pre_files = _prune_hive_partition_files(
                 pre_files,
-                updated_ids[fk] | voided_ids[fk],
+                excluded_record_ids=excluded_record_ids,
+                always_sdtm_keys=dm_skeys | reassigned_non_dm,
+                legacy_sdtm_keys=legacy_non_dm,
                 pyarrow_module=pyarrow_module,
                 storage_engine=storage_engine,
                 base_dir=base_dir,
@@ -981,56 +1081,8 @@ def _make_hive_streaming_callbacks(
                 form_key=fk,
                 as_sdtm=config.as_sdtm,
             )
-            if config.as_sdtm and superseded_sdtm_keys[fk]:
-                dm_skeys = {sk for sk in superseded_sdtm_keys[fk] if sk[1] == "DM"}
-                if dm_skeys:
-                    existing_pre = [pf for pf in pre_files if pf.exists()]
-                    if existing_pre:
-                        _prune_hive_partition_sdtm_keys(
-                            existing_pre,
-                            dm_skeys,
-                            pyarrow_module=pyarrow_module,
-                            storage_engine=storage_engine,
-                            base_dir=base_dir,
-                            study_key=study_key,
-                            form_key=fk,
-                        )
-                non_dm_skeys = {sk for sk in superseded_sdtm_keys[fk] if sk[1] != "DM"}
-                if non_dm_skeys:
-                    reassigned_non_dm = {sk for sk in reassigned_sdtm_keys[fk] if sk[1] != "DM"}
-                    if reassigned_non_dm:
-                        existing_pre = [pf for pf in pre_files if pf.exists()]
-                        if existing_pre:
-                            _prune_hive_partition_sdtm_keys(
-                                existing_pre,
-                                reassigned_non_dm,
-                                pyarrow_module=pyarrow_module,
-                                storage_engine=storage_engine,
-                                base_dir=base_dir,
-                                study_key=study_key,
-                                form_key=fk,
-                            )
-                    legacy_non_dm = non_dm_skeys - reassigned_non_dm
-                    if legacy_non_dm:
-                        legacy_sdtm_files = [
-                            pf
-                            for pf in pre_files
-                            if pf.exists()
-                            and _find_df_record_id_col(
-                                pandas_module.read_parquet(pf, engine="pyarrow")
-                            )
-                            is None
-                        ]
-                        if legacy_sdtm_files:
-                            _prune_hive_partition_sdtm_keys(
-                                legacy_sdtm_files,
-                                legacy_non_dm,
-                                pyarrow_module=pyarrow_module,
-                                storage_engine=storage_engine,
-                                base_dir=base_dir,
-                                study_key=study_key,
-                                form_key=fk,
-                            )
+            pre_set.update(rewritten_pre_files)
+
             needs_run_dedup = (
                 any(cnt > 1 for cnt in active_id_counts[fk].values())
                 or bool(voided_ids[fk] & set(active_id_counts[fk]))
@@ -1048,6 +1100,7 @@ def _make_hive_streaming_callbacks(
                     else []
                 )
                 if run_files:
+                    pandas_module = _ensure_pandas()
                     frames = [pandas_module.read_parquet(pf, engine="pyarrow") for pf in run_files]
                     combined_run = _concat_tabular_frames(frames)
                     dedup_run, _ = _dedupe_df_by_record_id(
