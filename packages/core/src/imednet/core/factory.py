@@ -40,6 +40,7 @@ def _default_auth(
             security_key=config.security_key,
             verification=config.oidc_verification,
             allow_env_fallback=False,
+            credential_source=config.credential_source,
         )
     if is_simulation:
         return ApiKeyAuth(
