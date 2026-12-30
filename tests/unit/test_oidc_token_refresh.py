@@ -471,8 +471,8 @@ def test_composite_api_key_oidc_auth_refresh_and_redaction(
 
     auth = build_oidc_auth(
         token_v1,
-        api_key="my-api-key",
-        security_key="my-security-key",
+        api_key="my-api-key",  # pragma: allowlist secret
+        security_key="my-security-key",  # pragma: allowlist secret
         verification=_make_verification(),
         allow_env_fallback=False,
         credential_source=store,
@@ -638,8 +638,8 @@ timeout = 42.0
     with ImednetSDK.from_profile(
         "prod",
         config_file=profiles_toml,
-        api_key="test-key",
-        security_key="test-sec",
+        api_key="test-key",  # pragma: allowlist secret
+        security_key="test-sec",  # pragma: allowlist secret
         transport=transport,
     ) as sync_sdk:
         assert sync_sdk.profile == "prod"
@@ -650,8 +650,8 @@ timeout = 42.0
     async with AsyncImednetSDK.from_profile(
         "prod",
         config_file=str(profiles_toml),
-        api_key="test-key",
-        security_key="test-sec",
+        api_key="test-key",  # pragma: allowlist secret
+        security_key="test-sec",  # pragma: allowlist secret
         transport=transport,
     ) as async_sdk:
         assert async_sdk.profile == "prod"
@@ -662,8 +662,8 @@ timeout = 42.0
     with ImednetSDK(
         profile="prod",
         config_file=profiles_toml,
-        api_key="test-key",
-        security_key="test-sec",
+        api_key="test-key",  # pragma: allowlist secret
+        security_key="test-sec",  # pragma: allowlist secret
         transport=transport,
     ) as direct_sync:
         assert direct_sync.profile == "prod"
@@ -672,8 +672,8 @@ timeout = 42.0
     async with AsyncImednetSDK(
         profile="prod",
         config_file=profiles_toml,
-        api_key="test-key",
-        security_key="test-sec",
+        api_key="test-key",  # pragma: allowlist secret
+        security_key="test-sec",  # pragma: allowlist secret
         transport=transport,
     ) as direct_async:
         assert direct_async.profile == "prod"
