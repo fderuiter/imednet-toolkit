@@ -429,9 +429,10 @@ class _OdmArchiveSink(ExportSink):
                 prior_archive = None
 
         prefetched = self._prefetched_metadata
+        active_prefetched = _resolve_prefetched_study_metadata(self)
         if prefetched is not None:
-            forms = prefetched.get("forms", [])
-            variables = prefetched.get("variables", [])
+            forms = prefetched.get("forms") or active_prefetched.get("forms", [])
+            variables = prefetched.get("variables") or active_prefetched.get("variables", [])
             intervals = prefetched.get("intervals", [])
             sites = prefetched.get("sites", [])
             users = prefetched.get("users", [])
@@ -440,8 +441,10 @@ class _OdmArchiveSink(ExportSink):
             revisions = prefetched.get("record_revisions", [])
             queries = prefetched.get("queries", [])
         else:
-            forms = _safe_fetch_sdk_items(self._sdk, self._study_key, "forms", "get_forms")
-            variables = _safe_fetch_sdk_items(
+            forms = active_prefetched.get("forms") or _safe_fetch_sdk_items(
+                self._sdk, self._study_key, "forms", "get_forms"
+            )
+            variables = active_prefetched.get("variables") or _safe_fetch_sdk_items(
                 self._sdk, self._study_key, "variables", "get_variables"
             )
             intervals = _safe_fetch_sdk_items(
@@ -1152,21 +1155,30 @@ class _DatasetJsonSink(ExportSink):
 
         with sdk_governance_context(self._sdk):
             prefetched = self._prefetched_metadata
+            active_prefetched = _resolve_prefetched_study_metadata(self)
+            need_variables = not effective_sdtm or self.config.mask_phi
             if prefetched is not None:
-                forms = prefetched.get("forms", [])
+                forms = prefetched.get("forms") or active_prefetched.get("forms", [])
                 visits = prefetched.get("visits", [])
-                variables = prefetched.get("variables", [])
+                variables = (
+                    prefetched.get("variables") or active_prefetched.get("variables", [])
+                    if need_variables
+                    else prefetched.get("variables", [])
+                )
             else:
-                forms = _safe_fetch_sdk_items(self._sdk, self._study_key, "forms", "get_forms")
+                forms = active_prefetched.get("forms") or _safe_fetch_sdk_items(
+                    self._sdk, self._study_key, "forms", "get_forms"
+                )
                 visits = _safe_fetch_sdk_items(self._sdk, self._study_key, "visits", "get_visits")
                 variables = (
-                    _safe_fetch_sdk_items(
+                    active_prefetched.get("variables")
+                    or _safe_fetch_sdk_items(
                         self._sdk,
                         self._study_key,
                         "variables",
                         "get_variables",
                     )
-                    if (not effective_sdtm or self.config.mask_phi)
+                    if need_variables
                     else []
                 )
             effective_preserve_rec_id = should_preserve_sdtm_record_id(
@@ -1532,6 +1544,19 @@ def _reject_unsupported_odm_options(
         )
 
 
+def _resolve_prefetched_study_metadata(*sinks: Any) -> dict[str, list[Any]]:
+    """Collect non-empty prefetched study metadata from active and explicit sink caches."""
+    resolved: dict[str, list[Any]] = {}
+    for attr_name in ("_active_prefetched_metadata", "_prefetched_metadata"):
+        for sink in sinks:
+            source = getattr(sink, attr_name, None)
+            if isinstance(source, Mapping):
+                for key, items in source.items():
+                    if items:
+                        resolved[key] = list(items)
+    return resolved
+
+
 class _AsyncOdmArchiveSink(_SyncExportSinkAdapter):
     """Native async CDISC ODM 1.3.2 sink fetching secondary metadata concurrently via ``asyncio.gather``."""
 
@@ -1555,15 +1580,21 @@ class _AsyncOdmArchiveSink(_SyncExportSinkAdapter):
             sync_sink._flushed = True
             return
 
-        fetches: list[tuple[str, str, str]] = [
-            ("forms", "forms", "get_forms"),
-            ("variables", "variables", "get_variables"),
-            ("intervals", "intervals", "get_intervals"),
-            ("sites", "sites", "get_sites"),
-            ("users", "users", "get_users"),
-            ("subjects", "subjects", "get_subjects"),
-            ("visits", "visits", "get_visits"),
-        ]
+        prefetched = _resolve_prefetched_study_metadata(self, sync_sink)
+        fetches: list[tuple[str, str, str]] = []
+        if not prefetched.get("forms"):
+            fetches.append(("forms", "forms", "get_forms"))
+        if not prefetched.get("variables"):
+            fetches.append(("variables", "variables", "get_variables"))
+        fetches.extend(
+            [
+                ("intervals", "intervals", "get_intervals"),
+                ("sites", "sites", "get_sites"),
+                ("users", "users", "get_users"),
+                ("subjects", "subjects", "get_subjects"),
+                ("visits", "visits", "get_visits"),
+            ]
+        )
         if sync_sink._include_audit_trail:
             fetches.append(("record_revisions", "record_revisions", "get_record_revisions"))
         if sync_sink._include_annotations:
@@ -1575,9 +1606,10 @@ class _AsyncOdmArchiveSink(_SyncExportSinkAdapter):
                 for _, ep, method in fetches
             )
         )
-        sync_sink._prefetched_metadata = {
-            key: items for (key, _, _), items in zip(fetches, results, strict=True)
-        }
+        merged_metadata: dict[str, list[Any]] = dict(prefetched)
+        for (key, _, _), items in zip(fetches, results, strict=True):
+            merged_metadata[key] = items
+        sync_sink._prefetched_metadata = merged_metadata
         await super().flush()
 
     async def __aexit__(
@@ -1627,11 +1659,13 @@ class _AsyncDatasetJsonSink(_SyncExportSinkAdapter):
             if getattr(sync_sink.config, "_as_sdtm_explicit", False)
             else bool(sync_sink.config.as_sdtm or sync_sink.config.sdtm_domain)
         )
-        fetches: list[tuple[str, str, str]] = [
-            ("forms", "forms", "get_forms"),
-            ("visits", "visits", "get_visits"),
-        ]
-        if not effective_sdtm or sync_sink.config.mask_phi:
+        prefetched = _resolve_prefetched_study_metadata(self, sync_sink)
+        need_variables = not effective_sdtm or sync_sink.config.mask_phi
+        fetches: list[tuple[str, str, str]] = []
+        if not prefetched.get("forms"):
+            fetches.append(("forms", "forms", "get_forms"))
+        fetches.append(("visits", "visits", "get_visits"))
+        if need_variables and not prefetched.get("variables"):
             fetches.append(("variables", "variables", "get_variables"))
         results = await asyncio.gather(
             *(
@@ -1639,9 +1673,12 @@ class _AsyncDatasetJsonSink(_SyncExportSinkAdapter):
                 for _, ep, method in fetches
             )
         )
-        sync_sink._prefetched_metadata = {
-            key: items for (key, _, _), items in zip(fetches, results, strict=True)
-        }
+        merged_metadata: dict[str, list[Any]] = dict(prefetched)
+        for (key, _, _), items in zip(fetches, results, strict=True):
+            merged_metadata[key] = items
+        if not need_variables:
+            merged_metadata["variables"] = []
+        sync_sink._prefetched_metadata = merged_metadata
         await super().flush()
 
     async def __aexit__(

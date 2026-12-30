@@ -72,6 +72,7 @@ Public-API exposure rules
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import copy
@@ -6255,6 +6256,7 @@ def _clear_sink_active_context(sink_target: Any, *, failed: bool = False) -> Non
             "_active_study_key",
             "_active_form_domain_map",
             "_active_variable_label_index",
+            "_active_prefetched_metadata",
         ):
             with contextlib.suppress(Exception):
                 setattr(target, attr_name, None)
@@ -6388,21 +6390,40 @@ async def async_run_streaming_export(
                 isinstance(raw_extra, Mapping) and raw_extra.get("variable_label_index") is not None
             )
             need_label_index = bool(opts["mask_phi"] and not has_explicit_label_index)
-            study_forms = (
-                await _async_try_fetch_study_forms(sdk, study_key) if need_form_map else []
+            need_quality_gate_metadata = bool(
+                getattr(config, "quality_gate_enabled", False) is True
+                and gate_fn in (async_apply_quality_gate, apply_quality_gate)
+                and _resolve_quality_gate_schema(config, None) is None
             )
+            need_forms = need_form_map or need_label_index or need_quality_gate_metadata
+            need_variables = need_label_index or need_quality_gate_metadata
+            study_forms: list[Any]
+            study_variables: list[Any]
+            if need_variables:
+                study_forms, study_variables = await asyncio.gather(
+                    _async_try_fetch_study_forms(sdk, study_key),
+                    _async_try_fetch_study_variables(sdk, study_key),
+                )
+            elif need_forms:
+                study_forms = await _async_try_fetch_study_forms(sdk, study_key)
+                study_variables = []
+            else:
+                study_forms = []
+                study_variables = []
             active_label_index: VariableLabelIndex | None = None
-            if need_label_index:
-                study_variables = await _async_try_fetch_study_variables(sdk, study_key)
-                if study_variables:
-                    if not need_form_map:
-                        study_forms = await _async_try_fetch_study_forms(sdk, study_key)
-                    built_label_index = VariableLabelIndex.from_metadata(
-                        study_variables,
-                        study_forms,
-                    )
-                    if built_label_index:
-                        active_label_index = built_label_index
+            if need_label_index and study_variables:
+                built_label_index = VariableLabelIndex.from_metadata(
+                    study_variables,
+                    study_forms,
+                )
+                if built_label_index:
+                    active_label_index = built_label_index
+            prefetched_metadata: dict[str, list[Any]] = {}
+            if study_forms:
+                prefetched_metadata["forms"] = study_forms
+            if study_variables:
+                prefetched_metadata["variables"] = study_variables
+            active_prefetched_metadata: dict[str, list[Any]] | None = prefetched_metadata or None
             active_form_map: dict[Any, str] = (
                 build_form_sdtm_domain_map(
                     study_forms,
@@ -6427,6 +6448,7 @@ async def async_run_streaming_export(
                     inst._active_study_key = study_key  # type: ignore[attr-defined]
                     inst._active_tx = tx
                     inst._active_variable_label_index = active_label_index  # type: ignore[attr-defined]
+                    inst._active_prefetched_metadata = active_prefetched_metadata  # type: ignore[attr-defined]
                 if tx is not None:
                     tx_meta = tx.setdefault("metadata", {})
                     bind_fn = getattr(inst, "bind_stream_metadata", None)
@@ -6612,6 +6634,7 @@ async def async_run_streaming_export(
                             study_key,
                             _observe_and_spool(),
                             config,
+                            variables=study_variables or None,
                             forms=study_forms or None,
                         )
                     elif inspect.isasyncgenfunction(gate_fn):
@@ -6717,6 +6740,7 @@ async def async_run_streaming_export(
                         study_key,
                         _observe_and_route(),
                         config,
+                        variables=study_variables or None,
                         forms=study_forms or None,
                     )
                 elif inspect.isasyncgenfunction(gate_fn):
