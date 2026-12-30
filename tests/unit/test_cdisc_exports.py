@@ -4580,3 +4580,1485 @@ def test_dataset_json_sink_incremental_flush_symmetric_widening(
     ]
     assert [r[col_idx["LBVAL"]] for r in env.rows] == [10.0, 10.5]
     assert [r[col_idx["LBDEC"]] for r in env.rows] == ["5", "5.25"]
+
+
+def _assert_no_remove_nodes_in_odm_archive(archive: Any) -> None:
+    """Assert that no clinical, reference, item, or annotation node has transaction_type=='Remove'."""
+    for ref in archive.reference_data:
+        assert all(ann.transaction_type != "Remove" for ann in ref.annotations)
+        for ig in ref.item_groups:
+            assert ig.transaction_type != "Remove"
+            assert all(ann.transaction_type != "Remove" for ann in ig.annotations)
+            for item in ig.items:
+                assert item.transaction_type != "Remove"
+                assert all(ann.transaction_type != "Remove" for ann in item.annotations)
+    for cd in archive.clinical_data:
+        assert all(ann.transaction_type != "Remove" for ann in cd.annotations)
+        for subj in cd.subjects:
+            assert subj.transaction_type != "Remove"
+            assert all(ann.transaction_type != "Remove" for ann in subj.annotations)
+            for se in subj.study_events:
+                assert se.transaction_type != "Remove"
+                assert all(ann.transaction_type != "Remove" for ann in se.annotations)
+                for fd in se.forms:
+                    assert fd.transaction_type != "Remove"
+                    assert all(ann.transaction_type != "Remove" for ann in fd.annotations)
+                    for ig in fd.item_groups:
+                        assert ig.transaction_type != "Remove"
+                        assert all(ann.transaction_type != "Remove" for ann in ig.annotations)
+                        for item in ig.items:
+                            assert item.transaction_type != "Remove"
+                            assert all(ann.transaction_type != "Remove" for ann in item.annotations)
+            for fd in subj.forms:
+                assert fd.transaction_type != "Remove"
+                assert all(ann.transaction_type != "Remove" for ann in fd.annotations)
+                for ig in fd.item_groups:
+                    assert ig.transaction_type != "Remove"
+                    assert all(ann.transaction_type != "Remove" for ann in ig.annotations)
+                    for item in ig.items:
+                        assert item.transaction_type != "Remove"
+                        assert all(ann.transaction_type != "Remove" for ann in item.annotations)
+
+
+def test_merge_odm_archives_snapshot_filters_delta_remove_across_all_levels() -> None:
+    """Snapshot merge deletes matched prior nodes and skips unmatched delta Remove nodes at every ODM level."""
+    from imednet.datadict import (
+        DataDictionary,
+        OdmAnnotation,
+        OdmArchive,
+        OdmAuditRecord,
+        OdmClinicalData,
+        OdmFormData,
+        OdmItemData,
+        OdmItemGroupData,
+        OdmReferenceData,
+        OdmSignature,
+        OdmStudyEventData,
+        OdmSubjectData,
+        merge_odm_archives,
+        to_odm_xml,
+        validate_odm_xml,
+    )
+    from imednet.datadict.models import Form as DdForm
+    from imednet.datadict.models import Metadata as DdMetadata
+    from imednet.datadict.models import Variable as DdVariable
+
+    dd = DataDictionary(
+        metadata=DdMetadata(studyKey="S.SNAP"),
+        forms=[
+            DdForm(
+                formKey="VS",
+                formName="Vital Signs",
+                variables=[
+                    DdVariable(variableName="WEIGHT", label="Weight", variableType="Float"),
+                    DdVariable(variableName="HEIGHT", label="Height", variableType="Float"),
+                ],
+            ),
+            DdForm(
+                formKey="AE",
+                formName="Adverse Events",
+                variables=[
+                    DdVariable(variableName="AETERM", label="Term", variableType="Text"),
+                ],
+            ),
+        ],
+    )
+    audit_prior = OdmAuditRecord(
+        id="AR.PRIOR",
+        userOID="USR.1",
+        locationOID="LOC.1",
+        dateTimeStamp="2026-02-01T10:00:00Z",
+        reasonForChange="Initial entry",
+    )
+    audit_delta = OdmAuditRecord(
+        id="AR.DELTA",
+        userOID="USR.2",
+        locationOID="LOC.1",
+        dateTimeStamp="2026-02-05T10:00:00Z",
+        reasonForChange="Deletion audit",
+    )
+    sig_prior = OdmSignature(
+        id="SIG.PRIOR",
+        userOID="USR.1",
+        locationOID="LOC.1",
+        signatureOID="SD.1",
+        dateTimeStamp="2026-02-01T10:05:00Z",
+    )
+    sig_delta = OdmSignature(
+        id="SIG.DELTA",
+        userOID="USR.2",
+        locationOID="LOC.1",
+        signatureOID="SD.1",
+        dateTimeStamp="2026-02-05T10:05:00Z",
+    )
+
+    prior = OdmArchive(
+        fileOID="ODM.S.SNAP",
+        fileType="Snapshot",
+        creationDateTime="2026-02-01T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.SNAP",
+                metaDataVersionOID="MDV.001",
+                auditRecords=(audit_prior,),
+                signatures=(sig_prior,),
+                annotations=(
+                    OdmAnnotation(id="ANN.REF.KEEP", seqNum=1, comment="Ref keep"),
+                    OdmAnnotation(id="ANN.REF.DEL", seqNum=2, comment="Ref delete"),
+                    OdmAnnotation(id=None, seqNum=3, comment="Ref unid delete"),
+                    OdmAnnotation(
+                        id="ANN.REF.PRIOR_REM",
+                        seqNum=4,
+                        transactionType="Remove",
+                        comment="Prior removed",
+                    ),
+                ),
+                itemGroups=(
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF.REP",
+                        itemGroupRepeatKey="R1",
+                        items=(OdmItemData(itemOID="WEIGHT", value="10"),),
+                    ),
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF.NONREP",
+                        itemGroupRepeatKey=None,
+                        items=(OdmItemData(itemOID="WEIGHT", value="20"),),
+                    ),
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF.KEEP",
+                        itemGroupRepeatKey="R2",
+                        annotations=(
+                            OdmAnnotation(id="ANN.RIG.KEEP", seqNum=1, comment="Keep"),
+                            OdmAnnotation(
+                                id="ANN.RIG.REM",
+                                seqNum=2,
+                                transactionType="Remove",
+                                comment="Drop",
+                            ),
+                        ),
+                        items=(
+                            OdmItemData(itemOID="WEIGHT", value="30"),
+                            OdmItemData(
+                                itemOID="HEIGHT",
+                                value="180",
+                                transactionType="Remove",
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.SNAP",
+                metaDataVersionOID="MDV.001",
+                auditRecords=(audit_prior,),
+                signatures=(sig_prior,),
+                annotations=(
+                    OdmAnnotation(id="ANN.CLIN.KEEP", seqNum=1, comment="Keep"),
+                    OdmAnnotation(id="ANN.CLIN.DEL", seqNum=2, comment="Delete by ID"),
+                    OdmAnnotation(id=None, seqNum=3, comment="Delete by SeqNum"),
+                    OdmAnnotation(
+                        id="ANN.CLIN.PRIOR_REM",
+                        seqNum=4,
+                        transactionType="Remove",
+                        comment="Prior remove",
+                    ),
+                ),
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-DEL",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.V1",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="1",
+                                                items=(OdmItemData(itemOID="WEIGHT", value="70"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                    OdmSubjectData(
+                        subjectKey="SUBJ-KEEP",
+                        annotations=(
+                            OdmAnnotation(id="ANN.SUBJ.KEEP", seqNum=1, comment="Keep"),
+                            OdmAnnotation(id="ANN.SUBJ.DEL", seqNum=2, comment="Del"),
+                            OdmAnnotation(id=None, seqNum=3, comment="Subj unid del"),
+                        ),
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.DEL",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="2",
+                                                items=(OdmItemData(itemOID="WEIGHT", value="65"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            OdmStudyEventData(
+                                studyEventOID="SE.KEEP",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="AE",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.AE",
+                                                itemGroupRepeatKey="3",
+                                                items=(
+                                                    OdmItemData(itemOID="AETERM", value="Headache"),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                    OdmFormData(
+                                        formOID="VS",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="10",
+                                                items=(OdmItemData(itemOID="WEIGHT", value="71"),),
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey=None,
+                                                items=(OdmItemData(itemOID="WEIGHT", value="72"),),
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="11",
+                                                annotations=(
+                                                    OdmAnnotation(
+                                                        id="ANN.IG.KEEP",
+                                                        seqNum=1,
+                                                        comment="Keep",
+                                                    ),
+                                                    OdmAnnotation(
+                                                        id="ANN.IG.DEL",
+                                                        seqNum=2,
+                                                        comment="Delete",
+                                                    ),
+                                                ),
+                                                items=(OdmItemData(itemOID="WEIGHT", value="73"),),
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="12",
+                                                annotations=(
+                                                    OdmAnnotation(
+                                                        id="ANN.PRIOR_IG.REM",
+                                                        seqNum=1,
+                                                        transactionType="Remove",
+                                                        comment="Drop prior",
+                                                    ),
+                                                ),
+                                                items=(
+                                                    OdmItemData(
+                                                        itemOID="WEIGHT",
+                                                        value="74",
+                                                        annotations=(
+                                                            OdmAnnotation(
+                                                                id="ANN.ITEM.REM",
+                                                                seqNum=1,
+                                                                transactionType="Remove",
+                                                                comment="Drop item ann",
+                                                            ),
+                                                        ),
+                                                    ),
+                                                    OdmItemData(
+                                                        itemOID="HEIGHT",
+                                                        value="175",
+                                                        transactionType="Remove",
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        forms=(
+                            OdmFormData(
+                                formOID="AE",
+                                formRepeatKey="U1",
+                                itemGroups=(
+                                    OdmItemGroupData(
+                                        itemGroupOID="IG.AE",
+                                        itemGroupRepeatKey="20",
+                                        items=(OdmItemData(itemOID="AETERM", value="Fever"),),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    delta = OdmArchive(
+        fileOID="ODM.S.SNAP",
+        fileType="Snapshot",
+        creationDateTime="2026-02-05T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.SNAP",
+                metaDataVersionOID="MDV.001",
+                auditRecords=(audit_delta,),
+                signatures=(sig_delta,),
+                annotations=(
+                    OdmAnnotation(id="ANN.REF.DEL", seqNum=1, transactionType="Remove"),
+                    OdmAnnotation(id=None, seqNum=3, transactionType="Remove"),
+                    OdmAnnotation(id="ANN.REF.GHOST", seqNum=2, transactionType="Remove"),
+                ),
+                itemGroups=(
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF.REP",
+                        itemGroupRepeatKey="R1",
+                        transactionType="Remove",
+                    ),
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF.NONREP",
+                        itemGroupRepeatKey=None,
+                        transactionType="Remove",
+                    ),
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF.GHOST",
+                        itemGroupRepeatKey="R99",
+                        transactionType="Remove",
+                    ),
+                ),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.SNAP",
+                metaDataVersionOID="MDV.001",
+                auditRecords=(audit_delta,),
+                signatures=(sig_delta,),
+                annotations=(
+                    OdmAnnotation(id="ANN.CLIN.DEL", seqNum=1, transactionType="Remove"),
+                    OdmAnnotation(id=None, seqNum=3, transactionType="Remove"),
+                    OdmAnnotation(id="ANN.CLIN.GHOST", seqNum=2, transactionType="Remove"),
+                    OdmAnnotation(id=None, seqNum=99, transactionType="Remove"),
+                ),
+                subjects=(
+                    OdmSubjectData(subjectKey="SUBJ-DEL", transactionType="Remove"),
+                    OdmSubjectData(subjectKey="SUBJ-GHOST", transactionType="Remove"),
+                    OdmSubjectData(
+                        subjectKey="SUBJ-KEEP",
+                        annotations=(
+                            OdmAnnotation(id="ANN.SUBJ.DEL", seqNum=1, transactionType="Remove"),
+                            OdmAnnotation(id=None, seqNum=3, transactionType="Remove"),
+                            OdmAnnotation(id="ANN.SUBJ.GHOST", seqNum=2, transactionType="Remove"),
+                        ),
+                        studyEvents=(
+                            OdmStudyEventData(studyEventOID="SE.DEL", transactionType="Remove"),
+                            OdmStudyEventData(studyEventOID="SE.GHOST", transactionType="Remove"),
+                            OdmStudyEventData(
+                                studyEventOID="SE.KEEP",
+                                forms=(
+                                    OdmFormData(formOID="AE", transactionType="Remove"),
+                                    OdmFormData(
+                                        formOID="AE",
+                                        formRepeatKey="GHOST",
+                                        transactionType="Remove",
+                                    ),
+                                    OdmFormData(
+                                        formOID="VS",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="10",
+                                                transactionType="Remove",
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey=None,
+                                                transactionType="Remove",
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="999",
+                                                transactionType="Remove",
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="11",
+                                                annotations=(
+                                                    OdmAnnotation(
+                                                        id="ANN.IG.DEL",
+                                                        seqNum=1,
+                                                        transactionType="Remove",
+                                                    ),
+                                                    OdmAnnotation(
+                                                        id="ANN.IG.GHOST",
+                                                        seqNum=2,
+                                                        transactionType="Remove",
+                                                    ),
+                                                ),
+                                                items=(
+                                                    OdmItemData(
+                                                        itemOID="WEIGHT",
+                                                        value="75",
+                                                        annotations=(
+                                                            OdmAnnotation(
+                                                                id="ANN.DITEM.KEEP",
+                                                                seqNum=1,
+                                                                comment="Active item note",
+                                                            ),
+                                                            OdmAnnotation(
+                                                                id="ANN.DITEM.REM",
+                                                                seqNum=2,
+                                                                transactionType="Remove",
+                                                                comment="Removed item note",
+                                                            ),
+                                                        ),
+                                                    ),
+                                                    OdmItemData(
+                                                        itemOID="HEIGHT",
+                                                        value="180",
+                                                        transactionType="Remove",
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        forms=(
+                            OdmFormData(
+                                formOID="AE",
+                                formRepeatKey="U1",
+                                transactionType="Remove",
+                            ),
+                            OdmFormData(
+                                formOID="AE",
+                                formRepeatKey="U_GHOST",
+                                transactionType="Remove",
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    prior_snapshot = prior.model_dump()
+    delta_snapshot = delta.model_dump()
+
+    merged = merge_odm_archives(prior, delta)
+
+    # Inputs must never be mutated
+    assert prior.model_dump() == prior_snapshot
+    assert delta.model_dump() == delta_snapshot
+
+    # Zero Remove nodes anywhere in Snapshot result
+    _assert_no_remove_nodes_in_odm_archive(merged)
+
+    # ClinicalData checks
+    cd = merged.clinical_data[0]
+    assert [ar.id for ar in cd.audit_records] == ["AR.PRIOR", "AR.DELTA"]
+    assert [sig.id for sig in cd.signatures] == ["SIG.PRIOR", "SIG.DELTA"]
+    assert [(a.id, a.seq_num) for a in cd.annotations] == [("ANN.CLIN.KEEP", 1)]
+    assert [s.subject_key for s in cd.subjects] == ["SUBJ-KEEP"]
+
+    subj = cd.subjects[0]
+    assert [(a.id, a.seq_num) for a in subj.annotations] == [("ANN.SUBJ.KEEP", 1)]
+    assert subj.forms == ()
+    assert [se.study_event_oid for se in subj.study_events] == ["SE.KEEP"]
+
+    se = subj.study_events[0]
+    assert [fd.form_oid for fd in se.forms] == ["VS"]
+
+    vs_form = se.forms[0]
+    assert [(ig.item_group_oid, ig.item_group_repeat_key) for ig in vs_form.item_groups] == [
+        ("IG.VS", "11"),
+        ("IG.VS", "12"),
+    ]
+    ig11, ig12 = vs_form.item_groups
+    assert [(a.id, a.seq_num) for a in ig11.annotations] == [("ANN.IG.KEEP", 1)]
+    assert [it.item_oid for it in ig11.items] == ["WEIGHT"]
+    assert [(a.id, a.seq_num) for a in ig11.items[0].annotations] == [("ANN.DITEM.KEEP", 1)]
+    assert ig12.annotations == ()
+    assert [it.item_oid for it in ig12.items] == ["WEIGHT"]
+    assert ig12.items[0].annotations == ()
+
+    # ReferenceData checks
+    ref = merged.reference_data[0]
+    assert [ar.id for ar in ref.audit_records] == ["AR.PRIOR", "AR.DELTA"]
+    assert [sig.id for sig in ref.signatures] == ["SIG.PRIOR", "SIG.DELTA"]
+    assert [(a.id, a.seq_num) for a in ref.annotations] == [("ANN.REF.KEEP", 1)]
+    assert [(ig.item_group_oid, ig.item_group_repeat_key) for ig in ref.item_groups] == [
+        ("IG.REF.KEEP", "R2")
+    ]
+    assert [(a.id, a.seq_num) for a in ref.item_groups[0].annotations] == [("ANN.RIG.KEEP", 1)]
+    assert [it.item_oid for it in ref.item_groups[0].items] == ["WEIGHT"]
+
+    assert validate_odm_xml(to_odm_xml(merged)) == []
+
+
+def test_merge_odm_archives_snapshot_sanitizes_unmatched_active_delta_subtrees() -> None:
+    """Snapshot merge recursively sanitizes unmatched active delta subtrees so nested Remove nodes never leak."""
+    from imednet.datadict import (
+        DataDictionary,
+        OdmAnnotation,
+        OdmArchive,
+        OdmClinicalData,
+        OdmFormData,
+        OdmItemData,
+        OdmItemGroupData,
+        OdmReferenceData,
+        OdmStudyEventData,
+        OdmSubjectData,
+        merge_odm_archives,
+        to_odm_xml,
+        validate_odm_xml,
+    )
+    from imednet.datadict.models import Form as DdForm
+    from imednet.datadict.models import Metadata as DdMetadata
+    from imednet.datadict.models import Variable as DdVariable
+
+    dd = DataDictionary(
+        metadata=DdMetadata(studyKey="S.SUBTREE"),
+        forms=[
+            DdForm(
+                formKey="VS",
+                formName="Vital Signs",
+                variables=[
+                    DdVariable(variableName="WEIGHT", label="Weight", variableType="Float"),
+                    DdVariable(variableName="HEIGHT", label="Height", variableType="Float"),
+                ],
+            )
+        ],
+    )
+    prior = OdmArchive(
+        fileOID="ODM.S.SUBTREE",
+        fileType="Snapshot",
+        creationDateTime="2026-02-01T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+    )
+    delta = OdmArchive(
+        fileOID="ODM.S.SUBTREE",
+        fileType="Snapshot",
+        creationDateTime="2026-02-05T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.SUBTREE",
+                metaDataVersionOID="MDV.001",
+                annotations=(
+                    OdmAnnotation(id="ANN.R.KEEP", seqNum=1, comment="Keep"),
+                    OdmAnnotation(id="ANN.R.REM", seqNum=2, transactionType="Remove"),
+                ),
+                itemGroups=(
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF.REM",
+                        itemGroupRepeatKey="1",
+                        transactionType="Remove",
+                    ),
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF.ACT",
+                        itemGroupRepeatKey="2",
+                        annotations=(
+                            OdmAnnotation(id="ANN.RIG.REM", seqNum=1, transactionType="Remove"),
+                        ),
+                        items=(
+                            OdmItemData(itemOID="WEIGHT", value="50"),
+                            OdmItemData(itemOID="HEIGHT", value="160", transactionType="Remove"),
+                        ),
+                    ),
+                ),
+            ),
+            OdmReferenceData(
+                studyOID="S.SUBTREE.EMPTY",
+                metaDataVersionOID="MDV.001",
+                annotations=(
+                    OdmAnnotation(id="ANN.R.ONLY_REM", seqNum=1, transactionType="Remove"),
+                ),
+                itemGroups=(
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF.ONLY_REM",
+                        itemGroupRepeatKey="1",
+                        transactionType="Remove",
+                    ),
+                ),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.SUBTREE",
+                metaDataVersionOID="MDV.001",
+                annotations=(
+                    OdmAnnotation(id="ANN.C.KEEP", seqNum=1, comment="Keep"),
+                    OdmAnnotation(id="ANN.C.REM", seqNum=2, transactionType="Remove"),
+                ),
+                subjects=(
+                    OdmSubjectData(subjectKey="SUBJ-REM", transactionType="Remove"),
+                    OdmSubjectData(
+                        subjectKey="SUBJ-ACT",
+                        annotations=(
+                            OdmAnnotation(id="ANN.S.REM", seqNum=1, transactionType="Remove"),
+                        ),
+                        studyEvents=(
+                            OdmStudyEventData(studyEventOID="SE.REM", transactionType="Remove"),
+                            OdmStudyEventData(
+                                studyEventOID="SE.EMPTY_AFTER_SANITIZE",
+                                annotations=(
+                                    OdmAnnotation(
+                                        id="ANN.SE.REM", seqNum=1, transactionType="Remove"
+                                    ),
+                                ),
+                                forms=(OdmFormData(formOID="VS", transactionType="Remove"),),
+                            ),
+                            OdmStudyEventData(
+                                studyEventOID="SE.ACT",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="REM",
+                                        transactionType="Remove",
+                                    ),
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="ONLY_REM_IG",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="99",
+                                                transactionType="Remove",
+                                            ),
+                                        ),
+                                    ),
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="ACT",
+                                        annotations=(
+                                            OdmAnnotation(
+                                                id="ANN.F.REM",
+                                                seqNum=1,
+                                                transactionType="Remove",
+                                            ),
+                                        ),
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="1",
+                                                transactionType="Remove",
+                                            ),
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="2",
+                                                annotations=(
+                                                    OdmAnnotation(
+                                                        id="ANN.IG.REM",
+                                                        seqNum=1,
+                                                        transactionType="Remove",
+                                                    ),
+                                                ),
+                                                items=(
+                                                    OdmItemData(
+                                                        itemOID="WEIGHT",
+                                                        value="60",
+                                                        annotations=(
+                                                            OdmAnnotation(
+                                                                id="ANN.IT.REM",
+                                                                seqNum=1,
+                                                                transactionType="Remove",
+                                                            ),
+                                                        ),
+                                                    ),
+                                                    OdmItemData(
+                                                        itemOID="HEIGHT",
+                                                        value="170",
+                                                        transactionType="Remove",
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        forms=(
+                            OdmFormData(
+                                formOID="VS",
+                                formRepeatKey="U_REM",
+                                transactionType="Remove",
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    merged = merge_odm_archives(prior, delta)
+    _assert_no_remove_nodes_in_odm_archive(merged)
+
+    assert len(merged.reference_data) == 1
+    ref = merged.reference_data[0]
+    assert [(a.id, a.seq_num) for a in ref.annotations] == [("ANN.R.KEEP", 1)]
+    assert [(ig.item_group_oid, ig.item_group_repeat_key) for ig in ref.item_groups] == [
+        ("IG.REF.ACT", "2")
+    ]
+    assert [it.item_oid for it in ref.item_groups[0].items] == ["WEIGHT"]
+
+    cd = merged.clinical_data[0]
+    assert [(a.id, a.seq_num) for a in cd.annotations] == [("ANN.C.KEEP", 1)]
+    assert [s.subject_key for s in cd.subjects] == ["SUBJ-ACT"]
+    subj = cd.subjects[0]
+    assert subj.annotations == ()
+    assert subj.forms == ()
+    assert [se.study_event_oid for se in subj.study_events] == ["SE.ACT"]
+    forms = subj.study_events[0].forms
+    assert [(f.form_oid, f.form_repeat_key) for f in forms] == [("VS", "ACT")]
+    assert forms[0].annotations == ()
+    assert [(ig.item_group_oid, ig.item_group_repeat_key) for ig in forms[0].item_groups] == [
+        ("IG.VS", "2")
+    ]
+    assert [it.item_oid for it in forms[0].item_groups[0].items] == ["WEIGHT"]
+    assert forms[0].item_groups[0].items[0].annotations == ()
+    assert validate_odm_xml(to_odm_xml(merged)) == []
+
+
+def test_merge_odm_archives_snapshot_empty_container_pruning_with_evidence() -> None:
+    """Forms and events holding only removed annotations are pruned, while those with signatures or audit records stay intact."""
+    from imednet.datadict import (
+        DataDictionary,
+        OdmAnnotation,
+        OdmArchive,
+        OdmAuditRecord,
+        OdmClinicalData,
+        OdmFormData,
+        OdmItemData,
+        OdmItemGroupData,
+        OdmSignature,
+        OdmStudyEventData,
+        OdmSubjectData,
+        merge_odm_archives,
+    )
+    from imednet.datadict.models import Form as DdForm
+    from imednet.datadict.models import Metadata as DdMetadata
+    from imednet.datadict.models import Variable as DdVariable
+
+    dd = DataDictionary(
+        metadata=DdMetadata(studyKey="S.EVID"),
+        forms=[
+            DdForm(
+                formKey="VS",
+                formName="Vital Signs",
+                variables=[DdVariable(variableName="WEIGHT", label="Weight", variableType="Float")],
+            )
+        ],
+    )
+    audit = OdmAuditRecord(
+        id="AR.1",
+        userOID="USR.1",
+        locationOID="LOC.1",
+        dateTimeStamp="2026-02-01T10:00:00Z",
+    )
+    sig = OdmSignature(
+        id="SIG.1",
+        userOID="USR.1",
+        locationOID="LOC.1",
+        signatureOID="SD.1",
+        dateTimeStamp="2026-02-01T10:05:00Z",
+    )
+
+    prior = OdmArchive(
+        fileOID="ODM.S.EVID",
+        fileType="Snapshot",
+        creationDateTime="2026-02-01T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.EVID",
+                metaDataVersionOID="MDV.001",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        studyEvents=(
+                            # Unmatched prior event with only a Remove annotation -> pruned
+                            OdmStudyEventData(
+                                studyEventOID="SE.PRIOR_ONLY_REM_ANN",
+                                annotations=(
+                                    OdmAnnotation(
+                                        id="ANN.SE.P", seqNum=1, transactionType="Remove"
+                                    ),
+                                ),
+                            ),
+                            # Matched event whose form & annotation are removed, no evidence -> pruned
+                            OdmStudyEventData(
+                                studyEventOID="SE.PRUNED",
+                                annotations=(OdmAnnotation(id="ANN.SE.1", seqNum=1, comment="x"),),
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="F1",
+                                        annotations=(
+                                            OdmAnnotation(id="ANN.F.1", seqNum=1, comment="x"),
+                                        ),
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="1",
+                                                items=(OdmItemData(itemOID="WEIGHT", value="70"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            # Matched event with audit_record and form with signature -> both kept
+                            OdmStudyEventData(
+                                studyEventOID="SE.KEPT_EVIDENCE",
+                                auditRecord=audit,
+                                annotations=(OdmAnnotation(id="ANN.SE.2", seqNum=1, comment="x"),),
+                                forms=(
+                                    # Unmatched prior form with only a Remove annotation -> pruned
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="PRIOR_REM_ANN",
+                                        annotations=(
+                                            OdmAnnotation(
+                                                id="ANN.F.P", seqNum=1, transactionType="Remove"
+                                            ),
+                                        ),
+                                    ),
+                                    # Matched form with signature -> kept even after IG & ann removed
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="SIGNED",
+                                        signature=sig,
+                                        annotations=(
+                                            OdmAnnotation(id="ANN.F.2", seqNum=1, comment="x"),
+                                        ),
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="2",
+                                                items=(OdmItemData(itemOID="WEIGHT", value="71"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    delta = OdmArchive(
+        fileOID="ODM.S.EVID",
+        fileType="Snapshot",
+        creationDateTime="2026-02-05T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.EVID",
+                metaDataVersionOID="MDV.001",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.PRUNED",
+                                annotations=(
+                                    OdmAnnotation(
+                                        id="ANN.SE.1", seqNum=1, transactionType="Remove"
+                                    ),
+                                ),
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="F1",
+                                        annotations=(
+                                            OdmAnnotation(
+                                                id="ANN.F.1", seqNum=1, transactionType="Remove"
+                                            ),
+                                        ),
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="1",
+                                                transactionType="Remove",
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            OdmStudyEventData(
+                                studyEventOID="SE.KEPT_EVIDENCE",
+                                annotations=(
+                                    OdmAnnotation(
+                                        id="ANN.SE.2", seqNum=1, transactionType="Remove"
+                                    ),
+                                ),
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="SIGNED",
+                                        annotations=(
+                                            OdmAnnotation(
+                                                id="ANN.F.2", seqNum=1, transactionType="Remove"
+                                            ),
+                                        ),
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="2",
+                                                transactionType="Remove",
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    merged = merge_odm_archives(prior, delta)
+    _assert_no_remove_nodes_in_odm_archive(merged)
+
+    events = merged.clinical_data[0].subjects[0].study_events
+    assert [se.study_event_oid for se in events] == ["SE.KEPT_EVIDENCE"]
+    kept_se = events[0]
+    assert kept_se.audit_record == audit
+    assert kept_se.annotations == ()
+    assert [(f.form_oid, f.form_repeat_key) for f in kept_se.forms] == [("VS", "SIGNED")]
+    assert kept_se.forms[0].signature == sig
+    assert kept_se.forms[0].annotations == ()
+    assert kept_se.forms[0].item_groups == ()
+
+
+def test_merge_odm_archives_transactional_retains_delta_remove_and_compliance_pools() -> None:
+    """Transactional merges retain delta Remove nodes across clinical, reference, and annotation layers."""
+    from imednet.datadict import (
+        DataDictionary,
+        OdmAnnotation,
+        OdmArchive,
+        OdmAuditRecord,
+        OdmClinicalData,
+        OdmFormData,
+        OdmItemData,
+        OdmItemGroupData,
+        OdmReferenceData,
+        OdmSignature,
+        OdmStudyEventData,
+        OdmSubjectData,
+        merge_odm_archives,
+        to_odm_xml,
+        validate_odm_xml,
+    )
+    from imednet.datadict.models import Form as DdForm
+    from imednet.datadict.models import Metadata as DdMetadata
+    from imednet.datadict.models import Variable as DdVariable
+
+    dd = DataDictionary(
+        metadata=DdMetadata(studyKey="S.TX"),
+        forms=[
+            DdForm(
+                formKey="VS",
+                formName="Vital Signs",
+                variables=[DdVariable(variableName="WEIGHT", label="Weight", variableType="Float")],
+            )
+        ],
+    )
+    audit = OdmAuditRecord(
+        id="AR.TX.1",
+        userOID="USR.1",
+        locationOID="LOC.1",
+        dateTimeStamp="2026-02-01T10:00:00Z",
+    )
+    sig = OdmSignature(
+        id="SIG.TX.1",
+        userOID="USR.1",
+        locationOID="LOC.1",
+        signatureOID="SD.1",
+        dateTimeStamp="2026-02-01T10:05:00Z",
+    )
+
+    prior = OdmArchive(
+        fileOID="ODM.S.TX",
+        fileType="Transactional",
+        creationDateTime="2026-02-01T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.TX",
+                metaDataVersionOID="MDV.001",
+                auditRecords=(audit,),
+                signatures=(sig,),
+                annotations=(OdmAnnotation(id="ANN.REF.1", seqNum=1, comment="Ref"),),
+                itemGroups=(
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF",
+                        itemGroupRepeatKey=None,
+                        items=(OdmItemData(itemOID="WEIGHT", value="10"),),
+                    ),
+                ),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.TX",
+                metaDataVersionOID="MDV.001",
+                auditRecords=(audit,),
+                signatures=(sig,),
+                annotations=(OdmAnnotation(id="ANN.C.1", seqNum=1, comment="Clin"),),
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.V1",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        itemGroups=(
+                                            OdmItemGroupData(
+                                                itemGroupOID="IG.VS",
+                                                itemGroupRepeatKey="1",
+                                                items=(OdmItemData(itemOID="WEIGHT", value="70"),),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    delta = OdmArchive(
+        fileOID="ODM.S.TX",
+        fileType="Transactional",
+        creationDateTime="2026-02-05T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.TX",
+                metaDataVersionOID="MDV.001",
+                annotations=(OdmAnnotation(id="ANN.REF.1", seqNum=1, transactionType="Remove"),),
+                itemGroups=(
+                    OdmItemGroupData(
+                        itemGroupOID="IG.REF",
+                        itemGroupRepeatKey=None,
+                        transactionType="Remove",
+                    ),
+                ),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.TX",
+                metaDataVersionOID="MDV.001",
+                annotations=(OdmAnnotation(id="ANN.C.1", seqNum=1, transactionType="Remove"),),
+                subjects=(
+                    OdmSubjectData(subjectKey="SUBJ-1", transactionType="Remove"),
+                    OdmSubjectData(subjectKey="SUBJ-2", transactionType="Remove"),
+                ),
+            ),
+        ),
+    )
+
+    merged = merge_odm_archives(prior, delta)
+    assert merged.file_type == "Transactional"
+    cd = merged.clinical_data[0]
+    assert [ar.id for ar in cd.audit_records] == ["AR.TX.1"]
+    assert [s.id for s in cd.signatures] == ["SIG.TX.1"]
+    assert [(a.id, a.transaction_type) for a in cd.annotations] == [("ANN.C.1", "Remove")]
+    assert [(s.subject_key, s.transaction_type) for s in cd.subjects] == [
+        ("SUBJ-1", "Remove"),
+        ("SUBJ-2", "Remove"),
+    ]
+    ref = merged.reference_data[0]
+    assert [(a.id, a.transaction_type) for a in ref.annotations] == [("ANN.REF.1", "Remove")]
+    assert [(ig.item_group_oid, ig.transaction_type) for ig in ref.item_groups] == [
+        ("IG.REF", "Remove")
+    ]
+    assert validate_odm_xml(to_odm_xml(merged)) == []
+
+
+def test_count_odm_archive_item_groups_matches_emitted_xml() -> None:
+    """_count_odm_archive_item_groups matches emitted ItemGroupData elements for unmerged, merged Snapshot, and Transactional archives."""
+    import io
+    import xml.etree.ElementTree as ET
+
+    from imednet.datadict import (
+        DataDictionary,
+        OdmArchive,
+        OdmClinicalData,
+        OdmFormData,
+        OdmItemData,
+        OdmItemGroupData,
+        OdmReferenceData,
+        OdmStudyEventData,
+        OdmSubjectData,
+        merge_odm_archives,
+        write_odm_xml_stream,
+    )
+    from imednet.datadict.models import Form as DdForm
+    from imednet.datadict.models import Metadata as DdMetadata
+    from imednet.datadict.models import Variable as DdVariable
+    from imednet.integrations.cdisc_export import _count_odm_archive_item_groups
+
+    dd = DataDictionary(
+        metadata=DdMetadata(studyKey="S.CNT"),
+        forms=[
+            DdForm(
+                formKey="VS",
+                formName="Vital Signs",
+                variables=[DdVariable(variableName="WEIGHT", label="Weight", variableType="Float")],
+            )
+        ],
+    )
+    ig_active = OdmItemGroupData(
+        itemGroupOID="IG.VS",
+        itemGroupRepeatKey="1",
+        items=(OdmItemData(itemOID="WEIGHT", value="70"),),
+    )
+    ig_remove = OdmItemGroupData(
+        itemGroupOID="IG.VS",
+        itemGroupRepeatKey="2",
+        transactionType="Remove",
+        items=(OdmItemData(itemOID="WEIGHT", value="71"),),
+    )
+
+    unmerged_snapshot = OdmArchive(
+        fileOID="ODM.S.CNT",
+        fileType="Snapshot",
+        creationDateTime="2026-02-01T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.CNT",
+                metaDataVersionOID="MDV.001",
+                itemGroups=(ig_active, ig_remove),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.CNT",
+                metaDataVersionOID="MDV.001",
+                subjects=(
+                    # Removed subject with active child IG -> 0 counted
+                    OdmSubjectData(
+                        subjectKey="SUBJ-REM",
+                        transactionType="Remove",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.V1",
+                                forms=(OdmFormData(formOID="VS", itemGroups=(ig_active,)),),
+                            ),
+                        ),
+                    ),
+                    OdmSubjectData(
+                        subjectKey="SUBJ-ACT",
+                        studyEvents=(
+                            # Removed event with active child IG -> 0 counted
+                            OdmStudyEventData(
+                                studyEventOID="SE.REM",
+                                transactionType="Remove",
+                                forms=(OdmFormData(formOID="VS", itemGroups=(ig_active,)),),
+                            ),
+                            OdmStudyEventData(
+                                studyEventOID="SE.ACT",
+                                forms=(
+                                    # Removed form with active child IG -> 0 counted
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="REM",
+                                        transactionType="Remove",
+                                        itemGroups=(ig_active,),
+                                    ),
+                                    # Active form with 1 active + 1 Remove IG -> 1 counted
+                                    OdmFormData(
+                                        formOID="VS",
+                                        formRepeatKey="ACT",
+                                        itemGroups=(ig_active, ig_remove),
+                                    ),
+                                ),
+                            ),
+                        ),
+                        forms=(
+                            # Removed unscheduled form with active IG -> 0 counted
+                            OdmFormData(
+                                formOID="VS",
+                                formRepeatKey="U_REM",
+                                transactionType="Remove",
+                                itemGroups=(ig_active,),
+                            ),
+                            # Active unscheduled form with 1 active + 1 Remove IG -> 1 counted
+                            OdmFormData(
+                                formOID="VS",
+                                formRepeatKey="U_ACT",
+                                itemGroups=(ig_active, ig_remove),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    def _emitted_ig_count(archive: OdmArchive) -> int:
+        buf = io.StringIO()
+        write_odm_xml_stream(archive, buf)
+        root = ET.fromstring(buf.getvalue())
+        return sum(1 for elem in root.iter() if elem.tag.endswith("}ItemGroupData"))
+
+    # 1 reference active + 1 scheduled clinical active + 1 unscheduled clinical active = 3
+    assert _count_odm_archive_item_groups(unmerged_snapshot) == 3
+    assert _emitted_ig_count(unmerged_snapshot) == 3
+
+    # Transactional counts every ItemGroupData (2 ref + 8 clinical = 10)
+    unmerged_tx = unmerged_snapshot.model_copy(update={"file_type": "Transactional"})
+    assert _count_odm_archive_item_groups(unmerged_tx) == 10
+    assert _emitted_ig_count(unmerged_tx) == 10
+
+    # Merged Snapshot where delta removes all prior records -> 0 counted and 0 emitted
+    prior_repro = OdmArchive(
+        fileOID="ODM.S.REPRO",
+        fileType="Snapshot",
+        creationDateTime="2026-02-01T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.CNT",
+                metaDataVersionOID="MDV.001",
+                itemGroups=(ig_active,),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.CNT",
+                metaDataVersionOID="MDV.001",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.V1",
+                                forms=(OdmFormData(formOID="VS", itemGroups=(ig_active,)),),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    delta_repro = OdmArchive(
+        fileOID="ODM.S.REPRO",
+        fileType="Snapshot",
+        creationDateTime="2026-02-05T12:00:00Z",
+        metaDataVersionOID="MDV.001",
+        dataDictionary=dd,
+        referenceData=(
+            OdmReferenceData(
+                studyOID="S.CNT",
+                metaDataVersionOID="MDV.001",
+                itemGroups=(ig_active.model_copy(update={"transaction_type": "Remove"}),),
+            ),
+        ),
+        clinicalData=(
+            OdmClinicalData(
+                studyOID="S.CNT",
+                metaDataVersionOID="MDV.001",
+                subjects=(
+                    OdmSubjectData(
+                        subjectKey="SUBJ-1",
+                        studyEvents=(
+                            OdmStudyEventData(
+                                studyEventOID="SE.V1",
+                                forms=(
+                                    OdmFormData(
+                                        formOID="VS",
+                                        itemGroups=(
+                                            ig_active.model_copy(
+                                                update={"transaction_type": "Remove"}
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    merged_repro = merge_odm_archives(prior_repro, delta_repro)
+    _assert_no_remove_nodes_in_odm_archive(merged_repro)
+    assert _count_odm_archive_item_groups(merged_repro) == 0
+    assert _emitted_ig_count(merged_repro) == 0
+
+
+def test_odm_archive_sink_flush_snapshot_manifest_row_count_matches_emitted_xml(
+    tmp_path: Path,
+) -> None:
+    """_OdmArchiveSink.flush passes validate_odm_xml and writes manifest row_count matching emitted ItemGroupData count."""
+    import json
+    import xml.etree.ElementTree as ET
+
+    from imednet.datadict import (
+        OdmItemData,
+        OdmItemGroupData,
+        OdmReferenceData,
+        validate_odm_xml,
+    )
+    from imednet.integrations.cdisc_export import _OdmArchiveSink
+
+    study = Study(study_key="S_FLUSH_CNT", study_name="Flush Count Study")
+    forms = [Form(form_id=1, form_key="VS", form_name="Vital Signs")]
+    variables = [
+        Variable(
+            variable_id=1,
+            variable_name="WEIGHT",
+            label="Weight",
+            variable_type="float",
+            form_id=1,
+            form_key="VS",
+        )
+    ]
+    subjects = [Subject(subject_key="SUBJ-1", site_id=1, site_name="Site 1")]
+
+    sdk = MagicMock()
+    sdk.studies.list.return_value = [study]
+    sdk.forms.list.return_value = forms
+    sdk.variables.list.return_value = variables
+    sdk.intervals.list.return_value = []
+    sdk.sites.list.return_value = []
+    sdk.users.list.return_value = []
+    sdk.subjects.list.return_value = subjects
+    sdk.visits.list.return_value = []
+    sdk.record_revisions.list.return_value = []
+    sdk.queries.list.return_value = []
+
+    rec1 = Record(
+        record_id=101,
+        study_key="S_FLUSH_CNT",
+        subject_key="SUBJ-1",
+        site_id=1,
+        form_id=1,
+        form_key="VS",
+        record_data={"WEIGHT": 70.5},
+    )
+    rec2 = Record(
+        record_id=102,
+        study_key="S_FLUSH_CNT",
+        subject_key="SUBJ-1",
+        site_id=1,
+        form_id=1,
+        form_key="VS",
+        record_data={"WEIGHT": 72.0},
+    )
+
+    ref_prior = (
+        OdmReferenceData(
+            studyOID="S_FLUSH_CNT",
+            metaDataVersionOID="MDV.001",
+            itemGroups=(
+                OdmItemGroupData(
+                    itemGroupOID="IG.REF.LAB",
+                    itemGroupRepeatKey="R1",
+                    items=(OdmItemData(itemOID="WEIGHT", value="10"),),
+                ),
+            ),
+        ),
+    )
+    ref_delta_remove = (
+        OdmReferenceData(
+            studyOID="S_FLUSH_CNT",
+            metaDataVersionOID="MDV.001",
+            itemGroups=(
+                OdmItemGroupData(
+                    itemGroupOID="IG.REF.LAB",
+                    itemGroupRepeatKey="R1",
+                    transactionType="Remove",
+                ),
+            ),
+        ),
+    )
+
+    odm_path = tmp_path / "study.odm.xml"
+    manifest_path = tmp_path / "manifest.jsonl"
+    cfg = SinkConfig(
+        study_key="S_FLUSH_CNT",
+        incremental=True,
+        idempotent=True,
+        mask_phi=False,
+        include_deleted=False,
+    )
+
+    sink1 = _OdmArchiveSink(
+        sdk,
+        "S_FLUSH_CNT",
+        odm_path,
+        cfg,
+        reference_data=ref_prior,
+        manifest_path=str(manifest_path),
+    )
+    sink1.write_batch([rec1, rec2], batch_id="b1")
+    sink1.flush()
+
+    # Incremental Snapshot flush: rec2 is voided and reference item group is removed by delta Remove
+    sink2 = _OdmArchiveSink(
+        sdk,
+        "S_FLUSH_CNT",
+        odm_path,
+        cfg,
+        reference_data=ref_delta_remove,
+        manifest_path=str(manifest_path),
+    )
+    sink2.reconcile_deleted([rec2], batch_id="b2")
+    sink2.flush()
+
+    assert validate_odm_xml(odm_path) == []
+    xml_text = odm_path.read_text(encoding="utf-8")
+    assert 'FileType="Snapshot"' in xml_text
+    assert 'TransactionType="Remove"' not in xml_text
+    root = ET.fromstring(xml_text)
+    emitted_ig_count = sum(1 for elem in root.iter() if elem.tag.endswith("}ItemGroupData"))
+    assert emitted_ig_count == 1
+
+    manifest_entries = [
+        json.loads(line)
+        for line in manifest_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(manifest_entries) == 2
+    assert manifest_entries[-1]["row_count"] == emitted_ig_count
