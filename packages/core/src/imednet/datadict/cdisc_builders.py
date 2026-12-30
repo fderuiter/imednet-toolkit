@@ -2403,18 +2403,80 @@ def _merge_pool_entries(
 def _merge_annotation_entries(
     prior_entries: Sequence[OdmAnnotation],
     delta_entries: Sequence[OdmAnnotation],
+    *,
+    filter_removed: bool = False,
 ) -> tuple[OdmAnnotation, ...]:
     """Union ``OdmAnnotation`` entries and assign unique 1-based ``seq_num`` values."""
-    merged = _merge_pool_entries(prior_entries, delta_entries)
+    if not filter_removed:
+        merged_all = _merge_pool_entries(prior_entries, delta_entries)
+        return tuple(
+            ann if ann.seq_num == idx else ann.model_copy(update={"seq_num": idx})
+            for idx, ann in enumerate(merged_all, start=1)
+        )
+
+    merged: list[OdmAnnotation | None] = [
+        entry for entry in prior_entries if entry.transaction_type != "Remove"
+    ]
+    idx_by_id: dict[str, int] = {
+        entry.id: i for i, entry in enumerate(merged) if entry is not None and entry.id is not None
+    }
+    for d_entry in delta_entries:
+        if d_entry.transaction_type == "Remove":
+            if d_entry.id is not None:
+                existing_idx = idx_by_id.pop(d_entry.id, None)
+                if existing_idx is not None:
+                    merged[existing_idx] = None
+            else:
+                for i, entry in enumerate(merged):
+                    if entry is not None and entry.id is None and entry.seq_num == d_entry.seq_num:
+                        merged[i] = None
+            continue
+        if d_entry.id is not None:
+            if d_entry.id in idx_by_id:
+                merged[idx_by_id[d_entry.id]] = d_entry
+            else:
+                idx_by_id[d_entry.id] = len(merged)
+                merged.append(d_entry)
+        elif d_entry not in merged:
+            merged.append(d_entry)
+
+    active = [entry for entry in merged if entry is not None]
     return tuple(
         ann if ann.seq_num == idx else ann.model_copy(update={"seq_num": idx})
-        for idx, ann in enumerate(merged, start=1)
+        for idx, ann in enumerate(active, start=1)
     )
+
+
+def _prune_removed_items_sequence(
+    items: Sequence[OdmItemData],
+    *,
+    filter_removed: bool,
+) -> tuple[OdmItemData, ...]:
+    """Prune ``Remove`` items and inline ``Remove`` item annotations when *filter_removed* is True."""
+    if not filter_removed:
+        return tuple(items)
+    pruned: list[OdmItemData] = []
+    for item in items:
+        if item.transaction_type == "Remove":
+            continue
+        filtered_anns = (
+            _merge_annotation_entries(item.annotations, (), filter_removed=True)
+            if item.annotations
+            else item.annotations
+        )
+        pruned.append(
+            item
+            if filtered_anns == item.annotations
+            else item.model_copy(update={"annotations": filtered_anns})
+        )
+    return tuple(pruned)
 
 
 def _merge_item_group_entry(
     prior_ig: OdmItemGroupData,
     delta_ig: OdmItemGroupData,
+    *,
+    filter_removed: bool = False,
 ) -> OdmItemGroupData:
     """Merge a matching delta ``OdmItemGroupData`` onto *prior_ig*, preserving omitted metadata."""
     return prior_ig.model_copy(
@@ -2437,8 +2499,15 @@ def _merge_item_group_entry(
             "signature": (
                 delta_ig.signature if delta_ig.signature is not None else prior_ig.signature
             ),
-            "annotations": _merge_annotation_entries(prior_ig.annotations, delta_ig.annotations),
-            "items": delta_ig.items,
+            "annotations": _merge_annotation_entries(
+                prior_ig.annotations,
+                delta_ig.annotations,
+                filter_removed=filter_removed,
+            ),
+            "items": _prune_removed_items_sequence(
+                delta_ig.items,
+                filter_removed=filter_removed,
+            ),
         }
     )
 
@@ -2460,11 +2529,50 @@ def _prune_removed_items(
     *,
     filter_removed: bool,
 ) -> OdmItemGroupData:
-    if not filter_removed or not any(it.transaction_type == "Remove" for it in ig.items):
+    if not filter_removed:
         return ig
-    return ig.model_copy(
-        update={"items": tuple(it for it in ig.items if it.transaction_type != "Remove")}
+    pruned_items = _prune_removed_items_sequence(ig.items, filter_removed=True)
+    pruned_anns = (
+        _merge_annotation_entries(ig.annotations, (), filter_removed=True)
+        if ig.annotations
+        else ig.annotations
     )
+    if pruned_items == ig.items and pruned_anns == ig.annotations:
+        return ig
+    return ig.model_copy(update={"items": pruned_items, "annotations": pruned_anns})
+
+
+def _apply_delta_item_groups(
+    prior_kept: Sequence[OdmItemGroupData],
+    delta_igs: Sequence[OdmItemGroupData],
+    *,
+    filter_removed: bool = False,
+) -> tuple[OdmItemGroupData, ...]:
+    """Apply delta item-group upserts and Snapshot removals onto *prior_kept*."""
+    merged: list[OdmItemGroupData | None] = list(prior_kept)
+    idx_by_key: dict[tuple[str, str | None], int] = {
+        (ig.item_group_oid, ig.item_group_repeat_key): i
+        for i, ig in enumerate(merged)
+        if ig is not None
+    }
+    for d_ig in delta_igs:
+        key = (d_ig.item_group_oid, d_ig.item_group_repeat_key)
+        if filter_removed and d_ig.transaction_type == "Remove":
+            existing_idx = idx_by_key.pop(key, None)
+            if existing_idx is not None:
+                merged[existing_idx] = None
+            continue
+        if key in idx_by_key:
+            idx = idx_by_key[key]
+            prior_match = merged[idx]
+            if prior_match is not None:
+                merged[idx] = _merge_item_group_entry(
+                    prior_match, d_ig, filter_removed=filter_removed
+                )
+        else:
+            idx_by_key[key] = len(merged)
+            merged.append(_prune_removed_items(d_ig, filter_removed=filter_removed))
+    return tuple(ig for ig in merged if ig is not None)
 
 
 def _has_form_evidence(fd: OdmFormData) -> bool:
@@ -2493,23 +2601,12 @@ def _merge_item_group_lists(
     filter_removed: bool = False,
 ) -> tuple[OdmItemGroupData, ...]:
     """Prune excluded prior item groups and upsert delta item groups in order."""
-    merged: list[OdmItemGroupData] = [
+    prior_kept = [
         _prune_removed_items(ig, filter_removed=filter_removed)
         for ig in prior_igs
         if not _is_excluded_item_group(ig, excluded_ids, filter_removed=filter_removed)
     ]
-    idx_by_key: dict[tuple[str, str | None], int] = {
-        (ig.item_group_oid, ig.item_group_repeat_key): i for i, ig in enumerate(merged)
-    }
-    for d_ig in delta_igs:
-        key = (d_ig.item_group_oid, d_ig.item_group_repeat_key)
-        if key in idx_by_key:
-            idx = idx_by_key[key]
-            merged[idx] = _merge_item_group_entry(merged[idx], d_ig)
-        else:
-            idx_by_key[key] = len(merged)
-            merged.append(d_ig)
-    return tuple(merged)
+    return _apply_delta_item_groups(prior_kept, delta_igs, filter_removed=filter_removed)
 
 
 def _merge_form_lists(
@@ -2533,50 +2630,84 @@ def _merge_form_lists(
         d_fd = delta_by_key.get(key)
         if d_fd is not None:
             handled_keys.add(key)
+            if filter_removed and d_fd.transaction_type == "Remove":
+                continue
             new_igs = _merge_item_group_lists(
                 p_fd.item_groups, d_fd.item_groups, excluded_ids, filter_removed=filter_removed
             )
-            merged.append(
-                p_fd.model_copy(
-                    update={
-                        "transaction_type": (
-                            d_fd.transaction_type
-                            if d_fd.transaction_type is not None
-                            else p_fd.transaction_type
-                        ),
-                        "signature_id": (
-                            d_fd.signature_id
-                            if d_fd.signature_id is not None
-                            else p_fd.signature_id
-                        ),
-                        "audit_record": (
-                            d_fd.audit_record
-                            if d_fd.audit_record is not None
-                            else p_fd.audit_record
-                        ),
-                        "signature": (
-                            d_fd.signature if d_fd.signature is not None else p_fd.signature
-                        ),
-                        "annotations": _merge_annotation_entries(
-                            p_fd.annotations, d_fd.annotations
-                        ),
-                        "item_groups": new_igs,
-                    }
-                )
+            new_anns = _merge_annotation_entries(
+                p_fd.annotations, d_fd.annotations, filter_removed=filter_removed
             )
+            updated_fd = p_fd.model_copy(
+                update={
+                    "transaction_type": (
+                        d_fd.transaction_type
+                        if d_fd.transaction_type is not None
+                        else p_fd.transaction_type
+                    ),
+                    "signature_id": (
+                        d_fd.signature_id if d_fd.signature_id is not None else p_fd.signature_id
+                    ),
+                    "audit_record": (
+                        d_fd.audit_record if d_fd.audit_record is not None else p_fd.audit_record
+                    ),
+                    "signature": (d_fd.signature if d_fd.signature is not None else p_fd.signature),
+                    "annotations": new_anns,
+                    "item_groups": new_igs,
+                }
+            )
+            had_content = bool(
+                p_fd.item_groups or d_fd.item_groups or p_fd.annotations or d_fd.annotations
+            )
+            if (
+                filter_removed
+                and had_content
+                and not new_igs
+                and not _has_form_evidence(updated_fd)
+            ):
+                continue
+            merged.append(updated_fd)
         else:
             pruned_igs = _merge_item_group_lists(
                 p_fd.item_groups, (), excluded_ids, filter_removed=filter_removed
             )
-            if pruned_igs == p_fd.item_groups:
+            pruned_anns = (
+                _merge_annotation_entries(p_fd.annotations, (), filter_removed=True)
+                if filter_removed and p_fd.annotations
+                else p_fd.annotations
+            )
+            if pruned_igs == p_fd.item_groups and pruned_anns == p_fd.annotations:
                 merged.append(p_fd)
-            elif pruned_igs or _has_form_evidence(p_fd):
-                merged.append(p_fd.model_copy(update={"item_groups": pruned_igs}))
+            else:
+                updated_fd = p_fd.model_copy(
+                    update={"item_groups": pruned_igs, "annotations": pruned_anns}
+                )
+                if pruned_igs or _has_form_evidence(updated_fd):
+                    merged.append(updated_fd)
 
     for d_fd in delta_forms:
         key = (d_fd.form_oid, d_fd.form_repeat_key)
-        if key not in handled_keys:
+        if key in handled_keys:
+            continue
+        if not filter_removed:
             merged.append(d_fd)
+            continue
+        if d_fd.transaction_type == "Remove":
+            continue
+        sanitized_igs = _merge_item_group_lists((), d_fd.item_groups, set(), filter_removed=True)
+        sanitized_anns = (
+            _merge_annotation_entries((), d_fd.annotations, filter_removed=True)
+            if d_fd.annotations
+            else d_fd.annotations
+        )
+        if sanitized_igs == d_fd.item_groups and sanitized_anns == d_fd.annotations:
+            merged.append(d_fd)
+        else:
+            updated_fd = d_fd.model_copy(
+                update={"item_groups": sanitized_igs, "annotations": sanitized_anns}
+            )
+            if sanitized_igs or _has_form_evidence(updated_fd):
+                merged.append(updated_fd)
 
     return tuple(merged)
 
@@ -2602,50 +2733,82 @@ def _merge_study_event_lists(
         d_se = delta_by_key.get(key)
         if d_se is not None:
             handled_keys.add(key)
+            if filter_removed and d_se.transaction_type == "Remove":
+                continue
             new_forms = _merge_form_lists(
                 p_se.forms, d_se.forms, excluded_ids, filter_removed=filter_removed
             )
-            merged.append(
-                p_se.model_copy(
-                    update={
-                        "transaction_type": (
-                            d_se.transaction_type
-                            if d_se.transaction_type is not None
-                            else p_se.transaction_type
-                        ),
-                        "signature_id": (
-                            d_se.signature_id
-                            if d_se.signature_id is not None
-                            else p_se.signature_id
-                        ),
-                        "audit_record": (
-                            d_se.audit_record
-                            if d_se.audit_record is not None
-                            else p_se.audit_record
-                        ),
-                        "signature": (
-                            d_se.signature if d_se.signature is not None else p_se.signature
-                        ),
-                        "annotations": _merge_annotation_entries(
-                            p_se.annotations, d_se.annotations
-                        ),
-                        "forms": new_forms,
-                    }
-                )
+            new_anns = _merge_annotation_entries(
+                p_se.annotations, d_se.annotations, filter_removed=filter_removed
             )
+            updated_se = p_se.model_copy(
+                update={
+                    "transaction_type": (
+                        d_se.transaction_type
+                        if d_se.transaction_type is not None
+                        else p_se.transaction_type
+                    ),
+                    "signature_id": (
+                        d_se.signature_id if d_se.signature_id is not None else p_se.signature_id
+                    ),
+                    "audit_record": (
+                        d_se.audit_record if d_se.audit_record is not None else p_se.audit_record
+                    ),
+                    "signature": (d_se.signature if d_se.signature is not None else p_se.signature),
+                    "annotations": new_anns,
+                    "forms": new_forms,
+                }
+            )
+            had_content = bool(p_se.forms or d_se.forms or p_se.annotations or d_se.annotations)
+            if (
+                filter_removed
+                and had_content
+                and not new_forms
+                and not _has_event_evidence(updated_se)
+            ):
+                continue
+            merged.append(updated_se)
         else:
             pruned_forms = _merge_form_lists(
                 p_se.forms, (), excluded_ids, filter_removed=filter_removed
             )
-            if pruned_forms == p_se.forms:
+            pruned_anns = (
+                _merge_annotation_entries(p_se.annotations, (), filter_removed=True)
+                if filter_removed and p_se.annotations
+                else p_se.annotations
+            )
+            if pruned_forms == p_se.forms and pruned_anns == p_se.annotations:
                 merged.append(p_se)
-            elif pruned_forms or _has_event_evidence(p_se):
-                merged.append(p_se.model_copy(update={"forms": pruned_forms}))
+            else:
+                updated_se = p_se.model_copy(
+                    update={"forms": pruned_forms, "annotations": pruned_anns}
+                )
+                if pruned_forms or _has_event_evidence(updated_se):
+                    merged.append(updated_se)
 
     for d_se in delta_events:
         key = (d_se.study_event_oid, d_se.study_event_repeat_key)
-        if key not in handled_keys:
+        if key in handled_keys:
+            continue
+        if not filter_removed:
             merged.append(d_se)
+            continue
+        if d_se.transaction_type == "Remove":
+            continue
+        sanitized_forms = _merge_form_lists((), d_se.forms, set(), filter_removed=True)
+        sanitized_anns = (
+            _merge_annotation_entries((), d_se.annotations, filter_removed=True)
+            if d_se.annotations
+            else d_se.annotations
+        )
+        if sanitized_forms == d_se.forms and sanitized_anns == d_se.annotations:
+            merged.append(d_se)
+        else:
+            updated_se = d_se.model_copy(
+                update={"forms": sanitized_forms, "annotations": sanitized_anns}
+            )
+            if sanitized_forms or _has_event_evidence(updated_se):
+                merged.append(updated_se)
 
     return tuple(merged)
 
@@ -2668,6 +2831,8 @@ def _merge_subject_lists(
         d_subj = delta_by_key.get(p_subj.subject_key)
         if d_subj is not None:
             handled_keys.add(p_subj.subject_key)
+            if filter_removed and d_subj.transaction_type == "Remove":
+                continue
             new_events = _merge_study_event_lists(
                 p_subj.study_events,
                 d_subj.study_events,
@@ -2709,7 +2874,9 @@ def _merge_subject_lists(
                             d_subj.signature if d_subj.signature is not None else p_subj.signature
                         ),
                         "annotations": _merge_annotation_entries(
-                            p_subj.annotations, d_subj.annotations
+                            p_subj.annotations,
+                            d_subj.annotations,
+                            filter_removed=filter_removed,
                         ),
                         "study_events": new_events,
                         "forms": new_forms,
@@ -2723,16 +2890,61 @@ def _merge_subject_lists(
             pruned_forms = _merge_form_lists(
                 p_subj.forms, (), excluded_ids, filter_removed=filter_removed
             )
-            if pruned_events == p_subj.study_events and pruned_forms == p_subj.forms:
+            pruned_anns = (
+                _merge_annotation_entries(p_subj.annotations, (), filter_removed=True)
+                if filter_removed and p_subj.annotations
+                else p_subj.annotations
+            )
+            if (
+                pruned_events == p_subj.study_events
+                and pruned_forms == p_subj.forms
+                and pruned_anns == p_subj.annotations
+            ):
                 merged.append(p_subj)
             else:
                 merged.append(
-                    p_subj.model_copy(update={"study_events": pruned_events, "forms": pruned_forms})
+                    p_subj.model_copy(
+                        update={
+                            "study_events": pruned_events,
+                            "forms": pruned_forms,
+                            "annotations": pruned_anns,
+                        }
+                    )
                 )
 
     for d_subj in delta_subjects:
-        if d_subj.subject_key not in handled_keys:
+        if d_subj.subject_key in handled_keys:
+            continue
+        if not filter_removed:
             merged.append(d_subj)
+            continue
+        if d_subj.transaction_type == "Remove":
+            continue
+        sanitized_events = _merge_study_event_lists(
+            (), d_subj.study_events, set(), filter_removed=True
+        )
+        sanitized_forms = _merge_form_lists((), d_subj.forms, set(), filter_removed=True)
+        sanitized_anns = (
+            _merge_annotation_entries((), d_subj.annotations, filter_removed=True)
+            if d_subj.annotations
+            else d_subj.annotations
+        )
+        if (
+            sanitized_events == d_subj.study_events
+            and sanitized_forms == d_subj.forms
+            and sanitized_anns == d_subj.annotations
+        ):
+            merged.append(d_subj)
+        else:
+            merged.append(
+                d_subj.model_copy(
+                    update={
+                        "study_events": sanitized_events,
+                        "forms": sanitized_forms,
+                        "annotations": sanitized_anns,
+                    }
+                )
+            )
 
     return tuple(merged)
 
@@ -2770,7 +2982,9 @@ def _merge_clinical_data(
                         ),
                         "signatures": _merge_pool_entries(p_cd.signatures, d_cd.signatures),
                         "annotations": _merge_annotation_entries(
-                            p_cd.annotations, d_cd.annotations
+                            p_cd.annotations,
+                            d_cd.annotations,
+                            filter_removed=filter_removed,
                         ),
                     }
                 )
@@ -2779,15 +2993,41 @@ def _merge_clinical_data(
             pruned_subjects = _merge_subject_lists(
                 p_cd.subjects, (), excluded_ids, filter_removed=filter_removed
             )
-            if pruned_subjects == p_cd.subjects:
+            pruned_anns = (
+                _merge_annotation_entries(p_cd.annotations, (), filter_removed=True)
+                if filter_removed and p_cd.annotations
+                else p_cd.annotations
+            )
+            if pruned_subjects == p_cd.subjects and pruned_anns == p_cd.annotations:
                 merged.append(p_cd)
             else:
-                merged.append(p_cd.model_copy(update={"subjects": pruned_subjects}))
+                merged.append(
+                    p_cd.model_copy(
+                        update={"subjects": pruned_subjects, "annotations": pruned_anns}
+                    )
+                )
 
     for d_cd in delta_clinical:
         key = (d_cd.study_oid, d_cd.metadata_version_oid)
-        if key not in handled_keys:
+        if key in handled_keys:
+            continue
+        if not filter_removed:
             merged.append(d_cd)
+            continue
+        sanitized_subjects = _merge_subject_lists((), d_cd.subjects, set(), filter_removed=True)
+        sanitized_anns = (
+            _merge_annotation_entries((), d_cd.annotations, filter_removed=True)
+            if d_cd.annotations
+            else d_cd.annotations
+        )
+        if sanitized_subjects == d_cd.subjects and sanitized_anns == d_cd.annotations:
+            merged.append(d_cd)
+        else:
+            merged.append(
+                d_cd.model_copy(
+                    update={"subjects": sanitized_subjects, "annotations": sanitized_anns}
+                )
+            )
 
     return tuple(merged)
 
@@ -2838,18 +3078,7 @@ def _merge_reference_data(
             ):
                 continue
             kept.append(_prune_removed_items(ig, filter_removed=filter_removed))
-        idx_by_key: dict[tuple[str, str | None], int] = {
-            (ig.item_group_oid, ig.item_group_repeat_key): i for i, ig in enumerate(kept)
-        }
-        for d_ig in d_igs:
-            key = (d_ig.item_group_oid, d_ig.item_group_repeat_key)
-            if key in idx_by_key:
-                idx = idx_by_key[key]
-                kept[idx] = _merge_item_group_entry(kept[idx], d_ig)
-            else:
-                idx_by_key[key] = len(kept)
-                kept.append(d_ig)
-        return tuple(kept)
+        return _apply_delta_item_groups(kept, d_igs, filter_removed=filter_removed)
 
     for p_ref in prior_refs:
         key = (p_ref.study_oid, p_ref.metadata_version_oid)
@@ -2865,22 +3094,60 @@ def _merge_reference_data(
                         ),
                         "signatures": _merge_pool_entries(p_ref.signatures, d_ref.signatures),
                         "annotations": _merge_annotation_entries(
-                            p_ref.annotations, d_ref.annotations
+                            p_ref.annotations,
+                            d_ref.annotations,
+                            filter_removed=filter_removed,
                         ),
                     }
                 )
             )
         else:
             pruned_igs = _merge_ref_igs(p_ref.item_groups, ())
-            if pruned_igs == p_ref.item_groups:
+            pruned_anns = (
+                _merge_annotation_entries(p_ref.annotations, (), filter_removed=True)
+                if filter_removed and p_ref.annotations
+                else p_ref.annotations
+            )
+            if pruned_igs == p_ref.item_groups and pruned_anns == p_ref.annotations:
                 merged.append(p_ref)
-            elif pruned_igs or p_ref.audit_records or p_ref.signatures or p_ref.annotations:
-                merged.append(p_ref.model_copy(update={"item_groups": pruned_igs}))
+            else:
+                updated_ref = p_ref.model_copy(
+                    update={"item_groups": pruned_igs, "annotations": pruned_anns}
+                )
+                if (
+                    pruned_igs
+                    or updated_ref.audit_records
+                    or updated_ref.signatures
+                    or updated_ref.annotations
+                ):
+                    merged.append(updated_ref)
 
     for d_ref in delta_refs:
         key = (d_ref.study_oid, d_ref.metadata_version_oid)
-        if key not in handled_keys:
+        if key in handled_keys:
+            continue
+        if not filter_removed:
             merged.append(d_ref)
+            continue
+        sanitized_igs = _merge_ref_igs((), d_ref.item_groups)
+        sanitized_anns = (
+            _merge_annotation_entries((), d_ref.annotations, filter_removed=True)
+            if d_ref.annotations
+            else d_ref.annotations
+        )
+        if sanitized_igs == d_ref.item_groups and sanitized_anns == d_ref.annotations:
+            merged.append(d_ref)
+        else:
+            updated_ref = d_ref.model_copy(
+                update={"item_groups": sanitized_igs, "annotations": sanitized_anns}
+            )
+            if (
+                sanitized_igs
+                or updated_ref.audit_records
+                or updated_ref.signatures
+                or updated_ref.annotations
+            ):
+                merged.append(updated_ref)
 
     return tuple(merged)
 

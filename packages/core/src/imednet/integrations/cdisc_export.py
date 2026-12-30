@@ -35,6 +35,7 @@ from imednet.datadict.exchange import (
     DatasetJsonItemType,
     DatasetJsonTargetDataType,
     OdmArchive,
+    OdmItemGroupData,
     OdmReferenceData,
 )
 from imednet.datadict.loaders.cdisc_odm import load_odm_archive
@@ -250,14 +251,29 @@ def _append_file_manifest(
 
 def _count_odm_archive_item_groups(archive: OdmArchive) -> int:
     """Count total ``OdmItemGroupData`` nodes across clinical and reference containers."""
-    count = sum(len(ref.item_groups) for ref in archive.reference_data)
+    skip_removed = archive.file_type == "Snapshot"
+
+    def _count_igs(igs: Sequence[OdmItemGroupData]) -> int:
+        if not skip_removed:
+            return len(igs)
+        return sum(1 for ig in igs if ig.transaction_type != "Remove")
+
+    count = sum(_count_igs(ref.item_groups) for ref in archive.reference_data)
     for cdata in archive.clinical_data:
         for subj in cdata.subjects:
+            if skip_removed and subj.transaction_type == "Remove":
+                continue
             for se in subj.study_events:
+                if skip_removed and se.transaction_type == "Remove":
+                    continue
                 for fd in se.forms:
-                    count += len(fd.item_groups)
+                    if skip_removed and fd.transaction_type == "Remove":
+                        continue
+                    count += _count_igs(fd.item_groups)
             for fd in subj.forms:
-                count += len(fd.item_groups)
+                if skip_removed and fd.transaction_type == "Remove":
+                    continue
+                count += _count_igs(fd.item_groups)
     return count
 
 
