@@ -72,15 +72,15 @@ def test_workflow_dependency_and_lockfile_exclude_vulnerable_filelock() -> None:
     project = tomllib.loads((ROOT / "packages/plugins-workflows/pyproject.toml").read_text())
     requirements = [Requirement(value) for value in project["project"]["dependencies"]]
     filelock = next(requirement for requirement in requirements if requirement.name == "filelock")
-    for version in ("3.20.3", "4.1.0", "4.2.0"):
+    for version in ("3.20.3", "4.1.0", "4.2.0", "4.2.1", "4.2.10", "4.2.12"):
         assert version not in filelock.specifier
-    assert "4.2.1" in filelock.specifier
+    assert "4.3.0" in filelock.specifier
     locked = tomllib.loads((ROOT / "uv.lock").read_text())
     versions = [
         package["version"] for package in locked["package"] if package["name"] == "filelock"
     ]
     assert versions
-    assert all(Version(version) >= Version("4.2.1") for version in versions)
+    assert all(Version(version) >= Version("4.3.0") for version in versions)
 
 
 def test_workspace_filelock_constraint_and_lockfile_exclude_2026_advisories() -> None:

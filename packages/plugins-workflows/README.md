@@ -16,7 +16,7 @@ See the [install guide](https://fderuiter.github.io/imednet-toolkit/how-to/insta
 
 **Required Dependencies:**
 Requires Python 3.12, 3.13, or 3.14 (`>=3.12,<3.15`), `imednet`, `pandas`,
-`cryptography`, `httpx`, `pydantic`, and `filelock>=4.2.1` for cross-platform file locking. Python
+`cryptography`, `httpx`, `pydantic`, and `filelock>=4.3.0` for cross-platform file locking. Python
 3.11 support has been dropped as a breaking change; recreate Python 3.11 or
 older virtual environments before upgrading. UAT commands are included; there
 is no separate `uat` extra.

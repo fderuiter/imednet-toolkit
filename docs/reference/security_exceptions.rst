@@ -8,7 +8,7 @@ gate in ``.github/workflows/release.yml``) to export ``uv.lock`` via
 ``uv export --locked --all-packages --all-extras --all-groups --no-emit-workspace --format pylock.toml``
 into an OS temporary directory and audit every external package with
 ``uv run --locked --inexact --only-group audit pip-audit --locked -s osv --timeout 60 -f json``.
-Filelock must resolve to version 4.2.1 or newer; no workspace advisory is ignored.
+Filelock must resolve to version 4.3.0 or newer; no workspace advisory is ignored.
 Workspace development, documentation, and all five published distributions
 require Python ``>=3.12,<3.15`` (CPython 3.12, 3.13, and 3.14).
 
@@ -17,9 +17,13 @@ Patched workspace dependencies
 
 The workspace's ``tool.uv.constraint-dependencies`` prevents vulnerable fresh
 resolutions as well as protecting the checked-in ``uv.lock`` and the detached
-Hatch ``lint`` environment across Python 3.12, 3.13, and 3.14. These constraints
-do not add runtime dependencies to the published SDK. The OpenTelemetry API,
-SDK and exporters resolve together using their upstream requirements.
+Hatch ``lint`` environment across Python 3.12, 3.13, and 3.14. Transitive-only
+workspace constraints (such as ``soupsieve`` and ``docutils``) do not add direct
+runtime dependencies to published packages, while shared runtime dependencies
+declared in ``packages/*/pyproject.toml`` (such as ``filelock>=4.3.0,<5.0.0``
+in ``imednet-workflows``) must maintain lower-bound parity with the workspace
+security floors. The OpenTelemetry API, SDK and exporters resolve together using
+their upstream requirements.
 
 .. list-table:: November 16, 2026 remediation
    :header-rows: 1
@@ -141,4 +145,4 @@ Upstream evidence:
 * `Semgrep dependencies <https://github.com/semgrep/semgrep/blob/v1.190.0/cli/pyproject.toml>`_
 * `Semgrep MCP update tracking <https://github.com/semgrep/semgrep/issues/11992>`_
 * `OpenTelemetry releases <https://github.com/open-telemetry/opentelemetry-python/blob/main/CHANGELOG.md>`_
-* `Filelock fixes <https://github.com/tox-dev/filelock/releases/tag/4.2.1>`_
+* `Filelock fixes <https://github.com/tox-dev/filelock/releases/tag/4.3.0>`_

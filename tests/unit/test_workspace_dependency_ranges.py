@@ -4,7 +4,9 @@ import tomllib
 from pathlib import Path
 
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
+from packaging.version import Version
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -261,6 +263,161 @@ def test_published_package_upper_bound_enforcement(tmp_path: Path):
         "packages/sample/pyproject.toml [project.dependencies]: unbounded-runtime>=1.0.0",
         "packages/sample/pyproject.toml [project.optional-dependencies.extra]: "
         "unbounded-extra>=2.0.0",
+    ]
+
+
+def _extract_min_lower_bound(specifier: SpecifierSet) -> tuple[Version, bool] | None:
+    """Return the strictest ``(version, is_exclusive)`` lower bound in *specifier*, or None."""
+    strictest: tuple[Version, bool] | None = None
+    for spec in specifier:
+        op = spec.operator
+        if op == ">=":
+            bound = (Version(spec.version), False)
+        elif op == ">":
+            bound = (Version(spec.version), True)
+        elif op in {"~=", "==="}:
+            bound = (Version(spec.version), False)
+        elif op == "==":
+            version_str = spec.version.removesuffix(".*")
+            bound = (Version(version_str), False)
+        else:
+            continue
+        if strictest is None or bound > strictest:
+            strictest = bound
+    return strictest
+
+
+def _specifier_satisfies_floor(declared: SpecifierSet, floor: SpecifierSet) -> bool:
+    """Return True when *declared* is at least as strict as *floor*'s lower bounds and exclusions."""
+    required_lower = _extract_min_lower_bound(floor)
+    if required_lower is not None:
+        declared_lower = _extract_min_lower_bound(declared)
+        if declared_lower is None or declared_lower < required_lower:
+            return False
+
+    for spec in floor:
+        if spec.operator == "!=" and not spec.version.endswith(".*"):
+            if declared.contains(Version(spec.version)):
+                return False
+
+    return True
+
+
+def _find_security_floor_parity_violations(root: Path) -> list[str]:
+    """Return violations where published package manifests are weaker than workspace security floors.
+
+    Compares every ``[project].dependencies`` and ``[project.optional-dependencies]``
+    entry across all ``packages/*/pyproject.toml`` files against
+    ``[tool.uv].constraint-dependencies`` in root ``pyproject.toml``.
+    """
+    root_data = tomllib.loads((root / "pyproject.toml").read_text())
+    raw_constraints = root_data.get("tool", {}).get("uv", {}).get("constraint-dependencies", [])
+
+    workspace_floors: dict[str, SpecifierSet] = {}
+    for entry in raw_constraints:
+        if not isinstance(entry, str):
+            continue
+        constraint = Requirement(entry)
+        pkg_name = canonicalize_name(constraint.name)
+        existing = workspace_floors.get(pkg_name)
+        workspace_floors[pkg_name] = (
+            constraint.specifier if existing is None else existing & constraint.specifier
+        )
+
+    violations: list[str] = []
+
+    def _check_section(manifest_path: Path, section: str, entries: list[object]) -> None:
+        rel_path = manifest_path.relative_to(root).as_posix()
+        for entry in entries:
+            if not isinstance(entry, str):
+                continue
+            requirement = Requirement(entry)
+            pkg_name = canonicalize_name(requirement.name)
+            floor = workspace_floors.get(pkg_name)
+            if floor is None:
+                continue
+            if not _specifier_satisfies_floor(requirement.specifier, floor):
+                declared_spec = str(requirement.specifier) or "<unpinned>"
+                violations.append(
+                    f"{rel_path} [{section}]: {requirement.name} declares '{declared_spec}' "
+                    f"(requires workspace floor '{floor}')"
+                )
+
+    for manifest_path in sorted((root / "packages").glob("*/pyproject.toml")):
+        project = tomllib.loads(manifest_path.read_text()).get("project", {})
+        _check_section(manifest_path, "project.dependencies", project.get("dependencies", []))
+        for extra, entries in sorted(project.get("optional-dependencies", {}).items()):
+            _check_section(
+                manifest_path,
+                f"project.optional-dependencies.{extra}",
+                entries,
+            )
+
+    return violations
+
+
+def test_published_manifests_meet_workspace_security_floors() -> None:
+    """Published package manifests must not declare lower bounds weaker than workspace floors."""
+    violations = _find_security_floor_parity_violations(ROOT)
+    assert not violations, (
+        "Published package manifests violate root [tool.uv] constraint-dependencies floors:\n"
+        + "\n".join(violations)
+    )
+
+
+def test_security_floor_parity_enforcement(tmp_path: Path) -> None:
+    """Ensure the security-floor parity checker rejects weaker bounds and accepts equal/stricter bounds."""
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\n'
+        'name = "sample-workspace"\n'
+        'version = "0.1.0"\n'
+        '[tool.uv]\n'
+        'constraint-dependencies = [\n'
+        '    "filelock>=4.3.0",\n'
+        '    "opentelemetry-api>=1.45.2",\n'
+        '    "soupsieve>=4.1.1",\n'
+        '    "mako>=1.4.2",\n'
+        ']\n'
+    )
+
+    pkg_weaker = tmp_path / "packages" / "pkg-a"
+    pkg_weaker.mkdir(parents=True)
+    (pkg_weaker / "pyproject.toml").write_text(
+        '[project]\n'
+        'name = "pkg-a"\n'
+        'version = "1.0.0"\n'
+        'dependencies = [\n'
+        '    "FileLock>=4.2.1,<5.0.0",\n'
+        '    "OpenTelemetry_API>=1.45.1,<2.0.0",\n'
+        ']\n'
+        '[project.optional-dependencies]\n'
+        'templating = ["mako<2.0.0"]\n'
+    )
+
+    pkg_ok = tmp_path / "packages" / "pkg-b"
+    pkg_ok.mkdir(parents=True)
+    (pkg_ok / "pyproject.toml").write_text(
+        '[project]\n'
+        'name = "pkg-b"\n'
+        'version = "1.0.0"\n'
+        'dependencies = [\n'
+        '    "filelock>=4.3.0,<5.0.0",\n'
+        '    "opentelemetry_api>=1.46.0,<2.0.0",\n'
+        '    "mako>=1.5.0,<2.0.0",\n'
+        ']\n'
+        '[project.optional-dependencies]\n'
+        'strict = ["filelock>4.3.0,<5.0.0", "mako~=1.4.2"]\n'
+    )
+
+    violations = _find_security_floor_parity_violations(tmp_path)
+
+    assert violations == [
+        "packages/pkg-a/pyproject.toml [project.dependencies]: FileLock declares "
+        "'<5.0.0,>=4.2.1' (requires workspace floor '>=4.3.0')",
+        "packages/pkg-a/pyproject.toml [project.dependencies]: OpenTelemetry_API declares "
+        "'<2.0.0,>=1.45.1' (requires workspace floor '>=1.45.2')",
+        "packages/pkg-a/pyproject.toml [project.optional-dependencies.templating]: mako declares "
+        "'<2.0.0' (requires workspace floor '>=1.4.2')",
     ]
 
 
