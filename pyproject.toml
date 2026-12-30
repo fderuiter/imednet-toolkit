@@ -448,7 +448,10 @@ all = [
 
 [tool.uv]
 default-groups = ["dev"]
-# Workspace-only security floors; these are not SDK runtime dependencies.
+# Workspace security floors enforced across uv resolutions. Transitive-only
+# entries do not add direct runtime dependencies to published packages, while
+# any shared runtime dependency declared in packages/*/pyproject.toml (such as
+# filelock>=4.3.0) must maintain lower-bound parity with these floors.
 # Soup Sieve 4.1.1 also fixes follow-up selector DoS advisories in 4.0/4.1.
 constraint-dependencies = [
     "soupsieve>=4.1.1",
