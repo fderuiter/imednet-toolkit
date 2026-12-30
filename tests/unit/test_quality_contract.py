@@ -877,6 +877,28 @@ def _assert_guardrail_contract(
         "pkg:pypi/astroid",
         "pkg:pypi/semgrep",
     }
+    allowed_ghsas = {
+        ghsa.strip()
+        for ghsa in str(dep_review_with.get("allow-ghsas", "")).split(",")
+        if ghsa.strip()
+    }
+    expected_semgrep_ghsas = {
+        "GHSA-5h93-6whr-6q8j",
+        "GHSA-84m7-p3x7-pcfv",
+        "GHSA-qx49-fqc8-xw99",
+        "GHSA-rwrf-2pqf-9j8j",
+        "GHSA-w4fh-qvv9-3v23",
+        "GHSA-53pm-wgxf-c6qf",
+        "GHSA-5fhc-4v76-7q52",
+    }
+    assert allowed_ghsas == expected_semgrep_ghsas
+    security_exceptions_text = (ROOT / "docs/reference/security_exceptions.rst").read_text(
+        encoding="utf-8"
+    )
+    for ghsa in expected_semgrep_ghsas:
+        assert ghsa in security_exceptions_text, (
+            f"{ghsa} must be documented in security_exceptions.rst"
+        )
     assert dep_review_with.get("comment-summary-in-pr") == "never"
 
     build_steps = jobs["build"]["steps"]

@@ -130,14 +130,22 @@ and enforce all ``tool.uv.constraint-dependencies`` security floors (including
      - Upstream advisory IDs
      - Reported fixed versions
    * - ``mcp==1.29.0``
-     - CVE-2026-116684, CVE-2026-116685, CVE-2026-116686, CVE-2026-115563
+     - CVE-2026-116684 (GHSA-w4fh-qvv9-3v23), CVE-2026-116685 (GHSA-5h93-6whr-6q8j), CVE-2026-116686 (GHSA-rwrf-2pqf-9j8j), CVE-2026-115563 (GHSA-qx49-fqc8-xw99)
      - 1.30.0+
    * - ``mcp==1.29.0``
-     - CVE-2026-59951
+     - CVE-2026-59951 (GHSA-84m7-p3x7-pcfv)
      - 2.2.0
    * - ``wcmatch==8.5.2``
-     - CVE-2026-132276, CVE-2026-141598
+     - CVE-2026-132276 (GHSA-53pm-wgxf-c6qf), CVE-2026-141598 (GHSA-5fhc-4v76-7q52)
      - 11.2, 13.0.0 respectively; pending upstream Semgrep bump
+
+Because ``.github/requirements/semgrep-requirements.txt`` pins all transitive
+dependencies with SHA-256 hashes, GitHub's ``Dependency Review`` job in
+``.github/workflows/ci.yml`` allowlists only those seven GHSA IDs via
+``allow-ghsas`` while ``scripts/audit_dependencies.py`` continues to enforce
+zero ignored advisories across ``uv.lock``. Prune obsolete GHSA entries from
+``allow-ghsas`` whenever an upstream Semgrep upgrade bumps ``mcp`` or
+``wcmatch``.
 
 Verification invokes ``semgrep scan`` with metrics disabled against the local
 ruleset file; it does not start an MCP server or enable affected server
