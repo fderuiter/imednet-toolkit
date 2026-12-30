@@ -990,6 +990,22 @@ class TabularSinkConfig(SinkConfig):
     pandas_kwargs: dict[str, Any] = field(default_factory=dict)
 
 
+def _wrap_with_cache_invalidation(
+    execute_fn: Callable[[], int],
+    invalidate_fn: Callable[[], None],
+) -> Callable[[], int]:
+    """Invalidate sink schema cache whenever a retryable operation attempt raises."""
+
+    def _wrapped() -> int:
+        try:
+            return execute_fn()
+        except Exception:
+            invalidate_fn()
+            raise
+
+    return _wrapped
+
+
 def _append_jsonl_manifest(
     manifest_path: str | None,
     *,
@@ -1680,20 +1696,21 @@ class TabularCSVSink(ExportSink):
         if self._is_incremental_sync and self._cfg.idempotent:
 
             def stage_export() -> int:
-                csv_str = df.to_csv(
-                    index=False,
-                    header=self._is_first_batch,
-                    **self._cfg.pandas_kwargs,
-                )
-                checksum = hashlib.sha256(csv_str.encode("utf-8")).hexdigest()
                 rows_loaded = len(df)
-                _append_jsonl_manifest(
-                    self._cfg.manifest_path,
-                    batch_id=batch_id,
-                    destination=self.path,
-                    row_count=rows_loaded,
-                    checksum=checksum,
-                )
+                if self._cfg.manifest_path:
+                    csv_str = df.to_csv(
+                        index=False,
+                        header=self._is_first_batch,
+                        **self._cfg.pandas_kwargs,
+                    )
+                    checksum = hashlib.sha256(csv_str.encode("utf-8")).hexdigest()
+                    _append_jsonl_manifest(
+                        self._cfg.manifest_path,
+                        batch_id=batch_id,
+                        destination=self.path,
+                        row_count=rows_loaded,
+                        checksum=checksum,
+                    )
                 id_col = _find_df_record_id_col(df)
                 study_col = _find_df_study_col(df)
                 if id_col is not None:
@@ -1737,7 +1754,6 @@ class TabularCSVSink(ExportSink):
 
             if write_fresh:
                 csv_str = df_str_cols.to_csv(index=False, header=True, **self._cfg.pandas_kwargs)
-                checksum = hashlib.sha256(csv_str.encode("utf-8")).hexdigest()
                 Path(self.path).parent.mkdir(parents=True, exist_ok=True)
                 with open(self.path, mode="w", encoding="utf-8") as f:
                     f.write(csv_str)
@@ -1754,7 +1770,6 @@ class TabularCSVSink(ExportSink):
                         header=True,
                         **self._cfg.pandas_kwargs,
                     )
-                    checksum = hashlib.sha256(csv_str.encode("utf-8")).hexdigest()
                     Path(self.path).parent.mkdir(parents=True, exist_ok=True)
                     with open(self.path, mode="w", encoding="utf-8") as f:
                         f.write(csv_str)
@@ -1768,7 +1783,6 @@ class TabularCSVSink(ExportSink):
                             header=False,
                             **self._cfg.pandas_kwargs,
                         )
-                        checksum = hashlib.sha256(csv_str.encode("utf-8")).hexdigest()
                         with open(self.path, mode="a", encoding="utf-8") as f:
                             f.write(csv_str)
                         self._csv_columns = list(existing_cols)
@@ -1780,7 +1794,6 @@ class TabularCSVSink(ExportSink):
                             header=False,
                             **self._cfg.pandas_kwargs,
                         )
-                        checksum = hashlib.sha256(csv_str.encode("utf-8")).hexdigest()
                         pad = [""] * len(added_cols)
                         expected_old_len = len(existing_cols)
 
@@ -1807,13 +1820,15 @@ class TabularCSVSink(ExportSink):
                         self._csv_columns = unified_cols
 
             rows_loaded = len(df)
-            _append_jsonl_manifest(
-                self._cfg.manifest_path,
-                batch_id=batch_id,
-                destination=self.path,
-                row_count=rows_loaded,
-                checksum=checksum,
-            )
+            if self._cfg.manifest_path:
+                checksum = hashlib.sha256(csv_str.encode("utf-8")).hexdigest()
+                _append_jsonl_manifest(
+                    self._cfg.manifest_path,
+                    batch_id=batch_id,
+                    destination=self.path,
+                    row_count=rows_loaded,
+                    checksum=checksum,
+                )
             return rows_loaded
 
         loaded = self._execute_with_retry("export_csv", batch_id, execute_export)
@@ -2424,6 +2439,8 @@ def _evolve_duckdb_table_for_df(
     df: pd.DataFrame,
     contract_types: Mapping[str, str | None] | None,
     untyped_null_cols: set[str],
+    *,
+    existing_info: dict[str, str] | None = None,
 ) -> pd.DataFrame:
     """Widen or add DuckDB table columns prior to ``INSERT INTO ... BY NAME``."""
     if df.empty or isinstance(conn, NonCallableMock):
@@ -2431,10 +2448,11 @@ def _evolve_duckdb_table_for_df(
     _validate_duckdb_identifier(table_name)
     quoted_tbl = _quote_duckdb_identifier(table_name)
     ctypes = contract_types or {}
-    existing_info = {
-        str(row[1]): str(row[2])
-        for row in conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()
-    }
+    if existing_info is None:
+        existing_info = {
+            str(row[1]): str(row[2])
+            for row in conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()
+        }
     adjusted: pd.DataFrame | None = None
 
     for col_raw in df.columns:
@@ -3376,15 +3394,21 @@ def _execute_chunked_sql_id_delete(
     record_ids: Sequence[Any],
     *,
     study_key: str | None = None,
+    cached_table_columns: Mapping[str, Sequence[str]] | None = None,
 ) -> int:
     """Delete rows matching ``record_ids`` (and ``study_key`` when present) in chunks of 500."""
     if not record_ids or isinstance(engine, NonCallableMock):
         return 0
-    from sqlalchemy import inspect as sa_inspect
     from sqlalchemy import text as sa_text
 
-    inspector = sa_inspect(engine)
-    target_tables = _resolve_sql_target_tables(inspector, table_name)
+    inspector: Any = None
+    if cached_table_columns is not None:
+        target_tables = list(cached_table_columns.keys())
+    else:
+        from sqlalchemy import inspect as sa_inspect
+
+        inspector = sa_inspect(engine)
+        target_tables = _resolve_sql_target_tables(inspector, table_name)
     if not target_tables:
         return 0
 
@@ -3392,7 +3416,11 @@ def _execute_chunked_sql_id_delete(
     max_deleted = 0
     with engine.begin() as conn:
         for t_name in target_tables:
-            existing_cols = {c["name"] for c in inspector.get_columns(t_name)}
+            existing_cols = (
+                set(cached_table_columns[t_name])
+                if cached_table_columns is not None
+                else {c["name"] for c in inspector.get_columns(t_name)}
+            )
             id_col = next((col for col in candidate_cols if col in existing_cols), None)
             if id_col is None:
                 continue
@@ -3444,6 +3472,10 @@ class TabularSQLSink(ExportSink):
         self._cfg = config
         self._contract_types: dict[str, str | None] = {}
         self._pending_superseded_sdtm_keys: set[SdtmKeyTuple] = set()
+        self._schema_cache_loaded = False
+        self._primary_table_exists = False
+        self._part_entries: list[tuple[int, str]] = []
+        self._table_columns: dict[str, list[str]] = {}
         self._is_incremental_sync = _is_incremental_config(config)
         explicit_if_exists = self._cfg.pandas_kwargs.pop("if_exists", None)
         if explicit_if_exists is not None and not (
@@ -3454,6 +3486,49 @@ class TabularSQLSink(ExportSink):
             self._initial_if_exists = "append"
         else:
             self._initial_if_exists = "append" if self._is_incremental_sync else "replace"
+
+    def _invalidate_schema_cache(self) -> None:
+        """Clear cached SQL target tables and column lists."""
+        self._schema_cache_loaded = False
+        self._primary_table_exists = False
+        self._part_entries = []
+        self._table_columns = {}
+
+    def _ensure_sql_schema_cache(self) -> dict[str, list[str]]:
+        """Populate and return cached target table columns via SQLAlchemy inspection."""
+        if self._schema_cache_loaded:
+            return self._table_columns
+        if isinstance(self.engine, NonCallableMock):
+            return {}
+        from sqlalchemy import inspect as sa_inspect
+
+        inspector = sa_inspect(self.engine)
+        is_sqlite = self.engine.dialect.name == "sqlite"
+        primary_exists = bool(inspector.has_table(self.table))
+        part_entries = _list_sql_part_tables(inspector, self.table) if is_sqlite else []
+        table_columns: dict[str, list[str]] = {}
+        if primary_exists:
+            table_columns[self.table] = [str(c["name"]) for c in inspector.get_columns(self.table)]
+        for _, part_name in part_entries:
+            table_columns[part_name] = [str(c["name"]) for c in inspector.get_columns(part_name)]
+        self._primary_table_exists = primary_exists
+        self._part_entries = part_entries
+        self._table_columns = table_columns
+        self._schema_cache_loaded = True
+        return self._table_columns
+
+    def _record_written_sql_schema(self, df: pd.DataFrame) -> None:
+        """Update cached SQL schema after creating or replacing destination table(s)."""
+        if isinstance(self.engine, NonCallableMock):
+            return
+        if self.engine.dialect.name == "sqlite" and len(df.columns) > MAX_SQLITE_COLUMNS:
+            self._invalidate_schema_cache()
+            self._ensure_sql_schema_cache()
+        else:
+            self._primary_table_exists = True
+            self._part_entries = []
+            self._table_columns = {self.table: [str(c) for c in df.columns]}
+            self._schema_cache_loaded = True
 
     def set_contract_types(self, contract_types: Mapping[str, str | None]) -> None:
         """Configure contract-derived column types prior to streaming batches."""
@@ -3470,11 +3545,10 @@ class TabularSQLSink(ExportSink):
         if not dom_upper or dom_upper == "DM" or isinstance(self.engine, NonCallableMock):
             return {}
         try:
-            from sqlalchemy import inspect as sa_inspect
             from sqlalchemy import text as sa_text
 
-            inspector = sa_inspect(self.engine)
-            target_tables = _resolve_sql_target_tables(inspector, self.table)
+            table_columns = self._ensure_sql_schema_cache()
+            target_tables = list(table_columns.keys())
             if not target_tables:
                 return {}
             preparer = self.engine.dialect.identifier_preparer
@@ -3482,7 +3556,7 @@ class TabularSQLSink(ExportSink):
             seeded: dict[str, int] = {}
             with self.engine.begin() as conn:
                 for t_name in target_tables:
-                    col_map = {c["name"].upper(): c["name"] for c in inspector.get_columns(t_name)}
+                    col_map = {col.upper(): col for col in table_columns[t_name]}
                     usub_col = col_map.get("USUBJID")
                     seq_col = col_map.get(f"{dom_upper}SEQ")
                     if usub_col is None or seq_col is None:
@@ -3515,16 +3589,21 @@ class TabularSQLSink(ExportSink):
                             seeded[usub] = seq_int
             return seeded
         except Exception:
+            self._invalidate_schema_cache()
             return {}
 
     def _delete_existing_record_ids(self, record_ids: Sequence[Any]) -> int:
         """Delete existing rows matching ``(STUDYID, RECORD_ID)`` when the destination table exists."""
+        if not record_ids or isinstance(self.engine, NonCallableMock):
+            return 0
+        table_columns = self._ensure_sql_schema_cache()
         return _execute_chunked_sql_id_delete(
             self.engine,
             self.table,
             ("recordId", "record_id", "RECORD_ID"),
             record_ids,
             study_key=self._cfg.study_key,
+            cached_table_columns=table_columns,
         )
 
     def _delete_existing_sdtm_keys(self, sdtm_keys: Sequence[SdtmKeyTuple]) -> int:
@@ -3534,11 +3613,10 @@ class TabularSQLSink(ExportSink):
         unsequenced, sequenced = _partition_sdtm_delete_keys(sdtm_keys)
         if not unsequenced and not sequenced:
             return 0
-        from sqlalchemy import inspect as sa_inspect
         from sqlalchemy import text as sa_text
 
-        inspector = sa_inspect(self.engine)
-        target_tables = _resolve_sql_target_tables(inspector, self.table)
+        table_columns = self._ensure_sql_schema_cache()
+        target_tables = list(table_columns.keys())
         if not target_tables:
             return 0
 
@@ -3557,7 +3635,7 @@ class TabularSQLSink(ExportSink):
         max_deleted = 0
         with self.engine.begin() as conn:
             for t_name in target_tables:
-                existing_cols = {c["name"] for c in inspector.get_columns(t_name)}
+                existing_cols = set(table_columns[t_name])
                 if not {"STUDYID", "DOMAIN", "USUBJID"} <= existing_cols:
                     continue
                 q_table = preparer.quote(t_name)
@@ -3622,7 +3700,7 @@ class TabularSQLSink(ExportSink):
         self,
         df: pd.DataFrame,
         part_entries: list[tuple[int, str]],
-        inspector: Any,
+        inspector: Any = None,
     ) -> None:
         """Append ``df`` into existing wide SQLite ``_part*`` tables, evolving added columns."""
         from sqlalchemy import text as sa_text
@@ -3636,10 +3714,16 @@ class TabularSQLSink(ExportSink):
             norm_df,
             study_key=self._cfg.study_key,
         )
-        part_cols_map: dict[str, list[str]] = {
-            part_name: [c["name"] for c in inspector.get_columns(part_name)]
-            for _, part_name in part_entries
-        }
+        part_cols_map: dict[str, list[str]] = {}
+        for _, part_name in part_entries:
+            if part_name in self._table_columns:
+                part_cols_map[part_name] = list(self._table_columns[part_name])
+            elif inspector is not None:
+                part_cols_map[part_name] = [
+                    str(c["name"]) for c in inspector.get_columns(part_name)
+                ]
+            else:
+                part_cols_map[part_name] = []
         all_existing = {col for cols in part_cols_map.values() for col in cols}
         new_cols = [c for c in norm_df.columns if str(c) not in all_existing]
 
@@ -3710,6 +3794,11 @@ class TabularSQLSink(ExportSink):
                         part_cols_map[new_part_name] = [str(c) for c in batch_new]
                     part_entries.append((next_part_idx - 1, new_part_name))
 
+            if self._schema_cache_loaded:
+                self._part_entries = list(part_entries)
+                for _, part_name in part_entries:
+                    self._table_columns[part_name] = list(part_cols_map[part_name])
+
         for _, part_name in part_entries:
             part_col_set = set(part_cols_map[part_name])
             target_cols = [c for c in norm_df.columns if str(c) in part_col_set]
@@ -3747,12 +3836,12 @@ class TabularSQLSink(ExportSink):
 
         def execute_export() -> int:
             if_exists = self._initial_if_exists if self._is_first_batch else "append"
-            df_str = df.to_csv(index=False)
-            checksum = hashlib.sha256(df_str.encode("utf-8")).hexdigest()
 
             wrote_via_parts = False
-            if if_exists == "append" and not isinstance(self.engine, NonCallableMock):
-                from sqlalchemy import inspect as sa_inspect
+            created_new_table = False
+            if if_exists != "append":
+                self._invalidate_schema_cache()
+            elif not isinstance(self.engine, NonCallableMock):
                 from sqlalchemy import text as sa_text
 
                 if self._is_incremental_sync and self._cfg.idempotent:
@@ -3780,17 +3869,13 @@ class TabularSQLSink(ExportSink):
                             if dm_skeys:
                                 self._delete_existing_sdtm_keys(dm_skeys)
 
-                inspector = sa_inspect(self.engine)
-                part_entries = (
-                    _list_sql_part_tables(inspector, self.table)
-                    if self.engine.dialect.name == "sqlite"
-                    else []
-                )
+                table_columns = self._ensure_sql_schema_cache()
+                part_entries = list(self._part_entries)
                 if part_entries:
-                    self._append_to_existing_part_tables(df, list(part_entries), inspector)
+                    self._append_to_existing_part_tables(df, part_entries)
                     wrote_via_parts = True
-                elif bool(inspector.has_table(self.table)):
-                    existing_cols = {c["name"] for c in inspector.get_columns(self.table)}
+                elif self._primary_table_exists:
+                    existing_cols = set(table_columns.get(self.table, ()))
                     missing_cols = [c for c in df.columns if str(c) not in existing_cols]
                     if (
                         self.engine.dialect.name == "sqlite"
@@ -3806,6 +3891,7 @@ class TabularSQLSink(ExportSink):
                         combined_df = (
                             _concat_tabular_frames([prev_df, df]) if not prev_df.empty else df
                         )
+                        self._invalidate_schema_cache()
                         _to_sql_with_chunking(
                             combined_df,
                             self.table,
@@ -3814,6 +3900,7 @@ class TabularSQLSink(ExportSink):
                             study_key=self._cfg.study_key,
                             **self._cfg.pandas_kwargs,
                         )
+                        self._record_written_sql_schema(combined_df)
                         wrote_via_parts = True
                     elif missing_cols:
                         preparer = self.engine.dialect.identifier_preparer
@@ -3830,6 +3917,11 @@ class TabularSQLSink(ExportSink):
                                         f"ALTER TABLE {q_tbl} ADD COLUMN {preparer.quote(str(col))} {col_sql_type}"
                                     )
                                 )
+                        self._table_columns.setdefault(self.table, []).extend(
+                            str(c) for c in missing_cols
+                        )
+                else:
+                    created_new_table = True
 
             if not wrote_via_parts:
                 _to_sql_with_chunking(
@@ -3840,18 +3932,27 @@ class TabularSQLSink(ExportSink):
                     study_key=self._cfg.study_key,
                     **self._cfg.pandas_kwargs,
                 )
+                if if_exists in ("replace", "fail") or created_new_table:
+                    self._record_written_sql_schema(df)
 
             rows_loaded = len(df)
-            _append_jsonl_manifest(
-                self._cfg.manifest_path,
-                batch_id=batch_id,
-                destination=self.table,
-                row_count=rows_loaded,
-                checksum=checksum,
-            )
+            if self._cfg.manifest_path:
+                df_str = df.to_csv(index=False)
+                checksum = hashlib.sha256(df_str.encode("utf-8")).hexdigest()
+                _append_jsonl_manifest(
+                    self._cfg.manifest_path,
+                    batch_id=batch_id,
+                    destination=self.table,
+                    row_count=rows_loaded,
+                    checksum=checksum,
+                )
             return rows_loaded
 
-        loaded = self._execute_with_retry("export_sql", batch_id, execute_export)
+        loaded = self._execute_with_retry(
+            "export_sql",
+            batch_id,
+            _wrap_with_cache_invalidation(execute_export, self._invalidate_schema_cache),
+        )
         self._is_first_batch = False
         return loaded
 
@@ -3878,7 +3979,7 @@ class TabularSQLSink(ExportSink):
         return self._execute_with_retry(
             "reconcile_sql_deleted",
             batch_id,
-            _do_delete,
+            _wrap_with_cache_invalidation(_do_delete, self._invalidate_schema_cache),
         )
 
     def flush(self) -> None:
@@ -3901,6 +4002,7 @@ class TabularSQLSink(ExportSink):
             and not isinstance(self.engine, NonCallableMock)
         ):
             empty_df = _build_empty_contract_df(self._contract_types)
+            self._invalidate_schema_cache()
             _to_sql_with_chunking(
                 empty_df,
                 self.table,
@@ -3915,6 +4017,7 @@ class TabularSQLSink(ExportSink):
 
     def close(self) -> None:
         """Close the sink."""
+        self._invalidate_schema_cache()
 
 
 class TabularDuckDBSink(ExportSink):
@@ -3942,6 +4045,8 @@ class TabularDuckDBSink(ExportSink):
         self._contract_types: dict[str, str | None] = dict(contract_types) if contract_types else {}
         self._untyped_null_cols: set[str] = set()
         self._pending_superseded_sdtm_keys: set[SdtmKeyTuple] = set()
+        self._cached_table_exists: bool | None = None
+        self._cached_table_info: dict[str, str] | None = None
         self._is_first_batch = True
         self._is_incremental_sync = _is_incremental_config(config)
         self._owns_conn = conn is None and conn_factory is None
@@ -3963,6 +4068,23 @@ class TabularDuckDBSink(ExportSink):
                 self._conn = duckdb.connect(self.db_path, config={"threads": "1"})
         return self._conn
 
+    def _invalidate_schema_cache(self) -> None:
+        """Clear cached DuckDB table existence and column metadata."""
+        self._cached_table_exists = None
+        self._cached_table_info = None
+
+    def _get_table_info(self) -> dict[str, str]:
+        """Return cached ``PRAGMA table_info`` column types for ``self.table_name``."""
+        if self._cached_table_info is not None:
+            return self._cached_table_info
+        conn = self._ensure_conn()
+        info = {
+            str(row[1]): str(row[2]) if len(row) > 2 else ""
+            for row in conn.execute(f"PRAGMA table_info('{self.table_name}')").fetchall()
+        }
+        self._cached_table_info = info
+        return info
+
     def set_contract_types(self, contract_types: Mapping[str, str | None]) -> None:
         """Configure contract-derived column types prior to streaming batches."""
         self._contract_types = dict(contract_types)
@@ -3979,10 +4101,7 @@ class TabularDuckDBSink(ExportSink):
             return {}
         try:
             conn = self._ensure_conn()
-            col_map = {
-                str(row[1]).upper(): str(row[1])
-                for row in conn.execute(f"PRAGMA table_info('{self.table_name}')").fetchall()
-            }
+            col_map = {col.upper(): col for col in self._get_table_info()}
             usub_col = col_map.get("USUBJID")
             seq_col = col_map.get(f"{dom_upper}SEQ")
             if usub_col is None or seq_col is None:
@@ -4019,6 +4138,8 @@ class TabularDuckDBSink(ExportSink):
             return {}
 
     def _table_exists(self) -> bool:
+        if self._cached_table_exists is not None:
+            return self._cached_table_exists
         if (
             self._conn is None
             and self._conn_factory is None
@@ -4027,15 +4148,19 @@ class TabularDuckDBSink(ExportSink):
         ):
             return False
         conn = self._ensure_conn()
-        return not isinstance(conn, NonCallableMock) and _duckdb_table_exists(conn, self.table_name)
+        if isinstance(conn, NonCallableMock):
+            return False
+        exists = _duckdb_table_exists(conn, self.table_name)
+        self._cached_table_exists = exists
+        if not exists:
+            self._cached_table_info = None
+        return exists
 
     def _delete_record_ids(self, record_ids: Sequence[Any]) -> int:
         if not record_ids or not self._table_exists():
             return 0
         conn = self._ensure_conn()
-        cols = {
-            row[1] for row in conn.execute(f"PRAGMA table_info('{self.table_name}')").fetchall()
-        }
+        cols = set(self._get_table_info().keys())
         id_col = next(
             (c for c in ("recordId", "record_id", "RECORD_ID") if c in cols),
             None,
@@ -4080,9 +4205,7 @@ class TabularDuckDBSink(ExportSink):
         if not unsequenced and not sequenced:
             return 0
         conn = self._ensure_conn()
-        cols = {
-            row[1] for row in conn.execute(f"PRAGMA table_info('{self.table_name}')").fetchall()
-        }
+        cols = set(self._get_table_info().keys())
         if not {"STUDYID", "DOMAIN", "USUBJID"} <= cols:
             return 0
         quoted_tbl = _quote_duckdb_identifier(self.table_name)
@@ -4170,6 +4293,8 @@ class TabularDuckDBSink(ExportSink):
             replace_existing = (
                 self._is_first_batch and self._cfg.idempotent and not self._is_incremental_sync
             )
+            if replace_existing:
+                self._invalidate_schema_cache()
             creating_table = replace_existing or not self._table_exists()
             if creating_table:
                 df_to_register = _apply_contract_to_all_null_df_columns(df, self._contract_types)
@@ -4183,6 +4308,7 @@ class TabularDuckDBSink(ExportSink):
                     df,
                     self._contract_types,
                     self._untyped_null_cols,
+                    existing_info=self._get_table_info(),
                 )
             conn.register(_DUCKDB_DF_ALIAS, df_to_register)
             try:
@@ -4224,9 +4350,17 @@ class TabularDuckDBSink(ExportSink):
                     )
             finally:
                 conn.unregister(_DUCKDB_DF_ALIAS)
+            if creating_table and not isinstance(conn, NonCallableMock):
+                self._cached_table_exists = True
+                self._cached_table_info = None
+                self._get_table_info()
             return len(df)
 
-        loaded = self._execute_with_retry("export_duckdb", batch_id, execute_export)
+        loaded = self._execute_with_retry(
+            "export_duckdb",
+            batch_id,
+            _wrap_with_cache_invalidation(execute_export, self._invalidate_schema_cache),
+        )
         self._is_first_batch = False
         return loaded
 
@@ -4253,7 +4387,7 @@ class TabularDuckDBSink(ExportSink):
         return self._execute_with_retry(
             "reconcile_duckdb_deleted",
             batch_id,
-            _do_delete,
+            _wrap_with_cache_invalidation(_do_delete, self._invalidate_schema_cache),
         )
 
     def flush(self) -> None:
@@ -4265,10 +4399,12 @@ class TabularDuckDBSink(ExportSink):
         if self._is_first_batch and self._cfg.idempotent and not self._is_incremental_sync:
             conn = self._ensure_conn()
             if not isinstance(conn, NonCallableMock):
+                self._invalidate_schema_cache()
                 _replace_duckdb_with_empty_table(conn, self.table_name, self._contract_types)
 
     def close(self) -> None:
         """Close the DuckDB connection when owned by this sink."""
+        self._invalidate_schema_cache()
         if self._conn is not None:
             try:
                 if self._owns_conn:
