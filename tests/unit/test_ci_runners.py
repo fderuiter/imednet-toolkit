@@ -37,8 +37,16 @@ def test_quality_gates_loads_canonical_pins_and_builds_commands() -> None:
         "/usr/bin/python3",
         "scripts/audit_dependencies.py",
     ]
-    assert f"semgrep=={pins['semgrep']}" in cmd_map["semgrep"]
-    assert cmd_map["semgrep"][-2:] == ["packages", "scripts"]
+    assert cmd_map["semgrep"] == [
+        "/usr/bin/python3",
+        "scripts/run_semgrep.py",
+        "--config",
+        ".github/semgrep/security-audit.yml",
+        "packages",
+        "scripts",
+    ]
+    assert "uvx" not in cmd_map["semgrep"]
+    assert "p/security-audit" not in cmd_map["semgrep"]
     assert cmd_map["zizmor"] == [
         "uv",
         "run",
@@ -174,7 +182,7 @@ def test_quality_gates_fails_fast_on_command_failure_and_missing_pins(tmp_path: 
         encoding="utf-8",
     )
     (custom_dir / ".github" / "requirements" / "semgrep-requirements.txt").write_text(
-        "semgrep==1.190.0\n",
+        "semgrep==1.190.0 \\\n    --hash=sha256:0123456789abcdef\n",
         encoding="utf-8",
     )
     assert run_quality_gates.load_tool_pins(custom_toml) == {
@@ -185,6 +193,221 @@ def test_quality_gates_fails_fast_on_command_failure_and_missing_pins(tmp_path: 
         "pylint": "4.2.0",
         "zizmor": "1.34.0",
     }
+
+
+def test_run_semgrep_syncs_with_require_hashes_and_reuses_hash_keyed_venv(tmp_path: Path) -> None:
+    from scripts import run_semgrep
+
+    req_file = tmp_path / "semgrep-requirements.txt"
+    req_file.write_text(
+        "semgrep==1.190.0 \\\n"
+        "    --hash=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        encoding="utf-8",
+    )
+    rules_file = tmp_path / "security-audit.yml"
+    rules_file.write_text("rules: []\n", encoding="utf-8")
+    venv_root = tmp_path / "semgrep-venvs"
+
+    recorded: list[list[str]] = []
+
+    def _fake_runner(cmd: list[str], _cwd: Path) -> int:
+        recorded.append(list(cmd))
+        if cmd[:2] == ["uv", "venv"]:
+            venv_dir = Path(cmd[-1])
+            py_exe = run_semgrep._venv_executable(venv_dir, "python")
+            py_exe.parent.mkdir(parents=True, exist_ok=True)
+            py_exe.write_text("", encoding="utf-8")
+        elif cmd[:3] == ["uv", "pip", "sync"]:
+            venv_dir = Path(cmd[cmd.index("--python") + 1]).parents[1]
+            sg_exe = run_semgrep._venv_executable(venv_dir, "semgrep")
+            sg_exe.parent.mkdir(parents=True, exist_ok=True)
+            sg_exe.write_text("", encoding="utf-8")
+        return 0
+
+    rc = run_semgrep.main(
+        [
+            "--requirements",
+            str(req_file),
+            "--config",
+            str(rules_file),
+            "--venv-root",
+            str(venv_root),
+            "packages",
+            "scripts",
+        ],
+        runner=_fake_runner,
+        cwd=tmp_path,
+        python_executable="/usr/bin/python3",
+    )
+    assert rc == 0
+    assert len(recorded) == 3
+    assert recorded[0][:4] == ["uv", "venv", "--python", "/usr/bin/python3"]
+    assert recorded[1][:3] == ["uv", "pip", "sync"]
+    assert "--require-hashes" in recorded[1]
+    assert str(req_file) in recorded[1]
+    assert recorded[2][1:] == [
+        "scan",
+        "--config",
+        str(rules_file),
+        "--metrics",
+        "off",
+        "--error",
+        "packages",
+        "scripts",
+    ]
+
+    # Second run with unchanged requirements reuses the synced venv without re-syncing.
+    recorded.clear()
+    rc2 = run_semgrep.main(
+        [
+            "--requirements",
+            str(req_file),
+            "--config",
+            str(rules_file),
+            "--venv-root",
+            str(venv_root),
+        ],
+        runner=_fake_runner,
+        cwd=tmp_path,
+        python_executable="/usr/bin/python3",
+    )
+    assert rc2 == 0
+    assert len(recorded) == 1
+    assert recorded[0][1] == "scan"
+
+    # Modifying a single hash triggers a fresh hash-keyed venv sync with --require-hashes.
+    req_file.write_text(
+        "semgrep==1.190.0 \\\n"
+        "    --hash=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+        encoding="utf-8",
+    )
+    recorded.clear()
+    rc3 = run_semgrep.main(
+        [
+            "--requirements",
+            str(req_file),
+            "--config",
+            str(rules_file),
+            "--venv-root",
+            str(venv_root),
+        ],
+        runner=_fake_runner,
+        cwd=tmp_path,
+        python_executable="/usr/bin/python3",
+    )
+    assert rc3 == 0
+    assert len(recorded) == 3
+    assert "--require-hashes" in recorded[1]
+
+
+def test_run_semgrep_aborts_before_scan_on_sync_failure_and_rejects_invalid_inputs(
+    tmp_path: Path,
+) -> None:
+    from scripts import run_semgrep
+
+    req_file = tmp_path / "semgrep-requirements.txt"
+    req_file.write_text(
+        "semgrep==1.190.0 \\\n"
+        "    --hash=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        encoding="utf-8",
+    )
+    rules_file = tmp_path / "security-audit.yml"
+    rules_file.write_text("rules: []\n", encoding="utf-8")
+    venv_root = tmp_path / "semgrep-venvs"
+
+    recorded: list[list[str]] = []
+
+    def _fail_sync(cmd: list[str], _cwd: Path) -> int:
+        recorded.append(list(cmd))
+        if cmd[:2] == ["uv", "venv"]:
+            venv_dir = Path(cmd[-1])
+            py_exe = run_semgrep._venv_executable(venv_dir, "python")
+            py_exe.parent.mkdir(parents=True, exist_ok=True)
+            py_exe.write_text("", encoding="utf-8")
+            return 0
+        if cmd[:3] == ["uv", "pip", "sync"]:
+            return 2
+        return 0
+
+    rc = run_semgrep.main(
+        [
+            "--requirements",
+            str(req_file),
+            "--config",
+            str(rules_file),
+            "--venv-root",
+            str(venv_root),
+        ],
+        runner=_fail_sync,
+        cwd=tmp_path,
+    )
+    assert rc == 2
+    assert len(recorded) == 2
+    assert not any("scan" in cmd for cmd in recorded)
+
+    # Reject remote ruleset references before invoking any subprocess.
+    recorded.clear()
+    for bad_config in (
+        "p/security-audit",
+        "r/python.lang.security",
+        "https://semgrep.dev/c/p/security-audit",
+        "auto",
+        str(tmp_path / "missing.yml"),
+    ):
+        assert (
+            run_semgrep.main(
+                [
+                    "--requirements",
+                    str(req_file),
+                    "--config",
+                    bad_config,
+                    "--venv-root",
+                    str(venv_root),
+                ],
+                runner=_fail_sync,
+                cwd=tmp_path,
+            )
+            == 1
+        )
+    assert not recorded
+
+    # Reject unhashed requirements file before invoking uv pip sync.
+    unhashed_req = tmp_path / "unhashed.txt"
+    unhashed_req.write_text("semgrep==1.190.0\n", encoding="utf-8")
+    assert (
+        run_semgrep.main(
+            [
+                "--requirements",
+                str(unhashed_req),
+                "--config",
+                str(rules_file),
+                "--venv-root",
+                str(venv_root),
+            ],
+            runner=_fail_sync,
+            cwd=tmp_path,
+        )
+        == 1
+    )
+    assert not recorded
+
+    # Reject storing the isolated scanner venv inside the workspace .venv directory.
+    assert (
+        run_semgrep.main(
+            [
+                "--requirements",
+                str(req_file),
+                "--config",
+                str(rules_file),
+                "--venv-root",
+                str(tmp_path / ".venv" / "semgrep"),
+            ],
+            runner=_fail_sync,
+            cwd=tmp_path,
+        )
+        == 1
+    )
+    assert not recorded
 
 
 @pytest.mark.parametrize(

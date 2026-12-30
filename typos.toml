@@ -1,5 +1,5 @@
 [files]
-extend-exclude = ["**/CHANGELOG.md", "CHANGELOG.md"]
+extend-exclude = ["**/CHANGELOG.md", "CHANGELOG.md", ".github/semgrep/**"]
 
 [default.extend-words]
 ba = "ba"

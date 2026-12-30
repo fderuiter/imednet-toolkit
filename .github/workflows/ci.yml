@@ -37,6 +37,9 @@ jobs:
           deny-licenses: GPL-2.0, GPL-3.0, AGPL-3.0, LGPL-2.1, LGPL-3.0
           # Dev/CI-only static analysis and security scanner tools (never shipped in runtime wheels)
           allow-dependencies-licenses: pkg:pypi/pylint, pkg:pypi/astroid, pkg:pypi/semgrep
+          # Isolated dev/CI-only Semgrep 1.190.0 upstream vendor pins (mcp==1.29.0, wcmatch==8.5.2;
+          # never in uv.lock or shipped wheels — see docs/reference/security_exceptions.rst)
+          allow-ghsas: GHSA-5h93-6whr-6q8j, GHSA-84m7-p3x7-pcfv, GHSA-qx49-fqc8-xw99, GHSA-rwrf-2pqf-9j8j, GHSA-w4fh-qvv9-3v23, GHSA-53pm-wgxf-c6qf, GHSA-5fhc-4v76-7q52
           comment-summary-in-pr: never
 
   # ------------------------------------------------------------------

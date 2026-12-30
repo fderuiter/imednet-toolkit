@@ -33,9 +33,9 @@ def _parse_exact_pin(requirements: Sequence[object], package_name: str, source_l
     prefix = f"{package_name}=="
     for entry in requirements:
         if isinstance(entry, str):
-            cleaned = entry.split("#", 1)[0].strip()
+            cleaned = entry.split("#", 1)[0].split(";", 1)[0].rstrip("\\").strip()
             if cleaned.startswith(prefix):
-                version = cleaned[len(prefix) :].strip()
+                version = cleaned[len(prefix) :].split()[0].strip()
                 if version:
                     return version
     raise QualityGateConfigError(f"Missing pinned version for '{package_name}' in {source_label}")
@@ -125,16 +125,10 @@ def build_commands(
             (
                 "semgrep",
                 [
-                    "uvx",
-                    "--from",
-                    f"semgrep=={pins['semgrep']}",
-                    "semgrep",
-                    "scan",
+                    python_executable,
+                    "scripts/run_semgrep.py",
                     "--config",
-                    "p/security-audit",
-                    "--metrics",
-                    "off",
-                    "--error",
+                    ".github/semgrep/security-audit.yml",
                     "packages",
                     "scripts",
                 ],

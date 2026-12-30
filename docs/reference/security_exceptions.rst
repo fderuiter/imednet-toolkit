@@ -93,7 +93,7 @@ Isolated Semgrep scanner environment
 ------------------------------------
 
 **Owner:** repository maintainer (``fderuiter``).
-**Last verified:** December 28, 2026.
+**Last verified:** December 30, 2026.
 **Next review:** Next Semgrep release after 1.190.0.
 
 Semgrep 1.190.0 pins ``mcp==1.29.0`` and ``opentelemetry-api~=1.45.2`` upstream.
@@ -101,20 +101,28 @@ Those vendor pins belong strictly to the static code scanner, not to the shipped
 SDK, workflow plugins, documentation dependencies, or Hatch ``lint`` environment.
 Local Hatch verification (``semgrep-check`` in ``pyproject.toml``), the CI
 ``quality`` job, and the release ``verify-quality`` job isolate Semgrep inside
-an ephemeral ``uvx`` tool environment:
+a hash-keyed virtual environment outside the workspace ``.venv`` directory via
+``scripts/run_semgrep.py``:
 
 .. code-block:: bash
 
-   uvx --from "semgrep==1.190.0" semgrep scan --config p/security-audit --metrics off --error packages
+   uv run python scripts/run_semgrep.py --config .github/semgrep/security-audit.yml packages scripts
 
-Because ``semgrep==1.190.0`` is excluded from ``[tool.hatch.envs.lint].dependencies``,
-the ``lint`` environment runs on the active Python 3.12, 3.13, or 3.14
-interpreter without ``UV_NO_CONFIG`` and enforces all ``tool.uv.constraint-dependencies``
-security floors (including ``opentelemetry-api>=1.45.2``, ``soupsieve>=4.1.1``,
-``mako>=1.4.2``, and ``apache-airflow-providers-smtp>=3.2.2``) with zero
-``--ignore-vuln`` flags.
+Under the hood, ``scripts/run_semgrep.py`` syncs an isolated scanner virtual
+environment using ``uv pip sync --require-hashes .github/requirements/semgrep-requirements.txt``
+so Semgrep and every transitive dependency are verified against checked-in
+SHA-256 hashes, then runs ``semgrep scan --metrics off --error`` against the
+vendored local ruleset ``.github/semgrep/security-audit.yml`` (a versioned
+snapshot of ``p/security-audit``) with zero remote ruleset fetches.
 
-.. list-table:: Upstream Semgrep 1.190.0 vendor pins (isolated via ``uvx``)
+Because ``semgrep==1.190.0`` and its transitives stay excluded from ``uv.lock``,
+``[dependency-groups]``, and ``[tool.hatch.envs.lint]``, the workspace and
+``lint`` environment run on Python 3.12, 3.13, or 3.14 without ``UV_NO_CONFIG``
+and enforce all ``tool.uv.constraint-dependencies`` security floors (including
+``opentelemetry-api>=1.45.2``, ``soupsieve>=4.1.1``, ``mako>=1.4.2``, and
+``apache-airflow-providers-smtp>=3.2.2``) with zero ``--ignore-vuln`` flags.
+
+.. list-table:: Upstream Semgrep 1.190.0 vendor pins (isolated via ``scripts/run_semgrep.py``)
    :header-rows: 1
    :widths: 30 45 25
 
@@ -122,23 +130,46 @@ security floors (including ``opentelemetry-api>=1.45.2``, ``soupsieve>=4.1.1``,
      - Upstream advisory IDs
      - Reported fixed versions
    * - ``mcp==1.29.0``
-     - CVE-2026-116684, CVE-2026-116685, CVE-2026-116686, CVE-2026-115563
+     - CVE-2026-116684 (GHSA-w4fh-qvv9-3v23), CVE-2026-116685 (GHSA-5h93-6whr-6q8j), CVE-2026-116686 (GHSA-rwrf-2pqf-9j8j), CVE-2026-115563 (GHSA-qx49-fqc8-xw99)
      - 1.30.0+
    * - ``mcp==1.29.0``
-     - CVE-2026-59951
+     - CVE-2026-59951 (GHSA-84m7-p3x7-pcfv)
      - 2.2.0
    * - ``wcmatch==8.5.2``
-     - CVE-2026-132276, CVE-2026-141598
+     - CVE-2026-132276 (GHSA-53pm-wgxf-c6qf), CVE-2026-141598 (GHSA-5fhc-4v76-7q52)
      - 11.2, 13.0.0 respectively; pending upstream Semgrep bump
 
-Verification invokes ``semgrep scan`` with metrics disabled; it does not start an
-MCP server or enable affected server features, and never installs Semgrep's
-transitive dependencies into workspace or Hatch environments. Do not use scanner
-tool environments to host services or deploy application code.
+Because ``.github/requirements/semgrep-requirements.txt`` pins all transitive
+dependencies with SHA-256 hashes, GitHub's ``Dependency Review`` job in
+``.github/workflows/ci.yml`` allowlists only those seven GHSA IDs via
+``allow-ghsas`` while ``scripts/audit_dependencies.py`` continues to enforce
+zero ignored advisories across ``uv.lock``. Prune obsolete GHSA entries from
+``allow-ghsas`` whenever an upstream Semgrep upgrade bumps ``mcp`` or
+``wcmatch``.
 
-Upgrade the ``semgrep==1.190.0`` pin in ``.github/requirements/semgrep-requirements.txt`` (monitored by Dependabot) when
-upstream releases compatible constraints, and rerun the complete quality gate. Do not force incompatible transitive versions or
-add ``--ignore-vuln`` flags to workspace audits.
+Verification invokes ``semgrep scan`` with metrics disabled against the local
+ruleset file; it does not start an MCP server or enable affected server
+features, and never installs Semgrep's transitive dependencies into workspace
+or Hatch environments. Do not use scanner tool environments to host services or
+deploy application code.
+
+When upgrading Semgrep (for example after Dependabot updates the direct pin in
+``.github/requirements/semgrep-requirements.in``), recompile the universal
+hash-locked requirements file and rerun the complete quality gate:
+
+.. code-block:: bash
+
+   uv pip compile .github/requirements/semgrep-requirements.in \
+     --output-file .github/requirements/semgrep-requirements.txt \
+     --generate-hashes \
+     --universal \
+     --python-version 3.12
+
+To refresh the vendored ``.github/semgrep/security-audit.yml`` ruleset snapshot,
+download the updated ``p/security-audit`` YAML, preserve the snapshot date and
+upstream source header comments, review the rule diff explicitly, and rerun
+``uv run python scripts/run_quality_gates.py``. Do not force incompatible
+transitive versions or add ``--ignore-vuln`` flags to workspace audits.
 
 Upstream evidence:
 
