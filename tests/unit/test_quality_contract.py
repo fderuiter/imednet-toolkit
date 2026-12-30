@@ -3172,7 +3172,15 @@ def test_canonical_required_status_checks_match_workflows_and_contributing() -> 
     declared_checks = config["required_status_checks"]
     assert isinstance(declared_checks, list)
     declared_contexts = [entry["context"] for entry in declared_checks]
-    assert declared_contexts == ["CI Gate", "Semantic PR Title"]
+    assert declared_contexts == [
+        "Workspace Quality & Security",
+        "Semantic PR Title",
+        "Plan CI Execution",
+        "Build Distribution",
+        "Hermetic Integration Sandbox",
+        "Validate Package Consumption",
+        "Build Documentation",
+    ]
 
     for entry in declared_checks:
         workflow_rel = entry["workflow"]
@@ -3191,13 +3199,22 @@ def test_canonical_required_status_checks_match_workflows_and_contributing() -> 
     assert {
         (entry["workflow"], entry["job_id"], entry["context"]) for entry in declared_checks
     } == {
-        (".github/workflows/ci.yml", "ci-gate", "CI Gate"),
+        (".github/workflows/ci.yml", "quality", "Workspace Quality & Security"),
         (".github/workflows/semantic-pr-title.yml", "semantic-pr-title", "Semantic PR Title"),
+        (".github/workflows/ci.yml", "plan", "Plan CI Execution"),
+        (".github/workflows/ci.yml", "build", "Build Distribution"),
+        (".github/workflows/ci.yml", "integration-sandbox", "Hermetic Integration Sandbox"),
+        (
+            ".github/workflows/ci.yml",
+            "validate-package-consumption",
+            "Validate Package Consumption",
+        ),
+        (".github/workflows/ci.yml", "docs", "Build Documentation"),
     }
 
     contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
-    assert "`CI Gate`" in contributing
-    assert "`Semantic PR Title`" in contributing
+    for context in declared_contexts:
+        assert f"`{context}`" in contributing
     assert ".github/required-status-checks.json" in contributing
     assert "scripts/verify_branch_protection.py" in contributing
 

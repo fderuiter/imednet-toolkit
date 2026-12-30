@@ -4,14 +4,39 @@
   "ruleset_name": "Protect main",
   "required_status_checks": [
     {
-      "context": "CI Gate",
+      "context": "Workspace Quality & Security",
       "workflow": ".github/workflows/ci.yml",
-      "job_id": "ci-gate"
+      "job_id": "quality"
     },
     {
       "context": "Semantic PR Title",
       "workflow": ".github/workflows/semantic-pr-title.yml",
       "job_id": "semantic-pr-title"
+    },
+    {
+      "context": "Plan CI Execution",
+      "workflow": ".github/workflows/ci.yml",
+      "job_id": "plan"
+    },
+    {
+      "context": "Build Distribution",
+      "workflow": ".github/workflows/ci.yml",
+      "job_id": "build"
+    },
+    {
+      "context": "Hermetic Integration Sandbox",
+      "workflow": ".github/workflows/ci.yml",
+      "job_id": "integration-sandbox"
+    },
+    {
+      "context": "Validate Package Consumption",
+      "workflow": ".github/workflows/ci.yml",
+      "job_id": "validate-package-consumption"
+    },
+    {
+      "context": "Build Documentation",
+      "workflow": ".github/workflows/ci.yml",
+      "job_id": "docs"
     }
   ]
 }
