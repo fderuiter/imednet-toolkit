@@ -338,7 +338,7 @@ wheels = [
 
 [[package]]
 name = "apache-airflow-providers-amazon"
-version = "9.42.0"
+version = "9.43.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "apache-airflow" },
@@ -353,26 +353,27 @@ dependencies = [
     { name = "jsonpath-ng" },
     { name = "marshmallow" },
     { name = "pyathena" },
+    { name = "python-slugify" },
     { name = "redshift-connector" },
     { name = "sagemaker-studio" },
     { name = "watchtower" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d3/c8/7a96ba6feb1f2c9e98a72a6c7941332e8225695233fff8da69f277d859bc/apache_airflow_providers_amazon-9.42.0.tar.gz", hash = "sha256:6b522f4d0ff25d5101ea7b700758af5a230f131abd7671e728b5e18cb6f36721", size = 2485466, upload-time = "2026-12-08T20:00:18.204Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/10/a7/465ad8c70e8389b8f38fa3b64171dd4bd008f9424a180d995750ee557d25/apache_airflow_providers_amazon-9.43.0.tar.gz", hash = "sha256:9f0236090e196176dd5e5940242fd15b4e035ff3296af9e0d307bedf39a2dfb4", size = 2519596, upload-time = "2026-12-23T23:33:24.261Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/11/b4/257efee23312c7f099b7e0dae8f5e306ee2116ef334cbd5fc714ac305f20/apache_airflow_providers_amazon-9.42.0-py3-none-any.whl", hash = "sha256:2107fdb640f5def42746a442b8f3b819b409c9b7bd7c244afcf7d5ed5ea9e167", size = 865545, upload-time = "2026-12-08T19:59:36.921Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/14/078a8fb1c960f7bd2df0ecd7f913fca9669bc94363d1613888a57f4cd739/apache_airflow_providers_amazon-9.43.0-py3-none-any.whl", hash = "sha256:d4b6c9920916289c6e8794c58db32adcf1d4731b19055f5d7b838ceeae6a2974", size = 875366, upload-time = "2026-12-23T23:32:33.236Z" },
 ]
 
 [[package]]
 name = "apache-airflow-providers-common-compat"
-version = "1.23.1"
+version = "1.24.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "apache-airflow" },
     { name = "asgiref" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/84/fb/4ffc23f418bbcae1ae60b1a2dc628d3a8875d877d40e84dae0d6cb2f5bbc/apache_airflow_providers_common_compat-1.23.1.tar.gz", hash = "sha256:b1c31d63a37ac0adf8f6683d86692eddc645c91955b7f4c446f5ded547559fec", size = 59662, upload-time = "2026-11-09T18:25:37.746Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b0/c3/2f60c72ae4f6af597496ce749bbe8fe879ab8ac65e4cbb358c6251ef7c75/apache_airflow_providers_common_compat-1.24.0.tar.gz", hash = "sha256:11139a5e4880c8e45f0cd290742540dfefa157d56dbe5bf03a3b2566e01da1dd", size = 64013, upload-time = "2026-12-23T23:33:33.2Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/58/70/5ae286a540f7fd19b2b6c2d4ad183938a11a45e0cbdf4cb4ef0dbf124aaf/apache_airflow_providers_common_compat-1.23.1-py3-none-any.whl", hash = "sha256:43bf19e4914bcfda75d63eef4095638b7a205d1e0bd433b2e980e93e209cb8fd", size = 52867, upload-time = "2026-11-09T18:25:00.358Z" },
+    { url = "https://files.pythonhosted.org/packages/48/4b/323916f065951ff3ad58b8ef548252677b9bf04f341a5809edc45547ee67/apache_airflow_providers_common_compat-1.24.0-py3-none-any.whl", hash = "sha256:5b39b0948686eb30cc9f2ec6a995f3412cfc1c14f95a2117519ef12ab8712bcc", size = 55281, upload-time = "2026-12-23T23:32:45.565Z" },
 ]
 
 [[package]]
@@ -3904,11 +3905,11 @@ wheels = [
 
 [[package]]
 name = "pygments"
-version = "2.21.0"
+version = "2.21.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/49/2e/ced460408999b33da6b31b0021b0f37d329e202d4169aeb164493778f25b/pygments-2.21.0.tar.gz", hash = "sha256:610ca751c9bc2492b38eb9a38a7fbc93edbbb2d7182edaf34e66ae493dee5c8c", size = 5005329, upload-time = "2026-08-17T08:02:48.824Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/79/ed/5d12f19e8ad5e6a2ba0e1e10cdb1de6ee77a266065dc893645412aeb82bc/pygments-2.21.1.tar.gz", hash = "sha256:53c6f74de0141a082ac434e208b3f467b4698804b75b40e5e1570f331b04243d", size = 5025033, upload-time = "2026-12-22T15:22:01.358Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl", hash = "sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9", size = 1250147, upload-time = "2026-08-17T08:02:44.912Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/69/7571ad1e4f4bc84a53d917d18e4cf0b75c2c71b2ee5baeb44637a91c47f6/pygments-2.21.1-py3-none-any.whl", hash = "sha256:25abec17e464ad42ce80606a0f2f9d9097c59868e168ec41f28620c1d74f15e6", size = 1256096, upload-time = "2026-12-22T15:21:59.604Z" },
 ]
 
 [[package]]
