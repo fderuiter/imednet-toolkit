@@ -571,13 +571,37 @@ def test_login_then_logout() -> None:
     assert (logout.method, logout.url.path) == ("DELETE", "/api/v26.3/session")
 
 
-def test_access_token_is_sent_as_bearer_without_login_or_logout() -> None:
-    script = Script(EMPTY)
+def test_access_token_verifies_vault_identity_and_sends_bearer_without_logout() -> None:
+    script = Script(LOGIN, EMPTY)
     with make_client(script, VeevaCredentials(access_token="veeva-vault-token")) as client:
         list(client.query("SELECT id FROM site__v"))
 
-    (query,) = script.requests
+    verify, query = script.requests
+    assert (verify.method, verify.url.path) == ("GET", "/api/v26.3/auth")
+    assert verify.headers["Authorization"] == "Bearer veeva-vault-token"
+    assert (query.method, query.url.path) == ("POST", "/api/v26.3/query")
     assert query.headers["Authorization"] == "Bearer veeva-vault-token"
+
+
+@pytest.mark.parametrize(
+    "auth_payload",
+    [
+        {**LOGIN, "vaultId": 7},
+        {**LOGIN, "vaultIds": [{"id": SIMULATED_VAULT_ID, "url": "https://other.veevavault.com"}]},
+        {"responseStatus": "SUCCESS", "data": []},
+    ],
+)
+def test_access_token_mismatching_vault_raises_before_any_query_or_write(
+    auth_payload: dict[str, Any],
+) -> None:
+    script = Script(auth_payload, EMPTY)
+    with (
+        make_client(script, VeevaCredentials(access_token="veeva-vault-token")) as client,
+        pytest.raises(ConfigurationError, match="Nothing was read or written"),
+    ):
+        list(client.query("SELECT id FROM site__v"))
+
+    assert [(r.method, r.url.path) for r in script.requests] == [("GET", "/api/v26.3/auth")]
 
 
 @pytest.mark.parametrize(

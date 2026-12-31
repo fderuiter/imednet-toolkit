@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from imednet.errors import ConfigurationError, ImednetError
+from imednet.spi.cli import cli_secret_context
 
 DEFAULT_API_VERSION = "v26.3"
 MAX_BATCH_SIZE = 500
@@ -56,6 +57,21 @@ class VeevaCredentials:
     username: str | None = None
     password: str | None = field(default=None, repr=False)
     access_token: str | None = field(default=None, repr=False)
+
+    @property
+    def auth_mode(self) -> str:
+        """Return ``'access-token'`` or ``'password'`` based on populated fields."""
+        return "access-token" if self.access_token else "password"
+
+    def secret_values(self) -> tuple[str, ...]:
+        """Return non-empty secret strings held by these credentials for redaction."""
+        values: list[str] = []
+        if self.password:
+            values.append(self.password)
+        if self.access_token:
+            values.append(self.access_token)
+            values.append(f"Bearer {self.access_token}")
+        return tuple(values)
 
     @classmethod
     def from_env(cls) -> VeevaCredentials | None:
@@ -232,6 +248,7 @@ class VeevaClient:
         self._credentials = credentials
         self._prefix = f"/api/{api_version}"
         self._session: str | None = None
+        self._known_secrets: set[str] = set(credentials.secret_values())
         self._http = httpx.Client(
             base_url=f"https://{self.host}",
             timeout=_TIMEOUT_SECONDS,
@@ -260,26 +277,23 @@ class VeevaClient:
             self._session = None
             self._http.close()
 
-    def login(self) -> None:
-        """Authenticate and confirm the session belongs to the configured Vault."""
-        creds = self._credentials
-        if creds.access_token:
-            self._session = f"Bearer {creds.access_token}"
-            return
-        payload = self._send(
-            "POST",
-            f"{self._prefix}/auth",
-            authenticated=False,
-            data={
-                "username": creds.username or "",
-                "password": creds.password or "",
-                "vaultDNS": self.host,
-            },
-        )
-        # Set before verifying so close() also ends a session opened in the wrong Vault.
-        self._session = str(payload.get("sessionId") or "")
-        if not self._session:
-            raise VeevaError("Vault accepted the login but returned no session.")
+    def _record_secret(self, value: str | None) -> None:
+        if value:
+            self._known_secrets.add(value)
+            if value.startswith("Bearer "):
+                raw = value.removeprefix("Bearer ").strip()
+                if raw:
+                    self._known_secrets.add(raw)
+
+    def active_secrets(self) -> tuple[str, ...]:
+        """Return all credential and runtime session secrets observed by this client."""
+        secrets_out = set(self._known_secrets)
+        if self._session:
+            secrets_out.add(self._session)
+        return tuple(sorted(secrets_out))
+
+    def _verify_vault_identity(self, payload: Mapping[str, Any]) -> None:
+        """Confirm that Vault's auth payload matches the configured ``vault_id`` and ``host``."""
         hosts = {
             str(entry.get("id")): urlsplit(str(entry.get("url") or "")).hostname
             for entry in payload.get("vaultIds") or []
@@ -292,21 +306,56 @@ class VeevaClient:
                 "Check the Vault DNS, the Vault ID and this user's access."
             )
 
+    def login(self) -> None:
+        """Authenticate and confirm the session belongs to the configured Vault."""
+        creds = self._credentials
+        with cli_secret_context(*self.active_secrets()):
+            if creds.access_token:
+                bearer = f"Bearer {creds.access_token}"
+                self._record_secret(bearer)
+                payload = self._send(
+                    "GET",
+                    f"{self._prefix}/auth",
+                    authenticated=False,
+                    headers={"Authorization": bearer},
+                )
+                self._verify_vault_identity(payload)
+                self._session = bearer
+                return
+            payload = self._send(
+                "POST",
+                f"{self._prefix}/auth",
+                authenticated=False,
+                data={
+                    "username": creds.username or "",
+                    "password": creds.password or "",
+                    "vaultDNS": self.host,
+                },
+            )
+            # Set before verifying so close() also ends a session opened in the wrong Vault.
+            self._session = str(payload.get("sessionId") or "")
+            if not self._session:
+                raise VeevaError("Vault accepted the login but returned no session.")
+            self._record_secret(self._session)
+            self._verify_vault_identity(payload)
+
     def _send(
         self, method: str, url: str, *, authenticated: bool = True, **kwargs: Any
     ) -> dict[str, Any]:
         """Send one request, retrying transient failures. Every call here is repeatable."""
         can_relogin = authenticated and self._credentials.access_token is None
+        extra_headers = dict(kwargs.pop("headers", None) or {})
         attempt = 0
         while True:
             attempt += 1
-            headers: dict[str, str] = {}
+            headers: dict[str, str] = dict(extra_headers)
             if authenticated:
                 if self._session is None:
                     self.login()
                 headers["Authorization"] = self._session or ""
             try:
-                return self._send_once(method, url, headers=headers, **kwargs)
+                with cli_secret_context(*self.active_secrets()):
+                    return self._send_once(method, url, headers=headers, **kwargs)
             except VeevaApiError as exc:
                 if exc.error_type == "INVALID_SESSION_ID" and can_relogin:
                     can_relogin = False

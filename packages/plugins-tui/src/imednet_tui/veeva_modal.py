@@ -11,10 +11,10 @@ from rich.text import Text
 from textual.binding import Binding, BindingType
 from textual.containers import Container, Horizontal, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, DataTable, Input, Static
+from textual.widgets import Button, Checkbox, DataTable, Input, Static
 
 from imednet.errors import ImednetError
-from imednet.spi.cli import redact_cli_secrets
+from imednet.spi.cli import cli_secret_context, redact_cli_secrets
 from imednet.spi.utils import SensitivityRegistry
 
 from .veeva_mapping_modal import VeevaMappingModal
@@ -59,6 +59,8 @@ class VeevaSyncModal(ModalScreen[None]):
         display: none; height: auto; border: solid $primary; padding: 0 1;
     }
     VeevaSyncModal #veeva-login.visible { display: block; }
+    VeevaSyncModal #veeva-save-credentials { height: auto; margin-top: 1; }
+    VeevaSyncModal #veeva-save-credentials.hidden { display: none; }
     VeevaSyncModal #veeva-confirm {
         display: none; height: auto; border: heavy $warning; padding: 0 1;
     }
@@ -115,6 +117,9 @@ class VeevaSyncModal(ModalScreen[None]):
         self._written: set[int] = set()
         self._show_unchanged = False
         self._busy = False
+        self._known_secrets: set[str] = set()
+        self._target_vault: tuple[str, int] | None = None
+        self._save_on_success = False
 
     def compose(self) -> ComposeResult:
         """Lay out the status, change table, detail pane, prompts and actions."""
@@ -126,9 +131,18 @@ class VeevaSyncModal(ModalScreen[None]):
             )
             yield Static("Starting...", id="veeva-status", markup=False)
             with Container(id="veeva-login"):
-                yield Static("Sign in to Vault. These are used once and not saved.")
+                yield Static(
+                    "Sign in to Vault. These are used once unless saved below.",
+                    id="veeva-login-help",
+                    markup=False,
+                )
                 yield Input(placeholder="Vault user name", id="veeva-username")
                 yield Input(placeholder="Password", password=True, id="veeva-password")
+                yield Checkbox(
+                    "Save credentials for this profile",
+                    value=False,
+                    id="veeva-save-credentials",
+                )
             yield DataTable(id="veeva-table", cursor_type="row", zebra_stripes=True)
             with VerticalScroll(id="veeva-detail"):
                 yield Static("", id="veeva-detail-text", markup=False)
@@ -176,24 +190,46 @@ class VeevaSyncModal(ModalScreen[None]):
         self.run_worker(self._preview(), exclusive=True, group="veeva")
 
     async def _preview(self) -> None:
+        unlock_session = getattr(self.app, "_vault_session", None)
+        save_notice: str | None = None
         try:
             source = self._source = await self._fetch_source()
             if self._connector is None:
+                auth = self._veeva.VeevaSessionAuth(
+                    explicit=self._credentials,
+                    on_missing=self._require_sign_in,
+                    store_options=self._veeva.VeevaStoreOptions(unlock_session=unlock_session),
+                )
                 self._connector = await asyncio.to_thread(
                     self._veeva.open_connector,
                     self._study_key,
                     source,
                     sdk=self._sdk,
-                    credentials=self._get_credentials,
+                    credentials=auth,
                 )
+                self._record_connector_secrets()
             self._plan = await asyncio.to_thread(self._connector.plan, source)
+            self._record_connector_secrets()
+            if (
+                self._save_on_success
+                and self._credentials is not None
+                and self._connector is not None
+                and not self._connector.simulated
+            ):
+                save_notice = await self._save_entered_credentials(unlock_session)
         except _SignInNeededError:
-            self._set_busy(False, "Vault credentials are not set in the environment.")
+            self._configure_login_prompt(unlock_session)
+            self._set_busy(
+                False,
+                "Vault credentials are not saved for this profile or set in the environment.",
+            )
             self._set_visible("veeva-login", True)
             self.query_one("#veeva-username", Input).focus()
             return
         except ImednetError as exc:
-            message = f"Could not preview: {redact_cli_secrets(str(exc))}"
+            self._record_connector_secrets()
+            with cli_secret_context(*self._active_secrets()):
+                message = f"Could not preview: {redact_cli_secrets(str(exc))}"
             if isinstance(exc, self._veeva.MappingError):
                 message += " Press m to fix the mapping."  # Uses the open connection.
             else:
@@ -202,7 +238,10 @@ class VeevaSyncModal(ModalScreen[None]):
             return
         self._errors, self._written = {}, set()
         self._show_plan()
-        self._set_busy(False, self._summary())
+        summary = self._summary()
+        if save_notice:
+            summary = f"{summary}\n{save_notice}"
+        self._set_busy(False, summary)
         self.query_one(DataTable).focus()
 
     async def _fetch_source(self) -> Any:
@@ -210,17 +249,82 @@ class VeevaSyncModal(ModalScreen[None]):
             return await self._veeva.async_fetch_source(self._sdk, self._study_key)
         return await asyncio.to_thread(self._veeva.fetch_source, self._sdk, self._study_key)
 
+    def _record_secrets(self, *values: str | None) -> None:
+        for value in values:
+            if value:
+                self._known_secrets.add(value)
+
+    def _record_connector_secrets(self) -> None:
+        if self._credentials is not None and hasattr(self._credentials, "secret_values"):
+            self._record_secrets(*self._credentials.secret_values())
+        client = getattr(self._connector, "client", None)
+        if client is not None and hasattr(client, "active_secrets"):
+            self._record_secrets(*client.active_secrets())
+
+    def _active_secrets(self) -> tuple[str, ...]:
+        self._record_connector_secrets()
+        return tuple(sorted(self._known_secrets))
+
+    def _can_save_credentials(self, unlock_session: Any) -> bool:
+        if self._veeva is None or not hasattr(self._veeva, "can_save_veeva_credentials"):
+            return False
+        scope = None
+        if self._target_vault is not None:
+            host, vault_id = self._target_vault
+            profile = self._veeva.resolve_veeva_profile(sdk=self._sdk)
+            scope = self._veeva.VeevaCredentialScope(profile=profile, host=host, vault_id=vault_id)
+        return bool(
+            self._veeva.can_save_veeva_credentials(
+                sdk=self._sdk,
+                scope=scope,
+                unlock_session=unlock_session,
+            )
+        )
+
+    def _configure_login_prompt(self, unlock_session: Any) -> None:
+        can_save = self._can_save_credentials(unlock_session)
+        save_box = self.query_one("#veeva-save-credentials", Checkbox)
+        save_box.value = False
+        save_box.set_class(not can_save, "hidden")
+        help_text = (
+            "Sign in to Vault. These are used once unless you opt to save them below."
+            if can_save
+            else "Sign in to Vault. These are used once and not saved."
+        )
+        self.query_one("#veeva-login-help", Static).update(help_text)
+
+    async def _save_entered_credentials(self, unlock_session: Any) -> str:
+        self._save_on_success = False
+        self.query_one("#veeva-save-credentials", Checkbox).value = False
+        profile = self._veeva.resolve_veeva_profile(sdk=self._sdk)
+        scope = self._veeva.VeevaCredentialScope(
+            profile=profile,
+            host=self._connector.config.vault_dns,
+            vault_id=self._connector.config.vault_id,
+        )
+        try:
+            await asyncio.to_thread(
+                self._veeva.save_veeva_credentials,
+                scope,
+                self._credentials,
+                unlock_session=unlock_session,
+            )
+        except Exception as exc:
+            with cli_secret_context(*self._active_secrets()):
+                return f"Warning: could not save credentials ({redact_cli_secrets(str(exc))})."
+        return "Saved Vault credentials for this profile."
+
     async def _reset_connection(self) -> None:
         """Drop the connection and typed credentials so the next try starts clean."""
+        self._record_connector_secrets()
         connector, self._connector, self._credentials = self._connector, None, None
+        self._save_on_success = False
         if connector is not None:
             await asyncio.to_thread(connector.client.close)
 
-    def _get_credentials(self) -> Any:
-        found = self._credentials or self._veeva.VeevaCredentials.from_env()
-        if found is None:
-            raise _SignInNeededError
-        return found
+    def _require_sign_in(self, host: str, vault_id: int) -> Any:
+        self._target_vault = (host, vault_id)
+        raise _SignInNeededError
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         """Move from the user name to the password, then sign in."""
@@ -235,6 +339,9 @@ class VeevaSyncModal(ModalScreen[None]):
             self._credentials = self._veeva.VeevaCredentials(
                 username=username.value.strip(), password=password.value
             )
+            self._record_connector_secrets()
+            save_box = self.query_one("#veeva-save-credentials", Checkbox)
+            self._save_on_success = bool(save_box.value and not save_box.has_class("hidden"))
             password.value = ""
             self.action_refresh_preview()
 
@@ -268,7 +375,10 @@ class VeevaSyncModal(ModalScreen[None]):
                 self._connector.apply, self._plan, on_progress=on_progress
             )
         except ImednetError as exc:
-            self._set_busy(False, f"Nothing was written: {redact_cli_secrets(str(exc))}")
+            self._record_connector_secrets()
+            with cli_secret_context(*self._active_secrets()):
+                redacted = redact_cli_secrets(str(exc))
+            self._set_busy(False, f"Nothing was written: {redacted}")
             return
         self._written = {id(change) for change in report.applied}
         self._errors = {id(change): error for change, error in report.failed}

@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Any
 
 from imednet.cli.decorators import (
     cli_execution_guard,
+    cli_secret_context,
     redact_cli_secrets,
     validate_cli_path_segment,
     with_sdk,
@@ -139,6 +140,7 @@ __all__ = [
     "build_profile_sdk",
     "clear_line",
     "cli_execution_guard",
+    "cli_secret_context",
     "collect_list_items_with_remainder",
     "console",
     "default_profiles_path",

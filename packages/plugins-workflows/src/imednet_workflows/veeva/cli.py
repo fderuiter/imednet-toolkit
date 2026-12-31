@@ -11,19 +11,21 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from imednet.errors import ConfigurationError
+from imednet.errors import ConfigurationError, ImednetError
 from imednet.spi.cli import (
     add_mask_phi_arg,
     add_no_interactive,
     add_output_format,
     add_simulation_arg,
     add_study_key_args,
+    cli_secret_context,
     display_list,
     emit_json,
     fetching_status,
     flush_stdout,
     is_non_interactive,
     print_error,
+    redact_cli_secrets,
     resolve_output_format,
     resolve_study_key,
     simulation_mode_context,
@@ -34,6 +36,7 @@ from imednet.spi.cli import (
 
 from .._workflow_helpers import is_simulation_mode_active
 from ..wizard import print_progress, prompt_confirm, prompt_input
+from .cli_auth import setup_auth_parser
 from .cli_mapping import (
     ask_for_matches,
     item_row,
@@ -74,7 +77,12 @@ from .discovery import (
 from .export import export_vault
 from .mapping import MappingEditor, confident_field
 from .planner import PlannedChange, SourceData, SyncAction, SyncPlan
-from .session import environment_credentials, open_connector
+from .session import (
+    VeevaSessionAuth,
+    environment_credentials,
+    open_connector,
+    resolve_veeva_credentials,
+)
 
 if TYPE_CHECKING:
     from imednet import ImednetSDK
@@ -101,14 +109,46 @@ def _say(message: str = "") -> None:
     write_stdout(message)
 
 
-def _credentials(options: argparse.Namespace) -> VeevaCredentials:
-    """Return credentials from the environment, or ask for them when a person is there."""
-    if VeevaCredentials.from_env() is not None or not _can_prompt(options):
+def _record_secrets(options: argparse.Namespace, *values: str | None) -> None:
+    bag: set[str] | None = getattr(options, "_veeva_secrets", None)
+    if bag is None:
+        bag = set()
+        options._veeva_secrets = bag  # noqa: SLF001
+    for value in values:
+        if value:
+            bag.add(value)
+
+
+def _prompt_credentials(options: argparse.Namespace) -> VeevaCredentials:
+    """Prompt for Vault credentials interactively, or raise if prompts are unavailable."""
+    if not _can_prompt(options):
         return environment_credentials()
     username = prompt_input("Vault user name", allow_clear=False)
-    return VeevaCredentials(
-        username=username, password=getpass.getpass("Vault password (hidden): ")
-    )
+    password = getpass.getpass("Vault password (hidden): ")
+    creds = VeevaCredentials(username=username, password=password)
+    _record_secrets(options, *creds.secret_values())
+    return creds
+
+
+def _credentials(
+    options: argparse.Namespace,
+    *,
+    sdk: Any = None,
+    host: str | None = None,
+    vault_id: int | None = None,
+) -> VeevaCredentials:
+    """Resolve credentials from profile-scoped store, environment, or interactive prompt."""
+    if host is not None and vault_id is not None:
+        resolved = resolve_veeva_credentials(host, vault_id, sdk=sdk)
+        if resolved is not None:
+            _record_secrets(options, *resolved.secret_values())
+            return resolved
+        return _prompt_credentials(options)
+    if VeevaCredentials.from_env() is not None or not _can_prompt(options):
+        creds = environment_credentials()
+        _record_secrets(options, *creds.secret_values())
+        return creds
+    return _prompt_credentials(options)
 
 
 @contextmanager
@@ -123,11 +163,17 @@ def _connector(
         study_key,
         source or SourceData((), (), ()),
         sdk=sdk,
-        credentials=lambda: _credentials(options),
+        credentials=VeevaSessionAuth(
+            on_missing=lambda _host, _vault_id: _prompt_credentials(options)
+        ),
         config_path=_config_path(sdk, study_key, options),
     )
-    with connector.client:
-        yield connector
+    _record_secrets(options, *connector.client.active_secrets())
+    try:
+        with cli_secret_context(*connector.client.active_secrets()), connector.client:
+            yield connector
+    finally:
+        _record_secrets(options, *connector.client.active_secrets())
 
 
 def _config_path(sdk: ImednetSDK, study_key: str, options: argparse.Namespace) -> Path:
@@ -220,23 +266,28 @@ def _setup(sdk: ImednetSDK, study_key: str, options: argparse.Namespace) -> None
     if not vault_id.isdigit():
         raise ConfigurationError("The Vault ID must be a number.")
     source = fetch_source(sdk, study_key)
-    with VeevaClient(host, int(vault_id), _credentials(options)) as client:
-        config = VeevaStudyConfig(
-            study_key=study_key,
-            vault_dns=host,
-            vault_id=int(vault_id),
-            vault_study_id=_choose_study(client, study_key, options),
-        )
-        if not options.visits:
-            config.visits = None
-        _use_vault_objects(client, config, options)
-        connector = VeevaConnector(client, config)
-        _fit_mapping(connector)
-        config.status_map = _map_statuses(connector, source, options)
-        _match_rest(connector, source, options)
-        save_config(config, path)
-        _say(f"Saved {path}")
-        ready = _print_issues(connector)
+    creds = _credentials(options, sdk=sdk, host=host, vault_id=int(vault_id))
+    client = VeevaClient(host, int(vault_id), creds)
+    try:
+        with cli_secret_context(*client.active_secrets()), client:
+            config = VeevaStudyConfig(
+                study_key=study_key,
+                vault_dns=host,
+                vault_id=int(vault_id),
+                vault_study_id=_choose_study(client, study_key, options),
+            )
+            if not options.visits:
+                config.visits = None
+            _use_vault_objects(client, config, options)
+            connector = VeevaConnector(client, config)
+            _fit_mapping(connector)
+            config.status_map = _map_statuses(connector, source, options)
+            _match_rest(connector, source, options)
+            save_config(config, path)
+            _say(f"Saved {path}")
+            ready = _print_issues(connector)
+    finally:
+        _record_secrets(options, *client.active_secrets())
     _say(
         f"Next: imednet veeva sync {study_key}"
         if ready
@@ -325,8 +376,13 @@ def _any_vault(
         config = load_config(path) if path.exists() else None
         if config is not None and (config.vault_dns, config.vault_id) != (host, options.vault_id):
             config = None
-        with VeevaClient(host, options.vault_id, _credentials(options)) as client:
-            yield client, config
+        creds = _credentials(options, sdk=sdk, host=host, vault_id=options.vault_id)
+        client = VeevaClient(host, options.vault_id, creds)
+        try:
+            with cli_secret_context(*client.active_secrets()), client:
+                yield client, config
+        finally:
+            _record_secrets(options, *client.active_secrets())
         return
     with _connector(sdk, study_key, options) as connector:
         yield connector.client, connector.config
@@ -676,7 +732,19 @@ def _add_command(
 
     @with_sdk
     def run(sdk: ImednetSDK, study_key: str, options: argparse.Namespace) -> None:
-        command(sdk, study_key, options)
+        options._veeva_secrets = set()  # noqa: SLF001
+        try:
+            command(sdk, study_key, options)
+        except ConfigurationError as exc:
+            secrets_bag = tuple(getattr(options, "_veeva_secrets", ()))
+            with cli_secret_context(*secrets_bag):
+                print_error(f"Configuration Error: {redact_cli_secrets(str(exc), sdk=sdk)}")
+            sys.exit(1)
+        except ImednetError as exc:
+            secrets_bag = tuple(getattr(options, "_veeva_secrets", ()))
+            with cli_secret_context(*secrets_bag):
+                print_error(f"Error: {redact_cli_secrets(str(exc), sdk=sdk)}")
+            sys.exit(1)
 
     def handle(args: argparse.Namespace) -> None:
         study_key = resolve_study_key(parser, args)
@@ -698,6 +766,7 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
         ),
     )
     commands = veeva.add_subparsers(dest="veeva_command", metavar="COMMAND", required=True)
+    setup_auth_parser(commands)
 
     setup = _add_command(
         commands, "setup", "Connect a Study to a Vault and save the mapping.", _setup
