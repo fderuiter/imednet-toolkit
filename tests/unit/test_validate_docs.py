@@ -548,10 +548,19 @@ def test_build_and_stage_wheels_builds_only_browser_wheel_specs(
 
     staged = build_docs_mod.build_and_stage_wheels(repo_root=tmp_path, wheels_dir=wheels_dir)
 
+    expected_constraints_flags = [
+        "--build-constraints",
+        str(tmp_path / "build-constraints.txt"),
+        "--require-build-hashes",
+        "--preview-features",
+        "build-dependency-hashes",
+    ]
     assert len(recorded_cmds) == len(build_docs_mod.BROWSER_WHEEL_SPECS) == 3
     for cmd in recorded_cmds:
         assert "--all-packages" not in cmd
         assert "--wheel" in cmd
+        idx = cmd.index("--build-constraints")
+        assert cmd[idx : idx + len(expected_constraints_flags)] == expected_constraints_flags
     built_targets = [Path(cmd[-2]).name for cmd in recorded_cmds]
     assert built_targets == ["core", "plugins-workflows", "plugins-sinks"]
     assert [w.name for w in staged] == [

@@ -49,7 +49,7 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/uv
-        key: uv-cache-v2-${{ runner.os }}-py${{ inputs.python-version }}-${{ inputs.extra-groups || 'default' }}-${{ hashFiles('uv.lock') }}
+        key: uv-cache-v2-${{ runner.os }}-py${{ inputs.python-version }}-${{ inputs.extra-groups || 'default' }}-${{ hashFiles('uv.lock', 'build-constraints.txt') }}
         restore-keys: |
           uv-cache-v2-${{ runner.os }}-py${{ inputs.python-version }}-${{ inputs.extra-groups || 'default' }}-
 
@@ -76,7 +76,8 @@ runs:
         EXTRA_GROUPS: ${{ inputs.extra-groups }}
       run: |
         set -euo pipefail
-        args=(--locked --all-packages --all-extras)
+        export UV_BUILD_CONSTRAINT="$GITHUB_WORKSPACE/build-constraints.txt"
+        args=(--locked --all-packages --all-extras --no-install-workspace)
         if [[ -n "$EXTRA_GROUPS" ]]; then
           read -r -a extra_groups <<< "$EXTRA_GROUPS"
           for group in "${extra_groups[@]}"; do
@@ -84,6 +85,18 @@ runs:
           done
         fi
         uv sync "${args[@]}"
+        uv pip install \
+          --python "$GITHUB_WORKSPACE/.venv/bin/python" \
+          --no-deps \
+          --build-constraints "$UV_BUILD_CONSTRAINT" \
+          --require-build-hashes \
+          --preview-features build-dependency-hashes \
+          -e . \
+          -e packages/core \
+          -e packages/plugins-workflows \
+          -e packages/providers-airflow \
+          -e packages/plugins-sinks \
+          -e packages/plugins-tui
         echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
     - name: Prune uv Cache
@@ -106,4 +119,4 @@ runs:
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/uv
-        key: uv-cache-v2-${{ runner.os }}-py${{ inputs.python-version }}-${{ inputs.extra-groups || 'default' }}-${{ hashFiles('uv.lock') }}
+        key: uv-cache-v2-${{ runner.os }}-py${{ inputs.python-version }}-${{ inputs.extra-groups || 'default' }}-${{ hashFiles('uv.lock', 'build-constraints.txt') }}

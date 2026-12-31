@@ -117,8 +117,14 @@ updates:
     cooldown:
       default-days: 7
     allow:
+      - dependency-name: "editables"
       - dependency-name: "hatchling"
+      - dependency-name: "packaging"
+      - dependency-name: "pathspec"
+      - dependency-name: "pluggy"
       - dependency-name: "semgrep"
+      - dependency-name: "tomlkit"
+      - dependency-name: "trove-classifiers"
     groups:
       tooling-constraints:
         applies-to: "version-updates"

@@ -1838,15 +1838,23 @@ def test_release_workflow_fetches_tags_and_verifies_wheel_bounds_and_spi_before_
 def test_shared_build_constraints_pin_hatchling_across_main_and_release_workflows(
     release_workflow: dict,
 ) -> None:
-    """Verify build-constraints.txt pins hatchling and is used by both release.yml and main.yml."""
+    """Verify build-constraints.txt hash-pins hatchling closure and is enforced across workflows."""
+    from scripts import audit_dependencies
+
     constraints_path = ROOT / "build-constraints.txt"
     assert constraints_path.is_file()
-    lines = [
-        line.strip()
-        for line in constraints_path.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
-    assert lines == ["hatchling==1.33.0"]
+    pinned_packages = audit_dependencies.collect_build_constraint_packages(constraints_path)
+    assert ("hatchling", "1.33.0") in pinned_packages
+    pinned_names = {name for name, _ in pinned_packages}
+    assert {
+        "editables",
+        "hatchling",
+        "packaging",
+        "pathspec",
+        "pluggy",
+        "tomlkit",
+        "trove-classifiers",
+    }.issubset(pinned_names)
 
     release_build_step = next(
         s
@@ -1855,6 +1863,8 @@ def test_shared_build_constraints_pin_hatchling_across_main_and_release_workflow
     )
     release_run = release_build_step["run"]
     assert "--build-constraints ../../build-constraints.txt" in release_run
+    assert "--require-build-hashes" in release_run
+    assert "--preview-features build-dependency-hashes" in release_run
     assert "printf 'hatchling==" not in release_run
     assert "$RUNNER_TEMP/build-constraints.txt" not in release_run
 
@@ -1867,6 +1877,8 @@ def test_shared_build_constraints_pin_hatchling_across_main_and_release_workflow
             s for s in wf["jobs"]["build"]["steps"] if s.get("name") == "Build Workspace Packages"
         )
         assert "--build-constraints ../../build-constraints.txt" in build_step["run"]
+        assert "--require-build-hashes" in build_step["run"]
+        assert "--preview-features build-dependency-hashes" in build_step["run"]
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="Bash is required for script execution")

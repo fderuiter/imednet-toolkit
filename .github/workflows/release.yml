@@ -287,7 +287,7 @@ jobs:
             exit 1
           fi
                     cd "packages/$PACKAGE"
-          uv build --no-create-gitignore --build-constraints ../../build-constraints.txt --out-dir dist
+          uv build --no-create-gitignore --build-constraints ../../build-constraints.txt --require-build-hashes --preview-features build-dependency-hashes --out-dir dist
           rm -f dist/.gitignore
           shopt -s nullglob
           wheels=(dist/*.whl)

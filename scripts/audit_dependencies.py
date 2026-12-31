@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit every external package in uv.lock via PEP 751 pylock.toml and pip-audit."""
+"""Audit every external package in uv.lock and build-constraints.txt via pip-audit."""
 
 from __future__ import annotations
 
@@ -42,6 +42,8 @@ _NON_TRANSIENT_STDERR_PATTERN = re.compile(
     r"4(?:0\d|1\d|2[0-8]|3\d|5\d)\b)",
     re.IGNORECASE,
 )
+_PINNED_REQUIREMENT_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([^\s;#]+)$")
+_SHA256_HASH_TOKEN_RE = re.compile(r"^--hash=sha256:[0-9a-fA-F]{64}$")
 _TRANSIENT_OSV_STDERR_PATTERN = re.compile(
     r"(?:\b5\d{2}\s+(?:server\s+error|bad\s+gateway|service\s+unavailable|"
     r"gateway\s+time-?out|internal\s+server\s+error)\b|"
@@ -186,6 +188,97 @@ def collect_locked_external_packages(lock_path: Path) -> set[tuple[str, str]]:
     return external_packages
 
 
+def _iter_logical_requirement_lines(text: str) -> list[str]:
+    """Join backslash-continued requirement lines while stripping comments and blanks."""
+    logical_lines: list[str] = []
+    buffer: list[str] = []
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            if buffer:
+                logical_lines.append(" ".join(buffer))
+                buffer = []
+            continue
+        if stripped.endswith("\\"):
+            part = stripped[:-1].strip()
+            if part:
+                buffer.append(part)
+            continue
+        if buffer:
+            buffer.append(stripped)
+            logical_lines.append(" ".join(buffer))
+            buffer = []
+        else:
+            logical_lines.append(stripped)
+    if buffer:
+        logical_lines.append(" ".join(buffer))
+    return logical_lines
+
+
+def collect_build_constraint_packages(constraints_path: Path) -> set[tuple[str, str]]:
+    """Extract all hash-pinned ``(normalized_name, version)`` pairs from ``build-constraints.txt``.
+
+    Args:
+        constraints_path: Path to the repository ``build-constraints.txt`` file.
+
+    Returns:
+        Set of ``(normalized_name, version)`` tuples for all pinned build dependencies.
+
+    Raises:
+        AuditDependencyError: If the file is missing, unreadable, empty, contains unpinned
+            entries, or omits valid ``--hash=sha256:...`` digests.
+    """
+    if not constraints_path.is_file():
+        raise AuditDependencyError(f"Build constraints file not found: {constraints_path}")
+
+    try:
+        raw_text = constraints_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise AuditDependencyError(f"Unable to read {constraints_path}: {exc}") from exc
+
+    build_packages: set[tuple[str, str]] = set()
+    for logical_line in _iter_logical_requirement_lines(raw_text):
+        cleaned = re.split(r"\s+#", logical_line, maxsplit=1)[0].strip()
+        if not cleaned:
+            continue
+
+        tokens = cleaned.split()
+        hash_tokens: list[str] = []
+        spec_tokens: list[str] = []
+        for token in tokens:
+            if token.startswith("--hash="):
+                if not _SHA256_HASH_TOKEN_RE.fullmatch(token):
+                    raise AuditDependencyError(
+                        f"Invalid SHA-256 hash token in {constraints_path}: {token!r}"
+                    )
+                hash_tokens.append(token)
+            elif token.startswith("-"):
+                raise AuditDependencyError(f"Unsupported option in {constraints_path}: {token!r}")
+            else:
+                spec_tokens.append(token)
+
+        spec_part = " ".join(spec_tokens).split(";", 1)[0].strip()
+        match = _PINNED_REQUIREMENT_RE.fullmatch(spec_part)
+        if not match:
+            raise AuditDependencyError(
+                f"Build constraint entry in {constraints_path} must use exact '==' pin: "
+                f"{logical_line!r}"
+            )
+        if not hash_tokens:
+            raise AuditDependencyError(
+                f"Build constraint entry '{spec_part}' in {constraints_path} "
+                "is missing a --hash=sha256:... digest."
+            )
+
+        raw_name, version = match.groups()
+        build_packages.add((normalize_package_name(raw_name), version.strip()))
+
+    if not build_packages:
+        raise AuditDependencyError(f"No pinned build packages discovered in {constraints_path}")
+
+    return build_packages
+
+
 def _format_vulnerability(name: str, version: str, vuln: Mapping[str, object]) -> str:
     """Format a single vulnerability entry for human-readable failure output.
 
@@ -212,19 +305,23 @@ def _format_vulnerability(name: str, version: str, vuln: Mapping[str, object]) -
 def verify_audit_report(
     report_json: str,
     expected_packages: set[tuple[str, str]],
+    *,
+    source_label: str = "uv.lock",
 ) -> list[str]:
-    """Verify full ``uv.lock`` coverage and extract vulnerabilities from ``pip-audit`` JSON.
+    """Verify full package coverage and extract vulnerabilities from ``pip-audit`` JSON.
 
     Args:
         report_json: Raw JSON string emitted by ``pip-audit -f json``.
-        expected_packages: Expected ``(normalized_name, version)`` pairs from ``uv.lock``.
+        expected_packages: Expected ``(normalized_name, version)`` pairs from the source file.
+        source_label: Human-readable label of the audited file (e.g. ``uv.lock`` or
+            ``build-constraints.txt``).
 
     Returns:
         List of formatted vulnerability strings (empty when zero advisories are reported).
 
     Raises:
         AuditDependencyError: If JSON is invalid, dependencies were skipped, or any
-            external package/version from ``uv.lock`` is missing from the audit report.
+            expected package/version is missing from the audit report.
     """
     try:
         payload = json.loads(report_json)
@@ -274,11 +371,32 @@ def verify_audit_report(
     if missing_packages:
         formatted_missing = ", ".join(f"{name}=={ver}" for name, ver in missing_packages)
         raise AuditDependencyError(
-            f"Audit omitted {len(missing_packages)} external package(s) from uv.lock: "
+            f"Audit omitted {len(missing_packages)} external package(s) from {source_label}: "
             f"{formatted_missing}"
         )
 
     return vulnerability_messages
+
+
+def _resolve_pip_audit_prefix(
+    *,
+    repo_root: Path,
+    pip_audit_spec: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+) -> list[str]:
+    """Validate ``pip-audit`` options and return the executable command prefix."""
+    default_spec = load_default_pip_audit_spec(repo_root)
+    resolved_spec = default_spec if pip_audit_spec is None else pip_audit_spec
+    cleaned_spec = resolved_spec.strip()
+    if not cleaned_spec or "--ignore-vuln" in cleaned_spec:
+        raise AuditDependencyError(f"Invalid pip-audit package specification: {pip_audit_spec!r}")
+
+    if timeout <= 0:
+        raise AuditDependencyError(f"Timeout must be positive, got {timeout}.")
+
+    if cleaned_spec == default_spec:
+        return list(LOCKED_AUDIT_CMD_PREFIX)
+    return ["uvx", "--from", cleaned_spec, "pip-audit"]
 
 
 def build_pip_audit_command(
@@ -307,20 +425,11 @@ def build_pip_audit_command(
     Raises:
         AuditDependencyError: If ``pip_audit_spec`` is invalid or ``timeout`` is non-positive.
     """
-    default_spec = load_default_pip_audit_spec(repo_root)
-    resolved_spec = default_spec if pip_audit_spec is None else pip_audit_spec
-    cleaned_spec = resolved_spec.strip()
-    if not cleaned_spec or "--ignore-vuln" in cleaned_spec:
-        raise AuditDependencyError(f"Invalid pip-audit package specification: {pip_audit_spec!r}")
-
-    if timeout <= 0:
-        raise AuditDependencyError(f"Timeout must be positive, got {timeout}.")
-
-    if cleaned_spec == default_spec:
-        audit_cmd = list(LOCKED_AUDIT_CMD_PREFIX)
-    else:
-        audit_cmd = ["uvx", "--from", cleaned_spec, "pip-audit"]
-
+    audit_cmd = _resolve_pip_audit_prefix(
+        repo_root=repo_root,
+        pip_audit_spec=pip_audit_spec,
+        timeout=timeout,
+    )
     audit_cmd.extend(
         [
             "--locked",
@@ -338,6 +447,50 @@ def build_pip_audit_command(
     return audit_cmd
 
 
+def build_requirements_pip_audit_command(
+    *,
+    repo_root: Path,
+    requirements_path: Path,
+    pip_audit_spec: str | None = None,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    osv_url: str | None = None,
+) -> list[str]:
+    """Build the ``pip-audit`` command for a hash-pinned requirements/constraints file.
+
+    Args:
+        repo_root: Repository root containing ``pyproject.toml`` and ``uv.lock``.
+        requirements_path: Path to the hash-pinned ``build-constraints.txt`` file.
+        pip_audit_spec: Optional ``pip-audit`` package specification override.
+        timeout: Socket timeout in seconds passed to ``pip-audit --timeout``.
+        osv_url: Optional OSV query endpoint override passed to ``pip-audit --osv-url``.
+
+    Returns:
+        Argument vector to execute ``pip-audit`` with ``--disable-pip --require-hashes``.
+    """
+    audit_cmd = _resolve_pip_audit_prefix(
+        repo_root=repo_root,
+        pip_audit_spec=pip_audit_spec,
+        timeout=timeout,
+    )
+    audit_cmd.extend(
+        [
+            "-r",
+            str(requirements_path),
+            "--disable-pip",
+            "--require-hashes",
+            "-s",
+            "osv",
+            "--timeout",
+            str(timeout),
+            "-f",
+            "json",
+        ]
+    )
+    if osv_url:
+        audit_cmd.extend(["--osv-url", osv_url])
+    return audit_cmd
+
+
 def _is_transient_osv_failure(result: subprocess.CompletedProcess[str]) -> bool:
     """Return ``True`` when ``pip-audit`` failed due to a transient OSV or network error.
 
@@ -352,6 +505,64 @@ def _is_transient_osv_failure(result: subprocess.CompletedProcess[str]) -> bool:
         return False
 
     return _TRANSIENT_OSV_STDERR_PATTERN.search(stderr) is not None
+
+
+def _run_pip_audit_with_retries(
+    *,
+    audit_cmd: list[str],
+    cwd: Path,
+    env: Mapping[str, str],
+    exec_cmd: CommandRunner,
+    sleep: SleepFn,
+    max_attempts: int,
+    retry_backoff_seconds: float,
+) -> subprocess.CompletedProcess[str]:
+    """Execute ``pip-audit`` with exponential backoff on transient OSV/network errors."""
+    attempt = 1
+    while True:
+        audit_res = exec_cmd(audit_cmd, cwd, env)
+        if not _is_transient_osv_failure(audit_res) or attempt >= max_attempts:
+            return audit_res
+        delay = retry_backoff_seconds * (2 ** (attempt - 1))
+        print(
+            f"Warning: pip-audit encountered a transient OSV/network error on attempt "
+            f"{attempt}/{max_attempts}; retrying in {delay:g}s...",
+            file=sys.stderr,
+        )
+        sleep(delay)
+        attempt += 1
+
+
+def _verify_and_report_audit_result(
+    audit_res: subprocess.CompletedProcess[str],
+    expected_packages: set[tuple[str, str]],
+    *,
+    source_label: str,
+) -> int:
+    """Validate ``pip-audit`` output, report findings, and return exit status."""
+    if not audit_res.stdout.strip() and audit_res.returncode != 0:
+        detail = audit_res.stderr.strip() or f"exit status {audit_res.returncode}"
+        raise AuditDependencyError(f"pip-audit failed without JSON output: {detail}")
+
+    vulnerabilities = verify_audit_report(
+        audit_res.stdout,
+        expected_packages,
+        source_label=source_label,
+    )
+    if vulnerabilities:
+        print(
+            f"Error: Found {len(vulnerabilities)} vulnerability record(s) in {source_label}:",
+            file=sys.stderr,
+        )
+        for item in vulnerabilities:
+            print(f"  - {item}", file=sys.stderr)
+        return 1
+
+    if audit_res.returncode != 0:
+        detail = audit_res.stderr.strip() or f"exit status {audit_res.returncode}"
+        raise AuditDependencyError(f"pip-audit exited non-zero without findings: {detail}")
+
+    return 0
 
 
 def audit_locked_dependencies(
@@ -418,6 +629,8 @@ def audit_locked_dependencies(
     )
 
     expected_packages = collect_locked_external_packages(resolved_root / "uv.lock")
+    build_constraints_path = resolved_root / "build-constraints.txt"
+    expected_build_packages = collect_build_constraint_packages(build_constraints_path)
     exec_cmd = runner or _default_runner
     sleep = time.sleep if sleep_fn is None else sleep_fn
 
@@ -458,41 +671,48 @@ def audit_locked_dependencies(
             timeout=timeout,
             osv_url=osv_url,
         )
-
-        attempt = 1
-        while True:
-            audit_res = exec_cmd(audit_cmd, resolved_root, active_env)
-            if not _is_transient_osv_failure(audit_res) or attempt >= max_attempts:
-                break
-            delay = retry_backoff_seconds * (2 ** (attempt - 1))
-            print(
-                f"Warning: pip-audit encountered a transient OSV/network error on attempt "
-                f"{attempt}/{max_attempts}; retrying in {delay:g}s...",
-                file=sys.stderr,
-            )
-            sleep(delay)
-            attempt += 1
-
-    if not audit_res.stdout.strip() and audit_res.returncode != 0:
-        detail = audit_res.stderr.strip() or f"exit status {audit_res.returncode}"
-        raise AuditDependencyError(f"pip-audit failed without JSON output: {detail}")
-
-    vulnerabilities = verify_audit_report(audit_res.stdout, expected_packages)
-    if vulnerabilities:
-        print(
-            f"Error: Found {len(vulnerabilities)} vulnerability record(s) in uv.lock:",
-            file=sys.stderr,
+        audit_res = _run_pip_audit_with_retries(
+            audit_cmd=audit_cmd,
+            cwd=resolved_root,
+            env=active_env,
+            exec_cmd=exec_cmd,
+            sleep=sleep,
+            max_attempts=max_attempts,
+            retry_backoff_seconds=retry_backoff_seconds,
         )
-        for item in vulnerabilities:
-            print(f"  - {item}", file=sys.stderr)
+
+    if _verify_and_report_audit_result(audit_res, expected_packages, source_label="uv.lock") != 0:
         return 1
 
-    if audit_res.returncode != 0:
-        detail = audit_res.stderr.strip() or f"exit status {audit_res.returncode}"
-        raise AuditDependencyError(f"pip-audit exited non-zero without findings: {detail}")
+    build_audit_cmd = build_requirements_pip_audit_command(
+        repo_root=resolved_root,
+        requirements_path=build_constraints_path,
+        pip_audit_spec=pip_audit_spec,
+        timeout=timeout,
+        osv_url=osv_url,
+    )
+    build_audit_res = _run_pip_audit_with_retries(
+        audit_cmd=build_audit_cmd,
+        cwd=resolved_root,
+        env=active_env,
+        exec_cmd=exec_cmd,
+        sleep=sleep,
+        max_attempts=max_attempts,
+        retry_backoff_seconds=retry_backoff_seconds,
+    )
+    if (
+        _verify_and_report_audit_result(
+            build_audit_res,
+            expected_build_packages,
+            source_label="build-constraints.txt",
+        )
+        != 0
+    ):
+        return 1
 
     print(
-        f"Audited {len(expected_packages)} locked external packages in uv.lock "
+        f"Audited {len(expected_packages)} locked external packages in uv.lock and "
+        f"{len(expected_build_packages)} build-constraint packages in build-constraints.txt "
         "with zero vulnerabilities."
     )
     return 0

@@ -1468,14 +1468,20 @@ def test_build_helpers_and_clean_room_rebuild_pass_build_constraints(
     vpc._build_single_wheel("uv", pkg_dir, out_dir, build_constraints_path=custom_constraints)
     vpc._build_single_sdist("uv", pkg_dir, out_dir, build_constraints_path=custom_constraints)
 
-    expected_flag = ["--build-constraints", str(custom_constraints.resolve())]
+    expected_flags = [
+        "--build-constraints",
+        str(custom_constraints.resolve()),
+        "--require-build-hashes",
+        "--preview-features",
+        "build-dependency-hashes",
+    ]
     assert len(recorded_cmds) == 2
     for cmd in recorded_cmds:
         assert cmd[:2] == ["uv", "build"]
         idx = cmd.index("--build-constraints")
-        assert cmd[idx : idx + 2] == expected_flag
+        assert cmd[idx : idx + len(expected_flags)] == expected_flags
 
-    # Clean-room rebuild also forwards --build-constraints
+    # Clean-room rebuild also forwards --build-constraints and hash enforcement flags
     sdist_dir = tmp_path / "sdists"
     sdist_dir.mkdir()
     sdist_path = sdist_dir / "imednet_sample-1.0.0.tar.gz"
@@ -1500,7 +1506,7 @@ def test_build_helpers_and_clean_room_rebuild_pass_build_constraints(
     )
     assert len(rebuild_cmds) == 1
     rebuild_idx = rebuild_cmds[0].index("--build-constraints")
-    assert rebuild_cmds[0][rebuild_idx : rebuild_idx + 2] == expected_flag
+    assert rebuild_cmds[0][rebuild_idx : rebuild_idx + len(expected_flags)] == expected_flags
 
 
 def test_install_into_venv_fails_closed_when_locked_installs_fail(
