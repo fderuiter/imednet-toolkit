@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import io
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,6 +37,16 @@ class _FakeTtyStdin(io.StringIO):
 
     def isatty(self) -> bool:
         return True
+
+
+_ENDPOINT_FIELD_PATTERN = re.compile(r"endpoint='([^']+)'")
+
+
+def _extract_guardrail_endpoint(stderr: str) -> str:
+    """Extract the sanitized ``endpoint='...'`` value reported on stderr by the PROD guardrail."""
+    match = _ENDPOINT_FIELD_PATTERN.search(stderr)
+    assert match is not None, f"Expected endpoint field in stderr, got: {stderr!r}"
+    return match.group(1)
 
 
 def _invoke_cli(capsys: pytest.CaptureFixture[str], args: list[str]) -> _CliResult:
@@ -185,7 +196,7 @@ def test_prod_write_interactive_confirm_and_decline(
     assert res_decline.stdout == ""
     assert "PROD" in res_decline.stderr
     assert "prod-main" in res_decline.stderr
-    assert "https://edc.prod.imednetapi.com" in res_decline.stderr
+    assert _extract_guardrail_endpoint(res_decline.stderr) == "https://edc.prod.imednetapi.com"
     assert "STUDY" in res_decline.stderr
     assert "Continue against PROD?" in res_decline.stderr
     assert "Aborted" in res_decline.stderr
@@ -520,7 +531,7 @@ def test_profile_use_prod_guardrail_interactive_non_interactive_and_bypasses(
     assert res_decline.exit_code == 1
     assert res_decline.stdout == ""
     assert "prod" in res_decline.stderr
-    assert "https://edc.prod.imednetapi.com" in res_decline.stderr
+    assert _extract_guardrail_endpoint(res_decline.stderr) == "https://edc.prod.imednetapi.com"
     assert "Continue against PROD?" in res_decline.stderr
     assert load_config_registry().active_profile == "uat"
 
@@ -555,16 +566,19 @@ def test_prod_guardrail_never_leaks_credentials_or_phi_and_sdk_remains_unblocked
     monkeypatch.setenv("IMEDNET_API_KEY", secret_api)
     monkeypatch.setenv("IMEDNET_SECURITY_KEY", secret_sec)
 
+    secret_url = (
+        "https://user:pass@edc.prod.imednetapi.com?token=leakme"  # pragma: allowlist secret
+    )
     upsert_profile(
         ProfileConfig(
             name="prod-secret",
-            base_url="https://user:pass@edc.prod.imednetapi.com?token=leakme",
+            base_url=secret_url,
         ),
         activate=True,
     )
     _, requests = _install_spy_sdk(
         monkeypatch,
-        base_url="https://user:pass@edc.prod.imednetapi.com?token=leakme",
+        base_url=secret_url,
     )
 
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
@@ -586,7 +600,7 @@ def test_prod_guardrail_never_leaks_credentials_or_phi_and_sdk_remains_unblocked
     combined = res.stdout + res.stderr
     for forbidden in (secret_api, secret_sec, phi_name, "user:pass", "leakme"):
         assert forbidden not in combined
-    assert "https://edc.prod.imednetapi.com" in res.stderr
+    assert _extract_guardrail_endpoint(res.stderr) == "https://edc.prod.imednetapi.com"
     assert requests == []
 
     # Direct Python SDK write calls are never blocked by the CLI guardrail
