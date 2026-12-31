@@ -149,6 +149,7 @@ class BaseClient:
                     security_key=resolved_config.security_key,
                     verification=resolved_config.oidc_verification,
                     allow_env_fallback=False,
+                    credential_source=resolved_config.credential_source,
                 )
             else:
                 self.auth = ApiKeyAuth(
@@ -162,6 +163,7 @@ class BaseClient:
                 security_key=resolved_config.security_key,
                 verification=resolved_config.oidc_verification,
                 allow_env_fallback=False,
+                credential_source=resolved_config.credential_source,
             )
         else:
             self.auth = ApiKeyAuth(

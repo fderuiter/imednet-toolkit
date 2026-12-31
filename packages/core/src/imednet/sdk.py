@@ -13,6 +13,7 @@ import os
 from contextlib import AbstractAsyncContextManager, AbstractContextManager, ExitStack
 from dataclasses import replace
 from importlib.metadata import EntryPoint, entry_points
+from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Never, Self, TypeVar, cast
 
@@ -256,6 +257,7 @@ class _BaseSDK:
         oidc_verification: OIDCVerificationConfig | None = None,
         profile: str | None = None,
         default_study_key: str | None = None,
+        config_file: str | Path | None = None,
         auth: AuthStrategy | None,
         credential_source: CredentialSource | None,
         injected_client: Client | AsyncClient | None = None,
@@ -298,6 +300,7 @@ class _BaseSDK:
                 oidc_verification=oidc_verification,
                 profile=profile,
                 default_study_key=default_study_key,
+                config_file=config_file,
                 credential_source=effective_source,
                 require_credentials=require_creds,
                 has_transport=has_injected_transport,
@@ -520,6 +523,7 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
         result_resolution_policy: ResultResolutionPolicy | str | None = None,
         profile: str | None = None,
         default_study_key: str | None = None,
+        config_file: str | Path | None = None,
     ) -> None:
         """Initialize the SDK with credentials and configuration.
 
@@ -545,6 +549,7 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
                 verification (defaults to ``ResultResolutionPolicy.IF_RESULT_URL``).
             profile: Optional named profile from ``~/.imednet/config.toml``.
             default_study_key: Optional default study key for study-scoped endpoints.
+            config_file: Optional explicit path to ``config.toml``.
         """
         resolved_config = self._init_sdk_config(
             config=config,
@@ -559,6 +564,7 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
             oidc_verification=oidc_verification,
             profile=profile,
             default_study_key=default_study_key,
+            config_file=config_file,
             auth=auth,
             credential_source=credential_source,
             injected_client=client,
@@ -588,9 +594,15 @@ class ImednetSDK(_BaseSDK, SyncSDKConvenienceMixin):
         self.sinks = cast("SinksNamespaceProtocol | None", self._init_sinks())
 
     @classmethod
-    def from_profile(cls, profile: str, **kwargs: Any) -> Self:
+    def from_profile(
+        cls,
+        profile: str,
+        *,
+        config_file: str | Path | None = None,
+        **kwargs: Any,
+    ) -> Self:
         """Create a synchronous SDK instance configured from a named TOML profile."""
-        return cls(profile=profile, **kwargs)
+        return cls(profile=profile, config_file=config_file, **kwargs)
 
     @property
     def auth(self) -> AuthStrategy | None:
@@ -726,6 +738,7 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
         result_resolution_policy: ResultResolutionPolicy | str | None = None,
         profile: str | None = None,
         default_study_key: str | None = None,
+        config_file: str | Path | None = None,
     ) -> None:
         """Initialize the asynchronous SDK."""
         resolved_config = self._init_sdk_config(
@@ -741,6 +754,7 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
             oidc_verification=oidc_verification,
             profile=profile,
             default_study_key=default_study_key,
+            config_file=config_file,
             auth=auth,
             credential_source=credential_source,
             injected_client=async_client,
@@ -770,9 +784,15 @@ class AsyncImednetSDK(_BaseSDK, AsyncSDKConvenienceMixin):
         self.sinks = cast("AsyncSinksNamespaceProtocol | None", self._init_sinks())
 
     @classmethod
-    def from_profile(cls, profile: str, **kwargs: Any) -> Self:
+    def from_profile(
+        cls,
+        profile: str,
+        *,
+        config_file: str | Path | None = None,
+        **kwargs: Any,
+    ) -> Self:
         """Create an asynchronous SDK instance configured from a named TOML profile."""
-        return cls(profile=profile, **kwargs)
+        return cls(profile=profile, config_file=config_file, **kwargs)
 
     @property
     def auth(self) -> AuthStrategy | None:

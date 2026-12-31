@@ -9,11 +9,14 @@ import json
 import logging
 import math
 import os
+import threading
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from imednet.auth.api_key import ApiKeyAuth
+from imednet.auth.credentials import Credentials, CredentialSource
 from imednet.errors.api import UnauthorizedError
 from imednet.errors.validation import ConfigurationError
 
@@ -462,6 +465,9 @@ class OIDCAuth:
         issuer: str | None = None,
         leeway: float = 0.0,
         allow_env_fallback: bool = True,
+        credential_source: CredentialSource | None = None,
+        token_provider: Callable[[], str | None] | None = None,
+        refresh_margin_seconds: float = 0.0,
     ) -> None:
         """Initialize the OIDC authentication strategy.
 
@@ -476,8 +482,25 @@ class OIDCAuth:
             leeway: Clock skew leeway in seconds for time-based claims.
             allow_env_fallback: Whether to fall back to ``IMEDNET_OIDC_*`` environment variables
                 when verification arguments are ``None``.
+            credential_source: Optional caller-owned credential source for lazy token refresh.
+            token_provider: Optional callable returning a fresh OIDC bearer token string.
+            refresh_margin_seconds: Optional proactive refresh margin in seconds before ``exp``.
         """
+        if credential_source is not None and token_provider is not None:
+            raise ConfigurationError(
+                "OIDC token validation failed: Specify either 'credential_source' or "
+                "'token_provider', not both."
+            )
+        if not _is_valid_numeric_date(refresh_margin_seconds) or refresh_margin_seconds < 0:
+            raise ConfigurationError(
+                "OIDC token validation failed: Invalid 'refresh_margin_seconds' configuration."
+            )
         self.token = token
+        self._credential_source = credential_source
+        self._token_provider = token_provider
+        self.refresh_margin_seconds = float(refresh_margin_seconds)
+        self._lock = threading.Lock()
+        self._token_expired = False
         normalized_audience: str | list[str] | None = (
             list(audience) if isinstance(audience, tuple) else audience
         )
@@ -559,17 +582,17 @@ class OIDCAuth:
             return list(_SYMMETRIC_ALGORITHMS)
         return list(_ASYMMETRIC_ALGORITHMS)
 
-    def _temporal_claim_error(
+    def _temporal_claim_status(
         self,
         claims: dict[str, Any],
         *,
         current_time: float | None = None,
-    ) -> ConfigurationError | UnauthorizedError | None:
-        """Return an error when 'exp', 'nbf', or 'leeway' fails RFC 7519 Section 4.1.4."""
+    ) -> tuple[ConfigurationError | UnauthorizedError | None, bool]:
+        """Return ``(error, is_expired)`` for 'exp', 'nbf', and 'leeway' checks."""
         if not _is_valid_numeric_date(self.leeway) or self.leeway < 0:
             msg = "OIDC token validation failed: Invalid 'leeway' configuration."
             logger.warning(msg)
-            return ConfigurationError(msg)
+            return ConfigurationError(msg), False
 
         now = time.time() if current_time is None else current_time
         if "exp" in claims:
@@ -577,24 +600,34 @@ class OIDCAuth:
             if not _is_valid_numeric_date(exp_val):
                 msg = "OIDC token validation failed: Invalid 'exp' claim format."
                 logger.warning(msg)
-                return UnauthorizedError(msg, status_code=401)
+                return UnauthorizedError(msg, status_code=401), False
             if now >= (exp_val + self.leeway):
                 msg = "OIDC token validation failed: Token has expired."
                 logger.warning(msg)
-                return UnauthorizedError(msg, status_code=401)
+                return UnauthorizedError(msg, status_code=401), True
 
         if "nbf" in claims:
             nbf_val = claims["nbf"]
             if not _is_valid_numeric_date(nbf_val):
                 msg = "OIDC token validation failed: Invalid 'nbf' claim format."
                 logger.warning(msg)
-                return UnauthorizedError(msg, status_code=401)
+                return UnauthorizedError(msg, status_code=401), False
             if now < (nbf_val - self.leeway):
                 msg = "OIDC token validation failed: Token is not yet valid (nbf)."
                 logger.warning(msg)
-                return UnauthorizedError(msg, status_code=401)
+                return UnauthorizedError(msg, status_code=401), False
 
-        return None
+        return None, False
+
+    def _temporal_claim_error(
+        self,
+        claims: dict[str, Any],
+        *,
+        current_time: float | None = None,
+    ) -> ConfigurationError | UnauthorizedError | None:
+        """Return an error when 'exp', 'nbf', or 'leeway' fails RFC 7519 Section 4.1.4."""
+        err, _ = self._temporal_claim_status(claims, current_time=current_time)
+        return err
 
     def _has_active_temporal_claims(
         self,
@@ -605,51 +638,27 @@ class OIDCAuth:
         """Validate 'exp', 'nbf', and 'leeway' against RFC 7519 Section 4.1.4."""
         return self._temporal_claim_error(claims, current_time=current_time) is None
 
-    def _record_validation_error(
+    def _verify_token(
         self,
-        is_primary_token: bool,
-        error: ConfigurationError | UnauthorizedError,
-    ) -> dict[str, Any]:
-        """Store validation error for primary token and return empty claims."""
-        if is_primary_token:
-            self._validation_error = error
-        return {}
-
-    def _decode_token_claims(self, token: str) -> dict[str, Any]:
-        """Extract, cryptographically verify, and validate claims from the JWT token.
-
-        Args:
-            token: The JWT token string.
-
-        Returns:
-            A dictionary containing the verified token claims, or an empty dictionary
-            if token verification or claims validation fails.
-        """
-        is_primary_token = token == self.token
-        if is_primary_token:
-            self._token_verified = False
-            self._validation_error = None
-
+        token: str,
+    ) -> tuple[dict[str, Any] | None, ConfigurationError | UnauthorizedError | None, bool]:
+        """Extract, cryptographically verify, and validate claims without mutating state."""
         if not isinstance(token, str) or not token.strip():
             msg = "OIDC token validation failed: Token must be a non-empty string."
             logger.warning(msg)
-            return self._record_validation_error(is_primary_token, ConfigurationError(msg))
+            return None, ConfigurationError(msg), False
 
         parts = token.split(".")
         if len(parts) != 3:
             msg = "OIDC token validation failed: Malformed JWT structure (expected 3 parts)."
             logger.warning(msg)
-            return self._record_validation_error(
-                is_primary_token, UnauthorizedError(msg, status_code=401)
-            )
+            return None, UnauthorizedError(msg, status_code=401), False
 
         header_b64, payload_b64, sig_b64 = parts
         if not header_b64 or not payload_b64:
             msg = "OIDC token validation failed: Missing header, payload, or signature segment."
             logger.warning(msg)
-            return self._record_validation_error(
-                is_primary_token, UnauthorizedError(msg, status_code=401)
-            )
+            return None, UnauthorizedError(msg, status_code=401), False
 
         try:
             header_bytes = _base64url_decode(header_b64)
@@ -657,40 +666,33 @@ class OIDCAuth:
             if not isinstance(header, dict):
                 msg = "OIDC token validation failed: Header is not a JSON object."
                 logger.warning(msg)
-                return self._record_validation_error(
-                    is_primary_token, UnauthorizedError(msg, status_code=401)
-                )
+                return None, UnauthorizedError(msg, status_code=401), False
         except Exception as exc:
             logger.warning("OIDC token validation failed: Failed to decode header: %s", exc)
-            return self._record_validation_error(
-                is_primary_token,
+            return (
+                None,
                 UnauthorizedError(
                     "OIDC token validation failed: Failed to decode JWT header.",
                     status_code=401,
                 ),
+                False,
             )
 
         alg = header.get("alg")
         if not alg or not isinstance(alg, str):
             msg = "OIDC token validation failed: Missing or invalid 'alg' in header."
             logger.warning(msg)
-            return self._record_validation_error(
-                is_primary_token, UnauthorizedError(msg, status_code=401)
-            )
+            return None, UnauthorizedError(msg, status_code=401), False
 
         if alg.lower() == "none":
             msg = "OIDC token validation failed: Insecure 'none' algorithm is rejected."
             logger.warning(msg)
-            return self._record_validation_error(
-                is_primary_token, UnauthorizedError(msg, status_code=401)
-            )
+            return None, UnauthorizedError(msg, status_code=401), False
 
         if not sig_b64:
             msg = "OIDC token validation failed: Missing header, payload, or signature segment."
             logger.warning(msg)
-            return self._record_validation_error(
-                is_primary_token, UnauthorizedError(msg, status_code=401)
-            )
+            return None, UnauthorizedError(msg, status_code=401), False
 
         allowed_algorithms = (
             self.algorithms if self.algorithms is not None else self._default_allowed_algorithms()
@@ -698,9 +700,7 @@ class OIDCAuth:
         if alg not in allowed_algorithms:
             msg = f"OIDC token validation failed: Algorithm '{alg}' is not allowed."
             logger.warning("OIDC token validation failed: Algorithm '%s' is not allowed.", alg)
-            return self._record_validation_error(
-                is_primary_token, UnauthorizedError(msg, status_code=401)
-            )
+            return None, UnauthorizedError(msg, status_code=401), False
 
         # Resolve verification key(s)
         keys_to_try: list[Any] = []
@@ -758,18 +758,19 @@ class OIDCAuth:
                 "No valid public key or JWKS available to verify signature."
             )
             logger.warning(msg)
-            return self._record_validation_error(is_primary_token, ConfigurationError(msg))
+            return None, ConfigurationError(msg), False
 
         try:
             signature = _base64url_decode(sig_b64)
         except Exception as exc:
             logger.warning("OIDC token validation failed: Invalid base64 in signature: %s", exc)
-            return self._record_validation_error(
-                is_primary_token,
+            return (
+                None,
                 UnauthorizedError(
                     "OIDC token validation failed: Invalid base64 in signature.",
                     status_code=401,
                 ),
+                False,
             )
 
         signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
@@ -779,9 +780,7 @@ class OIDCAuth:
         if not verified:
             msg = "OIDC token validation failed: Cryptographic signature verification failed."
             logger.warning(msg)
-            return self._record_validation_error(
-                is_primary_token, UnauthorizedError(msg, status_code=401)
-            )
+            return None, UnauthorizedError(msg, status_code=401), False
 
         try:
             payload_bytes = _base64url_decode(payload_b64)
@@ -789,22 +788,21 @@ class OIDCAuth:
             if not isinstance(claims, dict):
                 msg = "OIDC token validation failed: Payload is not a JSON object."
                 logger.warning(msg)
-                return self._record_validation_error(
-                    is_primary_token, UnauthorizedError(msg, status_code=401)
-                )
+                return None, UnauthorizedError(msg, status_code=401), False
         except Exception as exc:
             logger.warning("OIDC token validation failed: Failed to decode payload: %s", exc)
-            return self._record_validation_error(
-                is_primary_token,
+            return (
+                None,
                 UnauthorizedError(
                     "OIDC token validation failed: Failed to decode JWT payload.",
                     status_code=401,
                 ),
+                False,
             )
 
-        temporal_err = self._temporal_claim_error(claims)
+        temporal_err, is_expired = self._temporal_claim_status(claims)
         if temporal_err is not None:
-            return self._record_validation_error(is_primary_token, temporal_err)
+            return None, temporal_err, is_expired
 
         actual_auds: list[str] | None = None
         if "aud" in claims:
@@ -812,9 +810,7 @@ class OIDCAuth:
             if actual_auds is None:
                 msg = "OIDC token validation failed: Invalid 'aud' claim format."
                 logger.warning(msg)
-                return self._record_validation_error(
-                    is_primary_token, UnauthorizedError(msg, status_code=401)
-                )
+                return None, UnauthorizedError(msg, status_code=401), False
 
         if self.audience is not None:
             expected_input = (
@@ -824,52 +820,223 @@ class OIDCAuth:
             if expected_auds is None:
                 msg = "OIDC token validation failed: Invalid expected 'audience' configuration."
                 logger.warning(msg)
-                return self._record_validation_error(is_primary_token, ConfigurationError(msg))
+                return None, ConfigurationError(msg), False
             if actual_auds is None:
                 msg = "OIDC token validation failed: Missing required 'aud' claim."
                 logger.warning(msg)
-                return self._record_validation_error(
-                    is_primary_token, UnauthorizedError(msg, status_code=401)
-                )
+                return None, UnauthorizedError(msg, status_code=401), False
             if not any(a in expected_auds for a in actual_auds):
                 msg = "OIDC token validation failed: Audience mismatch."
                 logger.warning(msg)
-                return self._record_validation_error(
-                    is_primary_token, UnauthorizedError(msg, status_code=401)
-                )
+                return None, UnauthorizedError(msg, status_code=401), False
 
         if "iss" in claims:
             token_iss = claims["iss"]
             if not isinstance(token_iss, str) or not token_iss.strip():
                 msg = "OIDC token validation failed: Invalid 'iss' claim format."
                 logger.warning(msg)
-                return self._record_validation_error(
-                    is_primary_token, UnauthorizedError(msg, status_code=401)
-                )
+                return None, UnauthorizedError(msg, status_code=401), False
 
         if self.issuer is not None:
             if not isinstance(self.issuer, str) or not self.issuer.strip():
                 msg = "OIDC token validation failed: Invalid expected 'issuer' configuration."
                 logger.warning(msg)
-                return self._record_validation_error(is_primary_token, ConfigurationError(msg))
+                return None, ConfigurationError(msg), False
             if claims.get("iss") != self.issuer:
                 msg = "OIDC token validation failed: Issuer mismatch."
                 logger.warning(msg)
-                return self._record_validation_error(
-                    is_primary_token, UnauthorizedError(msg, status_code=401)
-                )
+                return None, UnauthorizedError(msg, status_code=401), False
+
+        return claims, None, False
+
+    def _decode_token_claims(self, token: str) -> dict[str, Any]:
+        """Extract, cryptographically verify, and validate claims from the JWT token.
+
+        Args:
+            token: The JWT token string.
+
+        Returns:
+            A dictionary containing the verified token claims, or an empty dictionary
+            if token verification or claims validation fails.
+        """
+        is_primary_token = token == self.token
+        if is_primary_token:
+            self._token_verified = False
+            self._validation_error = None
+            self._token_expired = False
+
+        claims, err, is_expired = self._verify_token(token)
+        if err is not None or claims is None:
+            if is_primary_token:
+                self._validation_error = err
+                self._token_expired = is_expired
+            return {}
 
         if is_primary_token:
             self._token_verified = True
+            self._token_expired = False
         return claims
+
+    def _has_refresh_source(self) -> bool:
+        """Return True when a credential source or token provider is configured."""
+        return self._credential_source is not None or self._token_provider is not None
+
+    def _needs_refresh_locked(self, now: float) -> bool:
+        """Return True when the active token is expired or within its refresh margin."""
+        if not self._has_refresh_source():
+            return False
+        if self._token_expired:
+            return True
+        if not self._requires_verification or not self._token_verified:
+            return False
+        if not isinstance(self._decoded_claims, dict) or "exp" not in self._decoded_claims:
+            return False
+        exp_val = self._decoded_claims["exp"]
+        if not _is_valid_numeric_date(exp_val):
+            return False
+        if not _is_valid_numeric_date(self.leeway) or self.leeway < 0:
+            return False
+        if now >= (exp_val + self.leeway):
+            return True
+        return self.refresh_margin_seconds > 0 and now >= (exp_val - self.refresh_margin_seconds)
+
+    def _is_currently_expired_locked(self, now: float) -> bool:
+        """Return True when the currently stored token is already expired."""
+        if self._token_expired:
+            return True
+        if (
+            self._token_verified
+            and isinstance(self._decoded_claims, dict)
+            and "exp" in self._decoded_claims
+        ):
+            exp_val = self._decoded_claims["exp"]
+            if (
+                _is_valid_numeric_date(exp_val)
+                and _is_valid_numeric_date(self.leeway)
+                and self.leeway >= 0
+            ):
+                return bool(now >= (exp_val + self.leeway))
+        return False
+
+    def _clear_active_claims_locked(
+        self,
+        error: ConfigurationError | UnauthorizedError,
+        *,
+        expired: bool = True,
+    ) -> None:
+        """Clear active verified claims and record *error* without leaking token values."""
+        self._token_verified = False
+        self._decoded_claims = {}
+        self._validation_error = error
+        self._token_expired = expired
+
+    def _fetch_refreshed_token_locked(self) -> str:
+        """Read a non-empty OIDC token string from the configured refresh source."""
+        candidate: Any = None
+        if self._token_provider is not None:
+            try:
+                candidate = self._token_provider()
+            except Exception:
+                err = UnauthorizedError(
+                    "OIDC token refresh failed: Token provider lookup failed.",
+                    status_code=401,
+                )
+                self._clear_active_claims_locked(err)
+                raise err from None
+        elif self._credential_source is not None:
+            try:
+                snapshot = self._credential_source.get_credentials()
+            except Exception:
+                err = UnauthorizedError(
+                    "OIDC token refresh failed: Credential source lookup failed.",
+                    status_code=401,
+                )
+                self._clear_active_claims_locked(err)
+                raise err from None
+            if snapshot is None:
+                candidate = None
+            elif isinstance(snapshot, Credentials):
+                candidate = snapshot.oidc_token
+            else:
+                err = UnauthorizedError(
+                    "OIDC token refresh failed: Credential source returned an invalid snapshot.",
+                    status_code=401,
+                )
+                self._clear_active_claims_locked(err)
+                raise err
+
+        if not isinstance(candidate, str) or not candidate.strip():
+            err = UnauthorizedError(
+                "OIDC token refresh failed: Credential source returned no OIDC token.",
+                status_code=401,
+            )
+            self._clear_active_claims_locked(err)
+            raise err
+        return candidate
+
+    def _refresh_token_locked(self) -> None:
+        """Refresh and verify the active OIDC token while holding ``self._lock``."""
+        now = time.time()
+        if not self._needs_refresh_locked(now):
+            return
+
+        was_expired = self._is_currently_expired_locked(now)
+        new_token = self._fetch_refreshed_token_locked()
+
+        if "\r" in new_token or "\n" in new_token:
+            cfg_err = ConfigurationError(
+                "OIDC token validation failed: Token must not contain control characters."
+            )
+            self._clear_active_claims_locked(cfg_err)
+            raise cfg_err
+
+        if was_expired and new_token == self.token:
+            same_err = UnauthorizedError(
+                "OIDC token refresh failed: Credential source returned the same expired token.",
+                status_code=401,
+            )
+            self._clear_active_claims_locked(same_err)
+            raise same_err
+
+        if _has_alg_none_prefix(new_token) and len(new_token.split(".")) != 3:
+            logger.warning("OIDC token validation failed: Insecure 'none' algorithm is rejected.")
+            alg_err = UnauthorizedError(
+                "OIDC token validation failed: Insecure 'none' algorithm is rejected.",
+                status_code=401,
+            )
+            self._clear_active_claims_locked(alg_err)
+            raise alg_err
+
+        new_claims, err, _is_expired = self._verify_token(new_token)
+        if err is not None or new_claims is None:
+            final_err: ConfigurationError | UnauthorizedError = (
+                err
+                if err is not None
+                else UnauthorizedError(
+                    "OIDC token validation failed: Token could not be verified.",
+                    status_code=401,
+                )
+            )
+            self._clear_active_claims_locked(final_err)
+            raise final_err
+
+        self.token = new_token
+        self._decoded_claims = new_claims
+        self._token_verified = True
+        self._validation_error = None
+        self._token_expired = False
+        self._requires_verification = True
 
     def _get_active_claims(self) -> dict[str, Any]:
         """Return verified token claims when currently within the token validity window."""
-        if not self._token_verified or not isinstance(self._decoded_claims, dict):
-            return {}
-        if not self._has_active_temporal_claims(self._decoded_claims):
-            return {}
-        return dict(self._decoded_claims)
+        with self._lock:
+            if self._needs_refresh_locked(time.time()):
+                self._refresh_token_locked()
+            if not self._token_verified or not isinstance(self._decoded_claims, dict):
+                return {}
+            if not self._has_active_temporal_claims(self._decoded_claims):
+                return {}
+            return dict(self._decoded_claims)
 
     @property
     def claims(self) -> dict[str, Any]:
@@ -878,26 +1045,29 @@ class OIDCAuth:
 
     def get_headers(self) -> dict[str, str]:
         """Return the Authorization header or raise an ImednetError on invalid/expired tokens."""
-        if not isinstance(self.token, str) or not self.token.strip():
-            raise ConfigurationError(
-                "OIDC token validation failed: Token must be a non-empty string."
-            )
-        if "\r" in self.token or "\n" in self.token:
-            raise ConfigurationError(
-                "OIDC token validation failed: Token must not contain control characters."
-            )
-        if self._requires_verification:
-            if not self._token_verified or not isinstance(self._decoded_claims, dict):
-                if self._validation_error is not None:
-                    raise self._validation_error
-                raise UnauthorizedError(
-                    "OIDC token validation failed: Token could not be verified.",
-                    status_code=401,
+        with self._lock:
+            if self._needs_refresh_locked(time.time()):
+                self._refresh_token_locked()
+            if not isinstance(self.token, str) or not self.token.strip():
+                raise ConfigurationError(
+                    "OIDC token validation failed: Token must be a non-empty string."
                 )
-            temporal_err = self._temporal_claim_error(self._decoded_claims)
-            if temporal_err is not None:
-                raise temporal_err
-        return {"Authorization": f"Bearer {self.token}"}
+            if "\r" in self.token or "\n" in self.token:
+                raise ConfigurationError(
+                    "OIDC token validation failed: Token must not contain control characters."
+                )
+            if self._requires_verification:
+                if not self._token_verified or not isinstance(self._decoded_claims, dict):
+                    if self._validation_error is not None:
+                        raise self._validation_error
+                    raise UnauthorizedError(
+                        "OIDC token validation failed: Token could not be verified.",
+                        status_code=401,
+                    )
+                temporal_err = self._temporal_claim_error(self._decoded_claims)
+                if temporal_err is not None:
+                    raise temporal_err
+            return {"Authorization": f"Bearer {self.token}"}
 
     def get_user_id(self) -> str | None:
         """Extract the user identifier from active verified token claims.
@@ -1025,9 +1195,17 @@ def build_oidc_auth(
     security_key: str | None = None,
     verification: OIDCVerificationConfig | None = None,
     allow_env_fallback: bool = True,
+    credential_source: CredentialSource | None = None,
+    token_provider: Callable[[], str | None] | None = None,
+    refresh_margin_seconds: float = 0.0,
 ) -> OIDCAuth:
     """Create OIDCAuth composed with ApiKeyAuth when both API keys are configured."""
-    verification_kwargs: dict[str, Any] = {"allow_env_fallback": allow_env_fallback}
+    verification_kwargs: dict[str, Any] = {
+        "allow_env_fallback": allow_env_fallback,
+        "credential_source": credential_source,
+        "token_provider": token_provider,
+        "refresh_margin_seconds": refresh_margin_seconds,
+    }
     if verification is not None:
         verification_kwargs.update(
             {

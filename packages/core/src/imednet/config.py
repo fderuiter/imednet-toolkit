@@ -9,7 +9,7 @@ import os
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
@@ -248,6 +248,7 @@ class Config:
         oidc_verification: Optional immutable OIDC token verification settings.
         profile: Optional active profile name resolved from ``config.toml``.
         default_study_key: Optional default study key for study-scoped endpoints.
+        credential_source: Optional caller-owned credential source retained for token refresh.
     """
 
     api_key: str | None = None
@@ -261,6 +262,7 @@ class Config:
     oidc_verification: OIDCVerificationConfig | None = None
     profile: str | None = None
     default_study_key: str | None = None
+    credential_source: CredentialSource | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         """Return a string representation of the configuration.
@@ -270,13 +272,15 @@ class Config:
         Returns:
             A string representation of the configuration.
         """
+        masked_source = "'********'" if self.credential_source is not None else "None"
         return (
             "Config(api_key='********', security_key='********', oidc_token='********', "
             f"base_url={self.base_url!r}, timeout={self.timeout!r}, "
             f"strict_mode={self.strict_mode!r}, simulation_mode={self.simulation_mode!r}, "
             f"result_resolution_policy={self.result_resolution_policy!r}, "
             f"oidc_verification={self.oidc_verification!r}, "
-            f"profile={self.profile!r}, default_study_key={self.default_study_key!r})"
+            f"profile={self.profile!r}, default_study_key={self.default_study_key!r}, "
+            f"credential_source={masked_source})"
         )
 
 
@@ -395,6 +399,9 @@ def merge_config_overrides(
         if default_study_key is not None
         else config.default_study_key
     )
+    resolved_credential_source = (
+        credential_source if credential_source is not None else config.credential_source
+    )
 
     resolved_api_key, resolved_security_key, resolved_base_url, resolved_oidc_token = (
         _finalize_credentials(
@@ -420,6 +427,7 @@ def merge_config_overrides(
         oidc_verification=resolved_oidc_verification,
         profile=resolved_profile,
         default_study_key=resolved_default_study,
+        credential_source=resolved_credential_source,
     )
     return config if updated == config else updated
 
@@ -709,4 +717,5 @@ def load_config(
         oidc_verification=resolved_oidc_verification,
         profile=resolved_profile_name,
         default_study_key=resolved_study_key,
+        credential_source=credential_source,
     )
