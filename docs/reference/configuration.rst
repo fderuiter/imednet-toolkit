@@ -131,14 +131,17 @@ Environment Variables
      - Password for ``imednet export snowflake`` when ``--password-stdin`` is not used (preferred over passing the password as a positional CLI argument).
      - None
    * - IMEDNET_VEEVA_ACCESS_TOKEN
-     - Veeva Vault access token for ``imednet veeva`` and the TUI Vault screen. Used before the user name and password. See :doc:`/how-to/veeva_vault`.
+     - Veeva Vault access token for ``imednet veeva`` and the TUI Vault screen. Used before the user name and password when no profile-scoped stored credential is found. See :doc:`/how-to/veeva_vault`.
      - None
    * - IMEDNET_VEEVA_USERNAME
      - Veeva Vault user name, used with ``IMEDNET_VEEVA_PASSWORD``.
      - None
    * - IMEDNET_VEEVA_PASSWORD
-     - Veeva Vault password. When unset, the CLI and TUI ask for it and do not save it.
+     - Veeva Vault password. When unset and no profile-scoped stored credential is found, the CLI and TUI prompt for it.
      - None
+   * - IMEDNET_VEEVA_VAULT_PATH
+     - Filesystem path for ``EncryptedFileVeevaCredentialStore`` encrypted local Veeva Vault credential file (used by ``imednet veeva auth`` and profile-scoped Veeva credential resolution). In ``auto`` mode, pointing this variable at an existing file selects the encrypted vault ahead of the OS keyring; a non-existent path without unlock material preserves keyring-first selection.
+     - ``~/.config/imednet/veeva-credentials.enc``
    * - IMEDNET_OPENAPI_PATH
      - Optional filesystem path to an OpenAPI contract JSON override loaded by ``ModelEngine``.
      - None
