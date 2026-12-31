@@ -440,7 +440,7 @@ def test_airflow_hook_config_from_connection_overrides_local_profile(
         extra_dejson={"timeout": 12.0},
     )
 
-    # Default (env fallback disabled): isolated via merge_config_overrides
+    # Default (env fallback disabled): isolated via merge_config_overrides with connection-scoped profile
     hook = ImednetHook(imednet_conn_id="imednet_prod")
     cfg = hook._config_from_connection(conn)
     assert cfg.api_key == "airflow-api-key"  # pragma: allowlist secret
@@ -448,7 +448,7 @@ def test_airflow_hook_config_from_connection_overrides_local_profile(
     assert cfg.oidc_token is None
     assert cfg.base_url == "https://airflow-conn.imednet.example"
     assert cfg.timeout == 12.0
-    assert cfg.profile is None
+    assert cfg.profile == "imednet_prod"
 
     # Even with allow_env_fallback=True, explicit Airflow connection credentials override local profile
     hook_fallback = ImednetHook(imednet_conn_id="imednet_prod", allow_env_fallback=True)
