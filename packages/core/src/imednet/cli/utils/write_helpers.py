@@ -56,6 +56,7 @@ from imednet.utils.tabular import (
 from imednet.validation.cache import BaseSchemaCache, SchemaCache, ValidationSchemaProtocol
 
 from ..decorators import _redact_secrets
+from ._prod_guard import add_confirm_prod_arg
 from .args import add_output_format, add_simulation_arg, resolve_output_format
 from .context import fetching_status
 from .diagnostics import (
@@ -155,6 +156,7 @@ def add_write_common_args(
         action="store_false",
         help="Skip fetching external resultUrl payloads when --wait is enabled (overrides policy).",
     )
+    add_confirm_prod_arg(parser)
     add_output_format(parser)
     add_simulation_arg(parser)
 
