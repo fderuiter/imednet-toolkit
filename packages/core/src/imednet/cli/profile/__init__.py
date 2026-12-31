@@ -581,6 +581,27 @@ def _sync_session_active_profile(profile_name: str) -> None:
         SessionStateStore().record_active_profile(profile_name)
 
 
+def _sync_session_clear_active_profile() -> str | None:
+    """Best-effort clearing of SessionStateStore active_profile on profile clear."""
+    import contextlib
+
+    from imednet.cli.utils.profiles import SessionStateStore
+
+    with contextlib.suppress(OSError):
+        return SessionStateStore().clear_active_profile()
+    return None
+
+
+def _sync_session_remove_profile(profile_name: str) -> None:
+    """Best-effort removal of a deleted profile from SessionStateStore."""
+    import contextlib
+
+    from imednet.cli.utils.profiles import SessionStateStore
+
+    with contextlib.suppress(OSError):
+        SessionStateStore().remove_profile(profile_name)
+
+
 def _handle_use(args: argparse.Namespace) -> None:
     """Switch the active profile in config.toml."""
     try:
@@ -640,8 +661,11 @@ def _handle_clear(args: argparse.Namespace) -> None:
         print_error(f"Error: {redact_cli_secrets(str(exc))}")
         sys.exit(1)
 
-    if previous is not None:
-        print(f"Cleared active profile '{previous}'. No profile is currently active.")
+    session_previous = _sync_session_clear_active_profile()
+    cleared_profile = previous or session_previous
+
+    if cleared_profile is not None:
+        print(f"Cleared active profile '{cleared_profile}'. No profile is currently active.")
     else:
         print("No active profile is set.")
 
@@ -690,6 +714,7 @@ def _handle_remove(args: argparse.Namespace) -> None:
                     cleared_backend = _describe_store_backend(cleared_store)
 
             remove_profile(cleaned)
+            _sync_session_remove_profile(cleaned)
         except ConfigurationError as exc:
             print_error(f"Error: {redact_cli_secrets(str(exc))}")
             sys.exit(1)

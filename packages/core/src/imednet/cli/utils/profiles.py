@@ -953,6 +953,50 @@ class SessionStateStore:
         self.save(state)
         return state
 
+    def clear_active_profile(self) -> str | None:
+        """Clear ``active_profile`` if present in ``session.json`` and return the previous value."""
+        if not self.path.exists():
+            return None
+        state = self.load()
+        previous = state.active_profile
+        if previous is None:
+            return None
+        state.active_profile = None
+        self.save(state)
+        return previous
+
+    def clear_active_study(self, profile_name: str | None = None) -> str | None:
+        """Remove persisted ``study_key`` for *profile_name* (or default) and return it."""
+        if not self.path.exists():
+            return None
+        state = self.load()
+        prof = _sanitize_profile_id(profile_name)
+        removed = state.study_by_profile.pop(prof, None)
+        if removed is None:
+            return None
+        self.save(state)
+        return removed
+
+    def remove_profile(self, profile_name: str) -> bool:
+        """Remove *profile_name* from session state (active profile, studies, and batches)."""
+        if not self.path.exists():
+            return False
+        prof = profile_name.strip()
+        if not prof:
+            return False
+        state = self.load()
+        changed = False
+        if state.active_profile == prof:
+            state.active_profile = None
+            changed = True
+        if state.study_by_profile.pop(prof, None) is not None:
+            changed = True
+        if state.batches_by_profile.pop(prof, None) is not None:
+            changed = True
+        if changed:
+            self.save(state)
+        return changed
+
     def resolve_study_key(
         self,
         profile_name: str | None = None,

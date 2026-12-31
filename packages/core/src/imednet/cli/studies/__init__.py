@@ -73,12 +73,15 @@ def _handle_status(args: argparse.Namespace) -> None:
 
 
 def _handle_clear(args: argparse.Namespace) -> None:
-    """Clear the persisted active study key from config.toml."""
+    """Clear the persisted active study key from config.toml and session state."""
+    import contextlib
+
     from imednet.errors.validation import ConfigurationError
     from imednet.profiles import clear_active_study
 
     from ..decorators import redact_cli_secrets
     from ..utils.output import print_error
+    from ..utils.profiles import SessionStateStore
 
     try:
         _, target_profile, previous_study = clear_active_study(
@@ -88,13 +91,19 @@ def _handle_clear(args: argparse.Namespace) -> None:
         print_error(f"Error: {redact_cli_secrets(str(exc))}")
         sys.exit(1)
 
+    session_study: str | None = None
+    with contextlib.suppress(OSError):
+        session_study = SessionStateStore().clear_active_study(target_profile)
+
+    cleared_study = previous_study or session_study
+
     if target_profile is not None:
-        if previous_study is not None:
-            print(f"Cleared active study '{previous_study}' for profile '{target_profile}'.")
+        if cleared_study is not None:
+            print(f"Cleared active study '{cleared_study}' for profile '{target_profile}'.")
         else:
             print(f"No active study is set for profile '{target_profile}'.")
-    elif previous_study is not None:
-        print(f"Cleared active study '{previous_study}'.")
+    elif cleared_study is not None:
+        print(f"Cleared active study '{cleared_study}'.")
     else:
         print("No active study is set.")
 

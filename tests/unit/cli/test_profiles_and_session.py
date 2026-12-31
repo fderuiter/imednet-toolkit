@@ -453,6 +453,84 @@ def test_session_state_store_atomic_0600_and_no_phi_or_secrets(tmp_path: Path) -
     assert tmp_leftovers == []
 
 
+def test_session_state_store_clear_and_remove_noop_when_missing(tmp_path: Path) -> None:
+    """Clear and remove helpers are no-ops and do not create session.json when absent."""
+    state_path = tmp_path / "missing" / "session.json"
+    store = SessionStateStore(state_path)
+
+    assert store.clear_active_profile() is None
+    assert store.clear_active_study() is None
+    assert store.clear_active_study("uat") is None
+    assert store.remove_profile("uat") is False
+    assert store.remove_profile("   ") is False
+    assert not state_path.exists()
+    assert not state_path.parent.exists()
+
+
+def test_session_state_store_clear_and_remove_atomic_0600_and_isolation(tmp_path: Path) -> None:
+    """clear_active_study, clear_active_profile, and remove_profile isolate profiles with 0600."""
+    state_path = tmp_path / "state" / "session.json"
+    store = SessionStateStore(state_path)
+
+    store.record_active_study("default", "STUDY-DEF-01")
+    store.record_active_study("prod", "STUDY-PROD-01")
+    store.record_batches("prod", "STUDY-PROD-01", ["B-PROD-1"])
+    store.record_active_study("uat", "STUDY-UAT-01")
+    store.record_batches("uat", "STUDY-UAT-01", ["B-UAT-1"])
+
+    # 1. Clear single profile study without touching other profiles, batches, or active_profile
+    assert store.clear_active_study("uat") == "STUDY-UAT-01"
+    assert store.clear_active_study("uat") is None
+    loaded = store.load()
+    assert loaded.active_profile == "uat"
+    assert loaded.study_for("uat") is None
+    assert loaded.study_for("prod") == "STUDY-PROD-01"
+    assert loaded.study_for("default") == "STUDY-DEF-01"
+    assert loaded.batches_for("uat", "STUDY-UAT-01") == ["B-UAT-1"]
+    assert loaded.batches_for("prod", "STUDY-PROD-01") == ["B-PROD-1"]
+    if os.name != "nt":
+        assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+    assert list(state_path.parent.glob(".session-*.tmp")) == []
+
+    # 2. Clear unprofiled (default) study without touching named profiles
+    assert store.clear_active_study(None) == "STUDY-DEF-01"
+    assert store.clear_active_study(None) is None
+    assert store.load().study_for("default") is None
+    assert store.load().study_for("prod") == "STUDY-PROD-01"
+
+    # 3. Clear active_profile without deleting saved studies or batches
+    assert store.clear_active_profile() == "uat"
+    assert store.clear_active_profile() is None
+    loaded_after_clear = store.load()
+    assert loaded_after_clear.active_profile is None
+    assert loaded_after_clear.study_for("prod") == "STUDY-PROD-01"
+    assert loaded_after_clear.batches_for("uat", "STUDY-UAT-01") == ["B-UAT-1"]
+    if os.name != "nt":
+        assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+
+    # 4. Remove inactive profile removes its batches while leaving prod active/intact
+    store.record_active_profile("prod")
+    assert store.remove_profile("uat") is True
+    assert store.remove_profile("uat") is False
+    assert store.remove_profile("   ") is False
+    loaded_after_rm_uat = store.load()
+    assert loaded_after_rm_uat.active_profile == "prod"
+    assert "uat" not in loaded_after_rm_uat.batches_by_profile
+    assert loaded_after_rm_uat.study_for("prod") == "STUDY-PROD-01"
+    assert loaded_after_rm_uat.batches_for("prod", "STUDY-PROD-01") == ["B-PROD-1"]
+
+    # 5. Remove active profile clears active_profile, study_by_profile, and batches_by_profile
+    assert store.remove_profile("prod") is True
+    assert store.remove_profile("prod") is False
+    loaded_final = store.load()
+    assert loaded_final.active_profile is None
+    assert loaded_final.study_by_profile == {}
+    assert loaded_final.batches_by_profile == {}
+    if os.name != "nt":
+        assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+    assert list(state_path.parent.glob(".session-*.tmp")) == []
+
+
 def test_resolve_study_key_precedence_with_session_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
