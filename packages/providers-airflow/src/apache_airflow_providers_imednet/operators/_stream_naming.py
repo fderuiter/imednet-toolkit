@@ -13,23 +13,11 @@ from typing import Any
 
 from imednet.spi import sink_base
 from imednet.spi.sinks import redact_uri
-from imednet.spi.utils import (
-    redact_sensitive_payload,
-    redact_sensitive_text,
-    validate_partition_key,
+
+from .._connection_profile import (
+    derive_connection_profile,
+    redact_and_normalize_identifier,
 )
-
-DEFAULT_AIRFLOW_CONN_ID = "imednet_default"
-_MAX_CONN_PROFILE_LEN = 64
-
-
-def _redact_and_normalize_identifier(raw: str) -> tuple[str, str]:
-    """Redact URI/inline secrets and normalize an identifier into safe token characters."""
-    redacted = redact_sensitive_text(str(redact_sensitive_payload(redact_uri(raw))))
-    cleaned = redacted.replace("***", "").replace("[REDACTED]", "")
-    sanitized = re.sub(r"[^A-Za-z0-9_-]+", "_", cleaned).strip("_")
-    sanitized = re.sub(r"_+", "_", sanitized)
-    return redacted, sanitized
 
 
 def resolve_connection_profile(operator: Any) -> str | None:
@@ -39,28 +27,7 @@ def resolve_connection_profile(operator: Any) -> str | None:
     existing single-connection deployments preserve legacy Airflow Variable keys and default
     stream names with zero migration.
     """
-    raw_conn_id = getattr(operator, "imednet_conn_id", None)
-    if not isinstance(raw_conn_id, str):
-        return None
-    stripped = raw_conn_id.strip()
-    if not stripped or stripped == DEFAULT_AIRFLOW_CONN_ID:
-        return None
-
-    redacted, sanitized = _redact_and_normalize_identifier(stripped)
-    altered = sanitized != stripped or len(sanitized) > _MAX_CONN_PROFILE_LEN
-    if not altered:
-        profile = sanitized
-    else:
-        digest = hashlib.sha256(redacted.encode("utf-8")).hexdigest()[:12]
-        if not sanitized:
-            profile = f"conn_{digest}"
-        else:
-            max_base = _MAX_CONN_PROFILE_LEN - len(digest) - 1
-            base = sanitized[:max_base].rstrip("_")
-            profile = f"{base}_{digest}" if base else f"conn_{digest}"
-
-    validate_partition_key(profile)
-    return profile
+    return derive_connection_profile(getattr(operator, "imednet_conn_id", None))
 
 
 def sanitize_stream_segment(value: str, *, max_len: int = 80) -> str:
@@ -68,7 +35,7 @@ def sanitize_stream_segment(value: str, *, max_len: int = 80) -> str:
     raw = str(value).strip()
     if not raw:
         return ""
-    redacted, sanitized = _redact_and_normalize_identifier(raw)
+    redacted, sanitized = redact_and_normalize_identifier(raw)
     if not sanitized:
         return ""
     if len(sanitized) <= max_len:

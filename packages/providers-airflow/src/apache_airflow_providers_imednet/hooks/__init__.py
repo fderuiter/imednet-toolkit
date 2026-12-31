@@ -7,6 +7,7 @@ import json
 import sys
 from collections.abc import Mapping, MutableMapping
 from contextlib import closing
+from dataclasses import replace
 from datetime import date, datetime
 from typing import Any, TypeAlias, Union, cast
 from urllib.parse import quote_plus, urlsplit
@@ -27,6 +28,7 @@ from .._airflow_compat import (
     AirflowSecretsBackendAccessDenied,
     BaseHook,
 )
+from .._connection_profile import derive_connection_profile
 
 Primitive = Union[str, int, float, bool, None]  # noqa: UP007
 # Primitive-only payload contract for discovery helpers that feed Airflow mapping/XCom.
@@ -691,10 +693,11 @@ class ImednetHook(BaseHook):
                 oidc_verification,
             )
         )
+        connection_profile = derive_connection_profile(self.imednet_conn_id)
         if self.allow_env_fallback or (
             self.imednet_conn_id == self.default_conn_name and not has_connection_values
         ):
-            return load_config(
+            config = load_config(
                 api_key=api_key,
                 security_key=security_key,
                 base_url=base_url,
@@ -706,6 +709,9 @@ class ImednetHook(BaseHook):
                 default_study_key=default_study_key,
                 oidc_verification=oidc_verification,
             )
+            if config.profile is None and connection_profile is not None:
+                return replace(config, profile=connection_profile)
+            return config
 
         return merge_config_overrides(
             Config(),
@@ -717,6 +723,7 @@ class ImednetHook(BaseHook):
             strict_mode=strict_mode,
             simulation_mode=simulation_mode,
             result_resolution_policy=result_resolution_policy,
+            profile=connection_profile,
             default_study_key=default_study_key,
             oidc_verification=oidc_verification,
         )
