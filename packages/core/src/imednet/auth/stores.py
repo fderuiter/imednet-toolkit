@@ -16,10 +16,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+fcntl: Any = None
 if sys.platform == "win32":  # pragma: no cover - Windows-only advisory locking
     import msvcrt
 else:
-    import fcntl
+    try:
+        import fcntl as _fcntl
+    except ImportError:  # pragma: no cover - Emscripten/Pyodide lack fcntl
+        fcntl = None
+    else:
+        fcntl = _fcntl
 
 from imednet._profile_resolution import (
     NormalizedAuthMode,
@@ -615,7 +621,7 @@ def _acquire_os_lock(fd: int) -> None:
             os.write(fd, b"\0")
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-    else:
+    elif fcntl is not None:
         fcntl.flock(fd, fcntl.LOCK_EX)
 
 
@@ -624,7 +630,7 @@ def _release_os_lock(fd: int) -> None:
     if sys.platform == "win32":  # pragma: no cover - Windows-only advisory locking
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-    else:
+    elif fcntl is not None:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 

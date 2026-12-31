@@ -286,23 +286,25 @@ class Config:
 
 def _read_credential_source(credential_source: CredentialSource | None) -> Credentials:
     """Read and validate a snapshot from an optional CredentialSource."""
-    from imednet.auth.stores import VaultLockedError
+    if credential_source is None:
+        return Credentials()
 
     credentials = Credentials()
-    if credential_source is not None:
-        try:
-            snapshot = credential_source.get_credentials()
-            if snapshot is not None:
-                credentials = snapshot
-        except VaultLockedError:
+    try:
+        snapshot = credential_source.get_credentials()
+        if snapshot is not None:
+            credentials = snapshot
+    except Exception as exc:
+        from imednet.auth.stores import VaultLockedError
+
+        if isinstance(exc, VaultLockedError):
             raise
-        except Exception as exc:
-            raise ConfigurationError(
-                "Credential source lookup failed",
-                diagnostic_context=DiagnosticContext(cause_type=type(exc).__name__),
-            ) from None
-        if not isinstance(credentials, Credentials):
-            raise ConfigurationError("Credential source returned an invalid snapshot")
+        raise ConfigurationError(
+            "Credential source lookup failed",
+            diagnostic_context=DiagnosticContext(cause_type=type(exc).__name__),
+        ) from None
+    if not isinstance(credentials, Credentials):
+        raise ConfigurationError("Credential source returned an invalid snapshot")
     return credentials
 
 

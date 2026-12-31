@@ -1567,3 +1567,25 @@ def test_vault_unlock_session_derives_once_caches_reuses_and_clears(
         ).state
         == "locked"
     )
+
+
+def test_pyodide_compatibility_no_fcntl_and_lazy_credential_source_import(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Ensure config loading avoids eager auth.stores import and locking tolerates missing fcntl."""
+    import sys
+
+    from imednet.auth import stores as stores_mod
+    from imednet.config import _read_credential_source
+
+    # 1. _read_credential_source(None) returns empty Credentials without importing imednet.auth.stores
+    monkeypatch.setitem(sys.modules, "imednet.auth.stores", None)
+    assert _read_credential_source(None) == Credentials()
+
+    # 2. _acquire_os_lock and _release_os_lock are no-ops when fcntl is unavailable (e.g. Pyodide)
+    monkeypatch.setattr(stores_mod, "fcntl", None)
+    lock_file = tmp_path / "pyodide.lock"
+    with lock_file.open("wb") as handle:
+        stores_mod._acquire_os_lock(handle.fileno())
+        stores_mod._release_os_lock(handle.fileno())
