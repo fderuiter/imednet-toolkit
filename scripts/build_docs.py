@@ -112,7 +112,15 @@ def build_and_stage_wheels(
             str(wheels_dir),
         ]
         if build_constraints.is_file():
-            build_cmd.extend(["--build-constraints", str(build_constraints)])
+            build_cmd.extend(
+                [
+                    "--build-constraints",
+                    str(build_constraints),
+                    "--require-build-hashes",
+                    "--preview-features",
+                    "build-dependency-hashes",
+                ]
+            )
         build_cmd.append(str(pkg_path))
         try:
             # Attempt offline build first to respect offline constraint

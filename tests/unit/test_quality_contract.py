@@ -3494,7 +3494,7 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
                 restore_keys = str(step.get("with", {}).get("restore-keys", ""))
                 if cache_path == "~/.cache/uv":
                     assert key.startswith("uv-cache-v2-${{ runner.os }}-py")
-                    assert key.endswith("-${{ hashFiles('uv.lock') }}")
+                    assert key.endswith("-${{ hashFiles('uv.lock', 'build-constraints.txt') }}")
                     if uses.startswith("actions/cache/restore@"):
                         assert "uv-cache-v2-${{ runner.os }}-py" in restore_keys
                 elif cache_path == "~/.cache/uvx-tools":
@@ -3525,6 +3525,11 @@ def test_all_workflows_enforce_sha_pinning_least_privilege_concurrency_and_safe_
 
     sync_step = next(s for s in action_steps if "uv sync" in str(s.get("run", "")))
     assert "--locked --all-packages --all-extras" in sync_step["run"]
+    assert (
+        'export UV_BUILD_CONSTRAINT="$GITHUB_WORKSPACE/build-constraints.txt"' in sync_step["run"]
+    )
+    assert "--require-build-hashes" in sync_step["run"]
+    assert "--preview-features build-dependency-hashes" in sync_step["run"]
     assert '"$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"' in sync_step["run"]
 
     setup_job_count = 0
@@ -4813,8 +4818,22 @@ def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> No
         "contracts": False,
     }
 
+    from scripts import audit_dependencies
+
     assert BUILD_CONSTRAINTS_PATH == ROOT / "build-constraints.txt"
-    assert BUILD_CONSTRAINTS_PATH.read_text(encoding="utf-8").strip() == "hatchling==1.33.0"
+    pinned_build_packages = audit_dependencies.collect_build_constraint_packages(
+        BUILD_CONSTRAINTS_PATH
+    )
+    assert ("hatchling", "1.33.0") in pinned_build_packages
+    assert {
+        "editables",
+        "hatchling",
+        "packaging",
+        "pathspec",
+        "pluggy",
+        "tomlkit",
+        "trove-classifiers",
+    }.issubset({name for name, _ in pinned_build_packages})
 
     for workflow_rel in (
         ".github/workflows/ci.yml",
@@ -4823,6 +4842,8 @@ def test_ci_plan_gates_packaged_readmes_and_build_constraints_are_shared() -> No
     ):
         workflow_text = (ROOT / workflow_rel).read_text(encoding="utf-8")
         assert "--build-constraints ../../build-constraints.txt" in workflow_text
+        assert "--require-build-hashes" in workflow_text
+        assert "--preview-features build-dependency-hashes" in workflow_text
 
 
 DEPENDABOT_MAX_OPEN_PRS: dict[str, int] = {
@@ -4857,7 +4878,18 @@ DEPENDABOT_UV_QUALITY_TOOLS: frozenset[str] = frozenset(
     }
 )
 DEPENDABOT_UV_MANAGED_TOOLS: frozenset[str] = DEPENDABOT_UV_QUALITY_TOOLS
-DEPENDABOT_PIP_ALLOWED_TOOLS: frozenset[str] = frozenset({"hatchling", "semgrep"})
+DEPENDABOT_PIP_ALLOWED_TOOLS: frozenset[str] = frozenset(
+    {
+        "editables",
+        "hatchling",
+        "packaging",
+        "pathspec",
+        "pluggy",
+        "semgrep",
+        "tomlkit",
+        "trove-classifiers",
+    }
+)
 DEPENDABOT_PIP_REQUIRED_DIRS: frozenset[str] = frozenset({"/", "/.github/requirements"})
 DEPENDABOT_VALID_DAYS: frozenset[str] = frozenset(
     {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}

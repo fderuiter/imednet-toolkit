@@ -1377,6 +1377,18 @@ def _find_sdist_for_package(sdist_dir: Path, pkg_name: str) -> Path | None:
     return max(matching) if matching else None
 
 
+def _build_constraints_args(build_constraints_path: Path | None) -> list[str]:
+    if build_constraints_path is None:
+        return []
+    return [
+        "--build-constraints",
+        str(build_constraints_path.resolve()),
+        "--require-build-hashes",
+        "--preview-features",
+        "build-dependency-hashes",
+    ]
+
+
 def _build_single_wheel(
     uv_bin: str,
     pkg_path: Path,
@@ -1390,16 +1402,11 @@ def _build_single_wheel(
         "build",
         "--wheel",
         "--no-create-gitignore",
+        *_build_constraints_args(build_constraints_path),
+        "--out-dir",
+        str(dist_dir),
+        str(pkg_path),
     ]
-    if build_constraints_path is not None:
-        build_cmd.extend(["--build-constraints", str(build_constraints_path.resolve())])
-    build_cmd.extend(
-        [
-            "--out-dir",
-            str(dist_dir),
-            str(pkg_path),
-        ]
-    )
     try:
         run([*build_cmd, "--offline"])
     except subprocess.CalledProcessError:
@@ -1419,16 +1426,11 @@ def _build_single_sdist(
         "build",
         "--sdist",
         "--no-create-gitignore",
+        *_build_constraints_args(build_constraints_path),
+        "--out-dir",
+        str(sdist_dir),
+        str(pkg_path),
     ]
-    if build_constraints_path is not None:
-        build_cmd.extend(["--build-constraints", str(build_constraints_path.resolve())])
-    build_cmd.extend(
-        [
-            "--out-dir",
-            str(sdist_dir),
-            str(pkg_path),
-        ]
-    )
     try:
         run([*build_cmd, "--offline"])
     except subprocess.CalledProcessError:
@@ -1768,16 +1770,11 @@ def verify_sdist_clean_room_rebuilds(
                 "--wheel",
                 "--no-config",
                 "--no-create-gitignore",
+                *_build_constraints_args(build_constraints_path),
+                "--out-dir",
+                str(rebuilt_wheels),
+                str(sdist_copy),
             ]
-            if build_constraints_path is not None:
-                build_cmd.extend(["--build-constraints", str(build_constraints_path.resolve())])
-            build_cmd.extend(
-                [
-                    "--out-dir",
-                    str(rebuilt_wheels),
-                    str(sdist_copy),
-                ]
-            )
             try:
                 run([*build_cmd, "--offline"], cwd=tmpdir, env=clean_env)
             except subprocess.CalledProcessError:

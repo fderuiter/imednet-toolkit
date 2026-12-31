@@ -17,6 +17,11 @@ from packaging.version import Version
 from scripts import audit_dependencies
 
 ROOT = Path(__file__).resolve().parents[2]
+_DUMMY_SHA256 = "0" * 64
+_SAMPLE_BUILD_CONSTRAINTS = f"hatchling==1.33.0 \\\n    --hash=sha256:{_DUMMY_SHA256}\n"
+_SAMPLE_BUILD_AUDIT_JSON = json.dumps(
+    {"dependencies": [{"name": "hatchling", "version": "1.33.0", "vulns": []}], "fixes": []}
+)
 
 
 def test_published_packages_keep_supported_python_lines() -> None:
@@ -306,6 +311,7 @@ def test_audit_dependencies_rejects_omitted_packages_versions_and_skips(
     """Omitting any external package or forked version from pip-audit JSON fails closed."""
     repo = tmp_path / "repo"
     repo.mkdir()
+    (repo / "build-constraints.txt").write_text(_SAMPLE_BUILD_CONSTRAINTS, encoding="utf-8")
     (repo / "uv.lock").write_text(
         """
 version = 1
@@ -348,6 +354,8 @@ source = { registry = "https://pypi.org/simple" }
                     'lock-version = "1.0"\npackages = []\n', encoding="utf-8"
                 )
                 return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "-r" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, _SAMPLE_BUILD_AUDIT_JSON, "")
             return subprocess.CompletedProcess(
                 cmd,
                 0,
@@ -523,6 +531,7 @@ def test_audit_dependencies_error_paths_and_edge_cases(
 
     repo = tmp_path / "mini_repo"
     repo.mkdir()
+    (repo / "build-constraints.txt").write_text(_SAMPLE_BUILD_CONSTRAINTS, encoding="utf-8")
     (repo / "uv.lock").write_text(
         '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
         encoding="utf-8",
@@ -621,6 +630,7 @@ def test_audit_dependencies_locked_group_default_and_uvx_override(
     """Default and pinned-spec runs use locked audit group; non-default specs fall back to uvx."""
     repo = tmp_path / "mini_repo"
     repo.mkdir()
+    (repo / "build-constraints.txt").write_text(_SAMPLE_BUILD_CONSTRAINTS, encoding="utf-8")
     (repo / "uv.lock").write_text(
         '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
         encoding="utf-8",
@@ -644,6 +654,8 @@ def test_audit_dependencies_locked_group_default_and_uvx_override(
                 'lock-version = "1.0"\npackages = []\n', encoding="utf-8"
             )
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "-r" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, _SAMPLE_BUILD_AUDIT_JSON, "")
         observed_audit_cmds.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, clean_json, "")
 
@@ -775,6 +787,7 @@ def test_audit_dependencies_retries_transient_osv_errors_with_exponential_backof
     """Transient OSV failures retry with exponential backoff and reuse exported pylock.toml."""
     repo = tmp_path / "mini_repo"
     repo.mkdir()
+    (repo / "build-constraints.txt").write_text(_SAMPLE_BUILD_CONSTRAINTS, encoding="utf-8")
     (repo / "uv.lock").write_text(
         '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
         encoding="utf-8",
@@ -822,6 +835,8 @@ def test_audit_dependencies_retries_transient_osv_errors_with_exponential_backof
                 'lock-version = "1.0"\npackages = []\n', encoding="utf-8"
             )
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "-r" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, _SAMPLE_BUILD_AUDIT_JSON, "")
         audit_targets.append(cmd[-1])
         assert (Path(cmd[-1]) / "pylock.toml").is_file()
         return next(audit_responses)
@@ -853,6 +868,7 @@ def test_audit_dependencies_exhausted_retries_fail_closed(
     """Persistent transient OSV errors fail closed with exit code 1 after max_attempts."""
     repo = tmp_path / "mini_repo"
     repo.mkdir()
+    (repo / "build-constraints.txt").write_text(_SAMPLE_BUILD_CONSTRAINTS, encoding="utf-8")
     (repo / "uv.lock").write_text(
         '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
         encoding="utf-8",
@@ -954,6 +970,7 @@ def test_audit_dependencies_does_not_retry_non_transient_failures(
     """Non-transient errors and runs emitting stdout/JSON exit immediately without retries."""
     repo = tmp_path / "mini_repo"
     repo.mkdir()
+    (repo / "build-constraints.txt").write_text(_SAMPLE_BUILD_CONSTRAINTS, encoding="utf-8")
     (repo / "uv.lock").write_text(
         '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
         encoding="utf-8",
@@ -1000,6 +1017,7 @@ def test_audit_dependencies_validates_retry_cli_arguments(
     """Invalid --max-attempts and --retry-backoff-seconds values fail closed before subprocesses."""
     repo = tmp_path / "mini_repo"
     repo.mkdir()
+    (repo / "build-constraints.txt").write_text(_SAMPLE_BUILD_CONSTRAINTS, encoding="utf-8")
     (repo / "uv.lock").write_text(
         '[[package]]\nname = "pkg"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n',
         encoding="utf-8",
@@ -1051,6 +1069,8 @@ def test_audit_dependencies_validates_retry_cli_arguments(
                 'lock-version = "1.0"\npackages = []\n', encoding="utf-8"
             )
             return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "-r" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, _SAMPLE_BUILD_AUDIT_JSON, "")
         audit_calls += 1
         if audit_calls == 1:
             return subprocess.CompletedProcess(cmd, 1, "", "ConnectionError: reset")
