@@ -805,3 +805,203 @@ def test_tui_empty_named_profile_ignores_dotenv_and_stale_session_study(
             args_unprofiled.func(args_unprofiled)
             mock_run_tui.assert_called_once()
             assert mock_run_tui.call_args.kwargs["study_key"] == "DEV-DOTENV-STUDY"
+
+
+def test_tui_startup_unlocks_locked_vault_with_masked_prompt_and_clears_on_exit(
+    tmp_path, monkeypatch, capsys
+):
+    """TUI startup detects a locked vault, prompts once via getpass, and clears session on exit."""
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import (
+        CREDENTIAL_BACKEND_ENV,
+        VAULT_KEY_ENV,
+        VAULT_PASSPHRASE_ENV,
+        VAULT_PATH_ENV,
+        EncryptedFileCredentialStore,
+    )
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+    from imednet.spi.cli import PROFILES_FILE_ENV, SESSION_FILE_ENV, VaultUnlockSession
+    from imednet_tui.cli import setup_parser
+
+    class DummyEntryPoint:
+        name = "tui"
+
+        def load(self):
+            return setup_parser
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda **kwargs: (
+            [DummyEntryPoint()] if kwargs.get("group") == "imednet.cli_plugins" else []
+        ),
+    )
+
+    vault_path = tmp_path / "credentials.enc"
+    cfg_path = tmp_path / "config.toml"
+    passphrase = "tui-startup-vault-passphrase"  # noqa: S105 # pragma: allowlist secret
+
+    EncryptedFileCredentialStore(
+        path=vault_path,
+        passphrase=passphrase,
+        profile="prod",
+    ).set_credentials(
+        Credentials(
+            api_key="startup-prod-api",  # pragma: allowlist secret
+            security_key="startup-prod-sec",  # pragma: allowlist secret
+        )
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            base_url="https://api.imednet.com",
+            environment="PROD",
+            auth_mode="api_key",
+        ),
+        path=cfg_path,
+    )
+
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    monkeypatch.setenv(SESSION_FILE_ENV, str(tmp_path / "session.json"))
+    monkeypatch.setenv(CREDENTIAL_BACKEND_ENV, "vault")
+    monkeypatch.setenv(VAULT_PATH_ENV, str(vault_path))
+    for var in (
+        VAULT_PASSPHRASE_ENV,
+        VAULT_KEY_ENV,
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    env_snapshot = dict(os.environ)
+    observed_session_unlocked: list[bool] = []
+    captured_session: list[VaultUnlockSession] = []
+
+    def _fake_run_tui(sdk, **kwargs):
+        assert sdk.config.api_key == "startup-prod-api"  # pragma: allowlist secret
+        assert sdk.config.security_key == "startup-prod-sec"  # pragma: allowlist secret
+        session = kwargs.get("vault_session")
+        assert isinstance(session, VaultUnlockSession)
+        observed_session_unlocked.append(session.is_unlocked)
+        captured_session.append(session)
+
+    parser = get_parser()
+    args = parser.parse_args(["tui", "--profile", "prod"])
+    with (
+        patch("imednet_tui.cli.is_interactive_terminal", return_value=True),
+        patch("imednet_tui.cli.supports_interactive_stdin", return_value=True),
+        patch("imednet_tui.cli.getpass.getpass", return_value=passphrase) as mock_getpass,
+        patch("imednet_tui.app.run_tui", side_effect=_fake_run_tui),
+    ):
+        args.func(args)
+
+    mock_getpass.assert_called_once()
+    assert observed_session_unlocked == [True]
+    # Vault session must be cleared after run_tui exits
+    assert len(captured_session) == 1
+    assert captured_session[0].is_unlocked is False
+    assert dict(os.environ) == env_snapshot
+    assert VAULT_PASSPHRASE_ENV not in os.environ
+    _, err = capsys.readouterr()
+    assert err == ""
+
+
+def test_tui_startup_locked_vault_wrong_passphrase_and_non_interactive_fail_closed(
+    tmp_path, monkeypatch, capsys
+):
+    """Wrong passphrase exits cleanly without secret leaks; non-TTY fails closed without prompting."""
+    from imednet.auth.credentials import Credentials
+    from imednet.auth.stores import (
+        CREDENTIAL_BACKEND_ENV,
+        VAULT_KEY_ENV,
+        VAULT_PASSPHRASE_ENV,
+        VAULT_PATH_ENV,
+        EncryptedFileCredentialStore,
+    )
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+    from imednet.spi.cli import PROFILES_FILE_ENV
+    from imednet_tui.cli import setup_parser
+
+    class DummyEntryPoint:
+        name = "tui"
+
+        def load(self):
+            return setup_parser
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda **kwargs: (
+            [DummyEntryPoint()] if kwargs.get("group") == "imednet.cli_plugins" else []
+        ),
+    )
+
+    vault_path = tmp_path / "credentials.enc"
+    cfg_path = tmp_path / "config.toml"
+    EncryptedFileCredentialStore(
+        path=vault_path,
+        passphrase="real-vault-passphrase",  # noqa: S106 # pragma: allowlist secret
+        profile="prod",
+    ).set_credentials(
+        Credentials(
+            api_key="prod-api",  # pragma: allowlist secret
+            security_key="prod-sec",  # pragma: allowlist secret
+        )
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            base_url="https://api.imednet.com",
+            environment="PROD",
+            auth_mode="api_key",
+        ),
+        path=cfg_path,
+    )
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    monkeypatch.setenv(CREDENTIAL_BACKEND_ENV, "vault")
+    monkeypatch.setenv(VAULT_PATH_ENV, str(vault_path))
+    for var in (
+        VAULT_PASSPHRASE_ENV,
+        VAULT_KEY_ENV,
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    parser = get_parser()
+
+    # 1. Wrong passphrase fails with sanitized stderr (never echoing the entered secret)
+    bad_secret = "totally-wrong-secret-input"  # noqa: S105 # pragma: allowlist secret
+    args_wrong = parser.parse_args(["tui", "--profile", "prod"])
+    with (
+        patch("imednet_tui.cli.is_interactive_terminal", return_value=True),
+        patch("imednet_tui.cli.supports_interactive_stdin", return_value=True),
+        patch("imednet_tui.cli.getpass.getpass", return_value=bad_secret) as mock_getpass,
+        patch("imednet_tui.app.run_tui") as mock_run_tui,
+        pytest.raises(SystemExit) as exc_info,
+    ):
+        args_wrong.func(args_wrong)
+    assert exc_info.value.code == 1
+    mock_getpass.assert_called_once()
+    mock_run_tui.assert_not_called()
+    _, err = capsys.readouterr()
+    assert "invalid passphrase or key" in err.lower()
+    assert bad_secret not in err
+
+    # 2. --force with non-interactive stdin fails closed without calling getpass
+    args_forced_non_tty = parser.parse_args(["tui", "--profile", "prod", "--force"])
+    with (
+        patch("imednet_tui.cli.is_interactive_terminal", return_value=False),
+        patch("imednet_tui.cli.supports_interactive_stdin", return_value=False),
+        patch("imednet_tui.cli.getpass.getpass") as mock_getpass_non_tty,
+        patch("imednet_tui.app.run_tui") as mock_run_tui_non_tty,
+        pytest.raises(SystemExit) as exc_info_2,
+    ):
+        args_forced_non_tty.func(args_forced_non_tty)
+    assert exc_info_2.value.code == 1
+    mock_getpass_non_tty.assert_not_called()
+    mock_run_tui_non_tty.assert_not_called()
+    _, err2 = capsys.readouterr()
+    assert "interactive tty" in err2.lower()

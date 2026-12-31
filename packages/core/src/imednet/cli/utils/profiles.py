@@ -42,6 +42,7 @@ from imednet.utils.url import validate_path_segment
 from imednet.utils.validators import parse_bool
 
 if TYPE_CHECKING:
+    from imednet.auth.stores import VaultUnlockSession
     from imednet.sdk import ImednetSDK
 
 __all__ = [
@@ -610,6 +611,7 @@ def resolve_profile_config(
     *,
     credential_source: CredentialSource | None = None,
     simulation_override: bool | None = None,
+    unlock_session: VaultUnlockSession | None = None,
 ) -> Config:
     """Resolve a fresh :class:`Config` for *profile* without persisting secrets.
 
@@ -646,7 +648,16 @@ def resolve_profile_config(
             explicit_simulation_mode=simulation_override,
             credential_source=credential_source,
             read_credential_source=_read_credential_source,
-            persistent_store_loader=lambda: _resolve_persistent_store(profile=store_profile),
+            persistent_store_loader=(
+                (
+                    lambda: _resolve_persistent_store(
+                        profile=store_profile,
+                        unlock_session=unlock_session,
+                    )
+                )
+                if unlock_session is not None
+                else (lambda: _resolve_persistent_store(profile=store_profile))
+            ),
             fallback_dotenv=fallback_dotenv,
             allow_cwd_dotenv=(store_profile is None),
             env_precedence="env_file_first",
@@ -721,6 +732,7 @@ def build_profile_sdk(
     *,
     credential_source: CredentialSource | None = None,
     simulation_override: bool | None = None,
+    unlock_session: VaultUnlockSession | None = None,
 ) -> ImednetSDK:
     """Construct a fresh :class:`ImednetSDK` bound to *profile* and fresh credentials."""
     from imednet.cli._redaction import _extract_config_secrets, cli_secret_context
@@ -730,6 +742,7 @@ def build_profile_sdk(
         profile,
         credential_source=credential_source,
         simulation_override=simulation_override,
+        unlock_session=unlock_session,
     )
     with cli_secret_context(*_extract_config_secrets(config)):
         return ImednetSDK(config=config)

@@ -1405,3 +1405,165 @@ def test_inspect_credential_store_keyring_configured_empty_and_error(
     assert errored.state == "error"
     assert errored.source == "none"
     assert errored.auth_mode is None
+
+
+def test_vault_unlock_session_derives_once_caches_reuses_and_clears(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VaultUnlockSession derives once, reuses cached Fernet key across profiles, and clears cleanly."""
+    from cryptography.fernet import InvalidToken
+
+    from imednet.auth import stores as stores_mod
+    from imednet.auth.stores import (
+        _PBKDF2_ITERATIONS,
+        VAULT_KEY_ENV,
+        VAULT_PASSPHRASE_ENV,
+        EncryptedFileCredentialStore,
+        VaultLockedError,
+        VaultUnlockSession,
+        inspect_credential_store,
+        read_vault_kdf,
+    )
+
+    assert _PBKDF2_ITERATIONS >= 600_000
+
+    vault_path = tmp_path / "credentials.enc"
+    passphrase = "correct-horse-battery-staple"  # noqa: S105 # pragma: allowlist secret
+    monkeypatch.delenv(VAULT_PASSPHRASE_ENV, raising=False)
+    monkeypatch.delenv(VAULT_KEY_ENV, raising=False)
+
+    EncryptedFileCredentialStore(
+        path=vault_path,
+        passphrase=passphrase,
+        profile="uat",
+    ).set_credentials(
+        Credentials(
+            api_key="uat-vault-api",  # pragma: allowlist secret
+            security_key="uat-vault-sec",  # pragma: allowlist secret
+        )
+    )
+    EncryptedFileCredentialStore(
+        path=vault_path,
+        passphrase=passphrase,
+        profile="prod",
+    ).set_credentials(
+        Credentials(
+            oidc_token="prod-vault-oidc",  # noqa: S105 # pragma: allowlist secret
+        )
+    )
+
+    assert read_vault_kdf(vault_path) == "pbkdf2-sha256"
+
+    session = VaultUnlockSession()
+    assert not session.is_unlocked
+    assert (
+        inspect_credential_store(
+            backend="vault",
+            vault_path=vault_path,
+            profile="uat",
+            unlock_session=session,
+        ).state
+        == "locked"
+    )
+
+    # Reading a locked vault raises VaultLockedError (a ConfigurationError subclass)
+    with pytest.raises(VaultLockedError) as exc_info:
+        EncryptedFileCredentialStore(
+            path=vault_path,
+            profile="uat",
+            unlock_session=session,
+        ).get_credentials()
+    assert exc_info.value.vault_path == vault_path
+    assert exc_info.value.kdf == "pbkdf2-sha256"
+
+    # Wrong passphrase raises InvalidToken and is never cached
+    with pytest.raises(InvalidToken):
+        session.unlock_vault(vault_path, passphrase="wrong-passphrase")  # noqa: S106
+    assert not session.is_unlocked
+
+    env_before = dict(os.environ)
+    session.unlock_vault(vault_path, passphrase=passphrase)
+    assert session.is_unlocked
+    assert dict(os.environ) == env_before
+    assert VAULT_PASSPHRASE_ENV not in os.environ
+    assert passphrase not in repr(session)
+    assert str(vault_path) not in repr(session)
+
+    # Spy on PBKDF2 derivation: subsequent reads across both profiles must NOT re-run PBKDF2
+    orig_derive = stores_mod._derive_fernet_key_from_passphrase
+    derive_calls = 0
+
+    def _counting_derive(*args: Any, **kwargs: Any) -> bytes:
+        nonlocal derive_calls
+        derive_calls += 1
+        return orig_derive(*args, **kwargs)
+
+    monkeypatch.setattr(stores_mod, "_derive_fernet_key_from_passphrase", _counting_derive)
+
+    uat_creds = EncryptedFileCredentialStore(
+        path=vault_path,
+        profile="uat",
+        unlock_session=session,
+    ).get_credentials()
+    prod_creds = EncryptedFileCredentialStore(
+        path=vault_path,
+        profile="prod",
+        unlock_session=session,
+    ).get_credentials()
+    assert uat_creds == Credentials(
+        api_key="uat-vault-api",  # pragma: allowlist secret
+        security_key="uat-vault-sec",  # pragma: allowlist secret
+    )
+    assert prod_creds == Credentials(
+        oidc_token="prod-vault-oidc",  # noqa: S105 # pragma: allowlist secret
+    )
+    assert derive_calls == 0
+
+    status = inspect_credential_store(
+        backend="vault",
+        vault_path=vault_path,
+        profile="uat",
+        unlock_session=session,
+    )
+    assert status.state == "configured"
+    assert derive_calls == 0
+
+    # Explicit override without touching os.environ
+    override_session = VaultUnlockSession()
+    override_session.set_passphrase(vault_path, passphrase)
+    assert override_session.has_material(vault_path)
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path,
+            profile="uat",
+            unlock_session=override_session,
+        ).get_credentials()
+        == uat_creds
+    )
+    assert derive_calls == 1
+    # Derived key is now cached and passphrase override was dropped
+    assert override_session.get_passphrase_override(vault_path) is None
+    assert (
+        EncryptedFileCredentialStore(
+            path=vault_path,
+            profile="prod",
+            unlock_session=override_session,
+        ).get_credentials()
+        == prod_creds
+    )
+    assert derive_calls == 1
+
+    # Clearing removes all key material and returns vault to locked state
+    session.clear()
+    assert not session.is_unlocked
+    assert not session.has_material(vault_path)
+    assert (
+        inspect_credential_store(
+            backend="vault",
+            vault_path=vault_path,
+            profile="uat",
+            unlock_session=session,
+        ).state
+        == "locked"
+    )

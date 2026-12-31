@@ -286,12 +286,16 @@ class Config:
 
 def _read_credential_source(credential_source: CredentialSource | None) -> Credentials:
     """Read and validate a snapshot from an optional CredentialSource."""
+    from imednet.auth.stores import VaultLockedError
+
     credentials = Credentials()
     if credential_source is not None:
         try:
             snapshot = credential_source.get_credentials()
             if snapshot is not None:
                 credentials = snapshot
+        except VaultLockedError:
+            raise
         except Exception as exc:
             raise ConfigurationError(
                 "Credential source lookup failed",
@@ -432,11 +436,15 @@ def merge_config_overrides(
     return config if updated == config else updated
 
 
-def _resolve_persistent_store(profile: str | None = None) -> CredentialSource | None:
+def _resolve_persistent_store(
+    profile: str | None = None,
+    *,
+    unlock_session: Any | None = None,
+) -> CredentialSource | None:
     """Resolve the persistent credential store scoped to *profile* if configured or available."""
     from imednet.auth.stores import resolve_credential_store
 
-    return resolve_credential_store(profile=profile)
+    return resolve_credential_store(profile=profile, unlock_session=unlock_session)
 
 
 def _resolve_profile_oidc_verification(profile: ProfileConfig) -> OIDCVerificationConfig | None:

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal
 from textual.binding import Binding, BindingType
 from textual.containers import Container, Horizontal
 from textual.screen import ModalScreen
-from textual.widgets import Button, Label, ListItem, ListView, Static
+from textual.widgets import Button, Input, Label, ListItem, ListView, Static
 
 from imednet.spi.cli import EnvironmentTier, ProfileSpec
 
@@ -20,9 +20,12 @@ if TYPE_CHECKING:
 __all__ = [
     "ProfileSwitchAction",
     "ProfileSwitcherModal",
+    "VaultUnlockModal",
 ]
 
-SwitchActionKind = Literal["switch_profile", "toggle_simulation", "reload_credentials"]
+SwitchActionKind = Literal[
+    "switch_profile", "toggle_simulation", "reload_credentials", "lock_vault"
+]
 
 
 @dataclass(frozen=True)
@@ -175,6 +178,7 @@ class ProfileSwitcherModal(ModalScreen[ProfileSwitchAction | None]):
         active_profile_name: str,
         active_tier: EnvironmentTier,
         simulation_active: bool = False,
+        vault_unlocked: bool = False,
         **kwargs: Any,
     ) -> None:
         """Initialize the profile switcher modal."""
@@ -183,6 +187,7 @@ class ProfileSwitcherModal(ModalScreen[ProfileSwitchAction | None]):
         self._active_profile_name = active_profile_name
         self._active_tier: EnvironmentTier = active_tier
         self._simulation_active = simulation_active
+        self._vault_unlocked = vault_unlocked
         self._item_profiles: dict[str, ProfileSpec] = {}
         self._pending_prod_profile: ProfileSpec | None = None
 
@@ -230,6 +235,8 @@ class ProfileSwitcherModal(ModalScreen[ProfileSwitchAction | None]):
             with Horizontal(id="profile-modal-actions"):
                 yield Button("Reload Credentials", id="btn-reload-creds", variant="primary")
                 yield Button(sim_label, id="btn-toggle-sim", variant="default")
+                if self._vault_unlocked:
+                    yield Button("Lock Vault", id="btn-lock-vault", variant="warning")
                 yield Button("Cancel", id="btn-cancel-modal", variant="default")
 
             with Container(id="prod-confirm-box"):
@@ -309,6 +316,8 @@ class ProfileSwitcherModal(ModalScreen[ProfileSwitchAction | None]):
             self.dismiss(ProfileSwitchAction(kind="reload_credentials"))
         elif btn_id == "btn-toggle-sim":
             self.dismiss(ProfileSwitchAction(kind="toggle_simulation"))
+        elif btn_id == "btn-lock-vault":
+            self.dismiss(ProfileSwitchAction(kind="lock_vault"))
         elif btn_id == "btn-cancel-modal":
             self.dismiss(None)
         elif btn_id == "btn-confirm-prod":
@@ -334,4 +343,198 @@ class ProfileSwitcherModal(ModalScreen[ProfileSwitchAction | None]):
         if self._pending_prod_profile is not None:
             self._hide_prod_confirmation()
             return
+        self.dismiss(None)
+
+
+class VaultUnlockModal(ModalScreen[str | None]):
+    """Modal screen prompting for a masked passphrase or Fernet key to unlock a vault."""
+
+    DEFAULT_CSS = """
+    VaultUnlockModal {
+        align: center middle;
+        background: $background 65%;
+    }
+
+    VaultUnlockModal #vault-unlock-dialog {
+        width: 72;
+        max-width: 92%;
+        height: auto;
+        background: $surface;
+        color: $text;
+        border: heavy $accent;
+        padding: 1 2;
+    }
+
+    VaultUnlockModal #vault-unlock-title {
+        width: 1fr;
+        text-style: bold;
+        color: $accent;
+        padding-bottom: 0;
+    }
+
+    VaultUnlockModal #vault-unlock-subtitle {
+        width: 1fr;
+        color: $text-muted;
+        padding-bottom: 1;
+    }
+
+    VaultUnlockModal #vault-unlock-error {
+        display: none;
+        width: 1fr;
+        color: $error;
+        text-style: bold;
+        padding-bottom: 1;
+    }
+
+    VaultUnlockModal #vault-unlock-error.visible {
+        display: block;
+    }
+
+    VaultUnlockModal #vault-secret-input {
+        width: 1fr;
+        margin-bottom: 1;
+    }
+
+    VaultUnlockModal #vault-unlock-buttons {
+        width: 1fr;
+        height: auto;
+    }
+
+    VaultUnlockModal #vault-unlock-buttons Button {
+        margin-right: 1;
+    }
+
+    VaultUnlockModal #vault-unlock-footer {
+        width: 1fr;
+        padding-top: 1;
+        color: $text-muted;
+        text-style: italic;
+    }
+
+    VaultUnlockModal.high-contrast,
+    .high-contrast VaultUnlockModal {
+        background: #000000 85%;
+    }
+
+    VaultUnlockModal.high-contrast #vault-unlock-dialog,
+    .high-contrast VaultUnlockModal #vault-unlock-dialog {
+        background: #000000;
+        color: #FFFFFF;
+        border: heavy #FFFFFF;
+    }
+
+    VaultUnlockModal.high-contrast #vault-unlock-title,
+    .high-contrast VaultUnlockModal #vault-unlock-title {
+        background: #000000;
+        color: #FFFFFF;
+        text-style: bold underline;
+    }
+
+    VaultUnlockModal.high-contrast #vault-secret-input,
+    .high-contrast VaultUnlockModal #vault-secret-input {
+        background: #000000;
+        color: #FFFFFF;
+        border: solid #FFFFFF;
+    }
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "cancel", "Cancel", show=True),
+    ]
+
+    def __init__(
+        self,
+        *,
+        profile_name: str,
+        kdf: str = "pbkdf2-sha256",
+        error_message: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        """Initialize the masked vault unlock modal."""
+        super().__init__(**kwargs)
+        self._profile_name = profile_name
+        self._kdf = kdf
+        self._error_message = error_message
+
+    @property
+    def profile_name(self) -> str:
+        """Return the target profile name requesting vault unlock."""
+        return self._profile_name
+
+    @property
+    def kdf(self) -> str:
+        """Return the vault KDF mode (``pbkdf2-sha256`` or ``fernet``)."""
+        return self._kdf
+
+    def compose(self) -> ComposeResult:
+        """Compose the masked passphrase/key input, error banner, and action buttons."""
+        prompt_label = "Fernet vault key" if self._kdf == "fernet" else "vault passphrase"
+        with Container(id="vault-unlock-dialog"):
+            yield Static("Unlock Encrypted Credential Vault", id="vault-unlock-title")
+            yield Static(
+                f"Enter {prompt_label} for profile '{self._profile_name}'. "
+                "The derived key is cached in memory for this TUI session only.",
+                id="vault-unlock-subtitle",
+                markup=False,
+            )
+            error_widget = Static(
+                self._error_message or "",
+                id="vault-unlock-error",
+                markup=False,
+            )
+            if self._error_message:
+                error_widget.add_class("visible")
+            yield error_widget
+            yield Input(
+                placeholder=f"Enter {prompt_label}...",
+                password=True,
+                id="vault-secret-input",
+            )
+            with Horizontal(id="vault-unlock-buttons"):
+                yield Button("Unlock", id="btn-vault-unlock", variant="primary")
+                yield Button("Cancel", id="btn-vault-cancel", variant="default")
+            yield Static(
+                "Enter to unlock • Esc to cancel",
+                id="vault-unlock-footer",
+                markup=False,
+            )
+
+    def on_mount(self) -> None:
+        """Sync high-contrast styling and focus the masked input."""
+        if getattr(self.app, "high_contrast_enabled", False) or "high-contrast" in self.app.classes:
+            self.add_class("high-contrast")
+        with contextlib.suppress(Exception):
+            self.query_one("#vault-secret-input", Input).focus()
+
+    def _submit_secret(self) -> None:
+        """Validate non-empty secret, clear the input widget, and dismiss with the secret."""
+        secret_input = self.query_one("#vault-secret-input", Input)
+        raw_value = secret_input.value
+        cleaned = raw_value.strip() if self._kdf == "fernet" else raw_value
+        if not cleaned:
+            err = self.query_one("#vault-unlock-error", Static)
+            label = "Fernet vault key" if self._kdf == "fernet" else "Vault passphrase"
+            err.update(f"{label} cannot be empty.")
+            err.add_class("visible")
+            secret_input.focus()
+            return
+        secret_input.value = ""
+        self.dismiss(cleaned)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Submit the entered secret when pressing Enter inside the masked input."""
+        if event.input.id == "vault-secret-input":
+            self._submit_secret()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Handle Unlock and Cancel buttons."""
+        if event.button.id == "btn-vault-unlock":
+            self._submit_secret()
+        elif event.button.id == "btn-vault-cancel":
+            self.action_cancel()
+
+    def action_cancel(self) -> None:
+        """Clear any typed input and cancel vault unlock."""
+        with contextlib.suppress(Exception):
+            self.query_one("#vault-secret-input", Input).value = ""
         self.dismiss(None)

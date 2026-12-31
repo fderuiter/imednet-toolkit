@@ -56,12 +56,276 @@ __all__ = [
     "CredentialStoreStatus",
     "EncryptedFileCredentialStore",
     "KeyringCredentialStore",
+    "VaultLockedError",
+    "VaultUnlockSession",
     "default_vault_path",
     "inspect_credential_store",
+    "read_vault_kdf",
     "resolve_credential_store",
 ]
 
 CredentialStoreState = Literal["configured", "locked", "empty", "unconfigured", "error"]
+
+
+class VaultLockedError(ConfigurationError):
+    """Raised when an encrypted credential vault requires interactive or env unlock material."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        vault_path: Path,
+        kdf: str,
+    ) -> None:
+        """Initialize with non-secret vault path and KDF metadata."""
+        super().__init__(message)
+        self.vault_path = vault_path
+        self.kdf = kdf
+
+
+def _normalize_vault_path(path: Path | str | None) -> Path:
+    """Return a canonical absolute key path for an encrypted vault file."""
+    resolved = Path(path).expanduser() if path is not None else default_vault_path()
+    try:
+        return resolved.resolve()
+    except OSError:
+        return resolved.absolute()
+
+
+def _normalize_key_bytes(key: str | bytes | None) -> bytes | None:
+    """Normalize an optional Fernet key string or bytes value."""
+    if key is None:
+        return None
+    if isinstance(key, bytes):
+        stripped = key.strip()
+        return stripped or None
+    stripped_str = key.strip()
+    return stripped_str.encode("utf-8") if stripped_str else None
+
+
+def read_vault_kdf(path: Path | str | None = None) -> str | None:
+    """Read the non-secret KDF identifier from an existing encrypted vault file."""
+    vault_path = Path(path).expanduser() if path is not None else default_vault_path()
+    if not vault_path.is_file():
+        return None
+    try:
+        envelope = json.loads(vault_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(envelope, dict):
+        return None
+    kdf_name = envelope.get("kdf")
+    return kdf_name if isinstance(kdf_name, str) and kdf_name else None
+
+
+@dataclass(frozen=True)
+class _CachedVaultKey:
+    """In-memory derived Fernet key bound to its vault KDF envelope parameters."""
+
+    key: bytes
+    kdf: str
+    salt_b64: str | None = None
+    iterations: int | None = None
+
+
+class VaultUnlockSession:
+    """Thread-safe in-memory cache of derived Fernet keys and explicit overrides per vault path.
+
+    Never mutates ``os.environ`` and never persists key material to disk.
+    """
+
+    def __init__(self) -> None:
+        """Initialize an empty in-memory vault unlock session."""
+        self._lock = threading.RLock()
+        self._keys: dict[Path, _CachedVaultKey] = {}
+        self._key_overrides: dict[Path, bytes] = {}
+        self._passphrase_overrides: dict[Path, str] = {}
+
+    @property
+    def is_unlocked(self) -> bool:
+        """Return True when any derived key or explicit unlock override is held in memory."""
+        with self._lock:
+            return bool(self._keys or self._key_overrides or self._passphrase_overrides)
+
+    def has_material(self, path: Path | str | None = None) -> bool:
+        """Return True when cached key material or an override exists for *path*."""
+        norm = _normalize_vault_path(path)
+        with self._lock:
+            return (
+                norm in self._keys
+                or norm in self._key_overrides
+                or norm in self._passphrase_overrides
+            )
+
+    def set_key(self, path: Path | str | None, key: str | bytes) -> None:
+        """Store an explicit Fernet key override for *path* without modifying ``os.environ``."""
+        key_bytes = _normalize_key_bytes(key)
+        if key_bytes is None:
+            raise ValueError("Vault key must not be empty.")
+        norm = _normalize_vault_path(path)
+        with self._lock:
+            self._keys.pop(norm, None)
+            self._passphrase_overrides.pop(norm, None)
+            self._key_overrides[norm] = key_bytes
+
+    def set_passphrase(self, path: Path | str | None, passphrase: str) -> None:
+        """Store an explicit passphrase override for *path* without modifying ``os.environ``."""
+        if not passphrase:
+            raise ValueError("Vault passphrase must not be empty.")
+        norm = _normalize_vault_path(path)
+        with self._lock:
+            self._keys.pop(norm, None)
+            self._key_overrides.pop(norm, None)
+            self._passphrase_overrides[norm] = passphrase
+
+    def get_key_override(self, path: Path | str | None) -> bytes | None:
+        """Return an explicit Fernet key override for *path*, if configured."""
+        norm = _normalize_vault_path(path)
+        with self._lock:
+            return self._key_overrides.get(norm)
+
+    def get_passphrase_override(self, path: Path | str | None) -> str | None:
+        """Return an explicit passphrase override for *path*, if configured."""
+        norm = _normalize_vault_path(path)
+        with self._lock:
+            return self._passphrase_overrides.get(norm)
+
+    def get_cached_key(
+        self,
+        path: Path | str | None,
+        *,
+        kdf: str,
+        salt_b64: str | None = None,
+        iterations: int | None = None,
+    ) -> bytes | None:
+        """Return a cached derived Fernet key matching *path* and its KDF envelope parameters."""
+        norm = _normalize_vault_path(path)
+        with self._lock:
+            entry = self._keys.get(norm)
+            if (
+                entry is not None
+                and entry.kdf == kdf
+                and entry.salt_b64 == salt_b64
+                and entry.iterations == iterations
+            ):
+                return entry.key
+            return None
+
+    def cache_derived_key(
+        self,
+        path: Path | str | None,
+        key: bytes,
+        *,
+        kdf: str,
+        salt_b64: str | None = None,
+        iterations: int | None = None,
+    ) -> None:
+        """Cache a verified derived Fernet key for *path* and drop any raw passphrase override."""
+        norm = _normalize_vault_path(path)
+        with self._lock:
+            self._keys[norm] = _CachedVaultKey(
+                key=key,
+                kdf=kdf,
+                salt_b64=salt_b64,
+                iterations=iterations,
+            )
+            self._passphrase_overrides.pop(norm, None)
+
+    def unlock_vault(
+        self,
+        path: Path | str | None = None,
+        *,
+        passphrase: str | None = None,
+        key: str | bytes | None = None,
+    ) -> bytes:
+        """Derive and verify the Fernet key for *path*, caching it in memory on success.
+
+        Raises:
+            ConfigurationError: If ``cryptography`` is unavailable or required secret is missing.
+            ValueError: If the vault file is missing or malformed.
+            cryptography.fernet.InvalidToken: If the passphrase or key cannot decrypt the vault.
+        """
+        vault_path = Path(path).expanduser() if path is not None else default_vault_path()
+        raw_envelope = vault_path.read_text(encoding="utf-8")
+        envelope = json.loads(raw_envelope)
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("ciphertext"), str):
+            raise ValueError("Invalid encrypted credential vault format")
+        try:
+            from cryptography.fernet import Fernet
+        except ImportError:
+            raise ConfigurationError(
+                "Encrypted vault backend requires the optional crypto extra. "
+                "Install it with: pip install 'imednet[crypto]'"
+            ) from None
+
+        kdf_name = envelope.get("kdf")
+        salt_b64: str | None = None
+        iterations: int | None = None
+        if kdf_name == "fernet":
+            key_bytes = _normalize_key_bytes(key)
+            if key_bytes is None:
+                raise VaultLockedError(
+                    f"Encrypted credential vault requires {VAULT_KEY_ENV} to unlock.",
+                    vault_path=vault_path,
+                    kdf="fernet",
+                )
+        elif kdf_name == "pbkdf2-sha256":
+            if not passphrase:
+                raise VaultLockedError(
+                    f"Encrypted credential vault requires {VAULT_PASSPHRASE_ENV} to unlock.",
+                    vault_path=vault_path,
+                    kdf="pbkdf2-sha256",
+                )
+            raw_salt = envelope.get("salt")
+            raw_iterations = envelope.get("iterations", _PBKDF2_ITERATIONS)
+            if (
+                not isinstance(raw_salt, str)
+                or not isinstance(raw_iterations, int)
+                or raw_iterations < _MIN_PBKDF2_ITERATIONS
+            ):
+                raise ValueError("Invalid vault key derivation metadata")
+            salt_b64 = raw_salt
+            iterations = raw_iterations
+            salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
+            key_bytes = _derive_fernet_key_from_passphrase(
+                passphrase,
+                salt=salt,
+                iterations=iterations,
+            )
+        else:
+            raise ValueError(f"Unsupported vault KDF: {kdf_name!r}")
+
+        # Verify decryption before caching so invalid passphrases/keys are never retained.
+        Fernet(key_bytes).decrypt(envelope["ciphertext"].encode("ascii"))
+        self.cache_derived_key(
+            vault_path,
+            key_bytes,
+            kdf=str(kdf_name),
+            salt_b64=salt_b64,
+            iterations=iterations,
+        )
+        return key_bytes
+
+    def evict(self, path: Path | str | None = None) -> None:
+        """Evict cached key material and overrides for *path*."""
+        norm = _normalize_vault_path(path)
+        with self._lock:
+            self._keys.pop(norm, None)
+            self._key_overrides.pop(norm, None)
+            self._passphrase_overrides.pop(norm, None)
+
+    def clear(self) -> None:
+        """Clear all cached derived keys and overrides from memory."""
+        with self._lock:
+            self._keys.clear()
+            self._key_overrides.clear()
+            self._passphrase_overrides.clear()
+
+    def __repr__(self) -> str:
+        """Return a redacted summary without exposing keys, passphrases, or paths."""
+        with self._lock:
+            count = len(self._keys)
+        return f"VaultUnlockSession(unlocked_vaults={count})"
 
 
 @dataclass(frozen=True)
@@ -395,6 +659,7 @@ class EncryptedFileCredentialStore:
         key: str | bytes | None = None,
         passphrase: str | None = None,
         profile: str | None = None,
+        unlock_session: VaultUnlockSession | None = None,
     ) -> None:
         """Initialize an encrypted file credential store.
 
@@ -403,11 +668,13 @@ class EncryptedFileCredentialStore:
             key: Optional Fernet key (or ``IMEDNET_VAULT_KEY`` env var).
             passphrase: Optional passphrase for PBKDF2 key derivation (or ``IMEDNET_VAULT_PASSPHRASE``).
             profile: Optional named profile scoping reads, writes, and clears inside the vault.
+            unlock_session: Optional in-memory :class:`VaultUnlockSession` caching derived keys.
         """
         self._path = Path(path).expanduser() if path is not None else default_vault_path()
         self._key = key
         self._passphrase = passphrase
         self._profile = _normalize_store_profile(profile)
+        self._unlock_session = unlock_session
 
     @property
     def path(self) -> Path:
@@ -425,24 +692,33 @@ class EncryptedFileCredentialStore:
         return _has_module_spec("cryptography.fernet")
 
     def _effective_key(self) -> bytes | None:
-        raw = self._key if self._key is not None else os.getenv(VAULT_KEY_ENV)
-        if raw is None:
-            return None
-        if isinstance(raw, bytes):
-            stripped = raw.strip()
-            return stripped or None
-        stripped_str = raw.strip()
-        return stripped_str.encode("utf-8") if stripped_str else None
+        if self._key is not None:
+            return _normalize_key_bytes(self._key)
+        if self._unlock_session is not None:
+            session_key = self._unlock_session.get_key_override(self._path)
+            if session_key is not None:
+                return session_key
+        return _normalize_key_bytes(os.getenv(VAULT_KEY_ENV))
 
     def _effective_passphrase(self) -> str | None:
-        raw = self._passphrase if self._passphrase is not None else os.getenv(VAULT_PASSPHRASE_ENV)
+        if self._passphrase is not None:
+            return self._passphrase if self._passphrase else None
+        if self._unlock_session is not None:
+            session_passphrase = self._unlock_session.get_passphrase_override(self._path)
+            if session_passphrase:
+                return session_passphrase
+        raw = os.getenv(VAULT_PASSPHRASE_ENV)
         if raw is None:
             return None
         return raw if raw else None
 
     def has_unlock_material(self) -> bool:
-        """Return True when a Fernet key or passphrase is configured."""
-        return self._effective_key() is not None or self._effective_passphrase() is not None
+        """Return True when a Fernet key, passphrase, or cached session key is available."""
+        return (
+            self._effective_key() is not None
+            or self._effective_passphrase() is not None
+            or (self._unlock_session is not None and self._unlock_session.has_material(self._path))
+        )
 
     def _lock_path(self) -> Path:
         """Return the persistent sibling lock file path for this vault."""
@@ -529,21 +805,22 @@ class EncryptedFileCredentialStore:
             f"(set {VAULT_KEY_ENV} or {VAULT_PASSPHRASE_ENV})."
         )
 
-    def _resolve_read_key(self, envelope: dict[str, Any]) -> bytes:
+    def _resolve_read_key(self, envelope: dict[str, Any]) -> tuple[bytes, bool]:
         kdf_name = envelope.get("kdf")
         if kdf_name == "fernet":
+            if self._unlock_session is not None:
+                cached = self._unlock_session.get_cached_key(self._path, kdf="fernet")
+                if cached is not None:
+                    return cached, True
             key_bytes = self._effective_key()
             if key_bytes is None:
-                raise ConfigurationError(
-                    f"Encrypted credential vault requires {VAULT_KEY_ENV} to unlock."
+                raise VaultLockedError(
+                    f"Encrypted credential vault requires {VAULT_KEY_ENV} to unlock.",
+                    vault_path=self._path,
+                    kdf="fernet",
                 )
-            return key_bytes
+            return key_bytes, False
         if kdf_name == "pbkdf2-sha256":
-            passphrase = self._effective_passphrase()
-            if passphrase is None:
-                raise ConfigurationError(
-                    f"Encrypted credential vault requires {VAULT_PASSPHRASE_ENV} to unlock."
-                )
             salt_b64 = envelope.get("salt")
             iterations = envelope.get("iterations", _PBKDF2_ITERATIONS)
             if (
@@ -552,11 +829,30 @@ class EncryptedFileCredentialStore:
                 or iterations < _MIN_PBKDF2_ITERATIONS
             ):
                 raise ValueError("Invalid vault key derivation metadata")
+            if self._unlock_session is not None:
+                cached = self._unlock_session.get_cached_key(
+                    self._path,
+                    kdf="pbkdf2-sha256",
+                    salt_b64=salt_b64,
+                    iterations=iterations,
+                )
+                if cached is not None:
+                    return cached, True
+            passphrase = self._effective_passphrase()
+            if passphrase is None:
+                raise VaultLockedError(
+                    f"Encrypted credential vault requires {VAULT_PASSPHRASE_ENV} to unlock.",
+                    vault_path=self._path,
+                    kdf="pbkdf2-sha256",
+                )
             salt = base64.urlsafe_b64decode(salt_b64.encode("ascii"))
-            return _derive_fernet_key_from_passphrase(
-                passphrase,
-                salt=salt,
-                iterations=iterations,
+            return (
+                _derive_fernet_key_from_passphrase(
+                    passphrase,
+                    salt=salt,
+                    iterations=iterations,
+                ),
+                False,
             )
         raise ValueError(f"Unsupported vault KDF: {kdf_name!r}")
 
@@ -566,17 +862,36 @@ class EncryptedFileCredentialStore:
         if not isinstance(envelope, dict) or not isinstance(envelope.get("ciphertext"), str):
             raise ValueError("Invalid encrypted credential vault format")
         try:
-            from cryptography.fernet import Fernet
+            from cryptography.fernet import Fernet, InvalidToken
         except ImportError:
             raise ConfigurationError(
                 "Encrypted vault backend requires the optional crypto extra. "
                 "Install it with: pip install 'imednet[crypto]'"
             ) from None
-        key_bytes = self._resolve_read_key(envelope)
+        key_bytes, from_cache = self._resolve_read_key(envelope)
         kdf_name = str(envelope["kdf"])
-        plaintext = (
-            Fernet(key_bytes).decrypt(envelope["ciphertext"].encode("ascii")).decode("utf-8")
-        )
+        try:
+            plaintext = (
+                Fernet(key_bytes).decrypt(envelope["ciphertext"].encode("ascii")).decode("utf-8")
+            )
+        except InvalidToken:
+            if from_cache and self._unlock_session is not None:
+                self._unlock_session.evict(self._path)
+            raise
+        if self._unlock_session is not None and not from_cache:
+            salt_b64 = envelope.get("salt") if kdf_name == "pbkdf2-sha256" else None
+            iterations = (
+                envelope.get("iterations", _PBKDF2_ITERATIONS)
+                if kdf_name == "pbkdf2-sha256"
+                else None
+            )
+            self._unlock_session.cache_derived_key(
+                self._path,
+                key_bytes,
+                kdf=kdf_name,
+                salt_b64=salt_b64 if isinstance(salt_b64, str) else None,
+                iterations=iterations if isinstance(iterations, int) else None,
+            )
         default_creds, profiles = _parse_vault_payload(plaintext)
         return default_creds, profiles, kdf_name
 
@@ -710,10 +1025,17 @@ def _resolve_auto_credential_store(
     account: str,
     normalized_profile: str | None,
     for_write: bool,
+    unlock_session: VaultUnlockSession | None = None,
 ) -> CredentialStore | None:
     """Resolve the credential store for ``auto`` mode with explicit vault intent priority."""
+    has_session_vault_intent = unlock_session is not None and unlock_session.has_material(
+        vault_path
+    )
     has_explicit_caller_vault_intent = (
-        vault_path is not None or vault_key is not None or vault_passphrase is not None
+        vault_path is not None
+        or vault_key is not None
+        or vault_passphrase is not None
+        or has_session_vault_intent
     )
     if has_explicit_caller_vault_intent or _has_active_env_vault_intent():
         vault_store = EncryptedFileCredentialStore(
@@ -721,6 +1043,7 @@ def _resolve_auto_credential_store(
             key=vault_key,
             passphrase=vault_passphrase,
             profile=normalized_profile,
+            unlock_session=unlock_session,
         )
         if not vault_store.is_available():
             raise ConfigurationError(
@@ -742,6 +1065,7 @@ def _resolve_auto_credential_store(
         key=vault_key,
         passphrase=vault_passphrase,
         profile=normalized_profile,
+        unlock_session=unlock_session,
     )
     if vault_store.is_available() and (for_write or vault_store.path.exists()):
         return vault_store
@@ -758,6 +1082,7 @@ def resolve_credential_store(
     account: str = DEFAULT_KEYRING_ACCOUNT,
     profile: str | None = None,
     for_write: bool = False,
+    unlock_session: VaultUnlockSession | None = None,
 ) -> CredentialStore | None:
     """Resolve the active persistent :class:`CredentialStore` backend.
 
@@ -783,6 +1108,7 @@ def resolve_credential_store(
         for_write: When True in ``auto`` mode without explicit vault intent, allow
             falling back to the encrypted vault even if the vault file does not
             yet exist.
+        unlock_session: Optional in-memory :class:`VaultUnlockSession` caching derived vault keys.
 
     Returns:
         A configured :class:`CredentialStore`, or ``None`` when disabled or unavailable.
@@ -829,6 +1155,7 @@ def resolve_credential_store(
             key=vault_key,
             passphrase=vault_passphrase,
             profile=normalized_profile,
+            unlock_session=unlock_session,
         )
         if not vault_store.is_available():
             raise ConfigurationError(
@@ -845,6 +1172,7 @@ def resolve_credential_store(
         account=account,
         normalized_profile=normalized_profile,
         for_write=for_write,
+        unlock_session=unlock_session,
     )
 
 
@@ -943,6 +1271,7 @@ def inspect_credential_store(
     profile: str | None = None,
     auth_mode: NormalizedAuthMode | str | None = None,
     raise_on_config_error: bool = False,
+    unlock_session: VaultUnlockSession | None = None,
 ) -> CredentialStoreStatus:
     """Inspect a persistent credential store read-only without prompting or exposing secrets.
 
@@ -963,6 +1292,7 @@ def inspect_credential_store(
             account=account,
             profile=profile,
             for_write=False,
+            unlock_session=unlock_session,
         )
     except ConfigurationError:
         if raise_on_config_error:
