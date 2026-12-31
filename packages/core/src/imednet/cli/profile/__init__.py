@@ -9,6 +9,7 @@ import os
 import re
 import sys
 from contextlib import ExitStack
+from dataclasses import dataclass
 from typing import Literal
 
 from imednet._profile_resolution import (
@@ -44,10 +45,14 @@ from imednet.profiles import (
 from imednet.utils.validators import parse_bool
 
 from ..auth import (
-    _add_credential_store_clear_args,
+    _VAULT_KEY_SPEC,
+    _VAULT_PASSPHRASE_SPEC,
+    _VAULT_UNLOCK_FLAG_SPECS,
+    _add_credential_store_args,
     _clear_credential_store_entry,
     _resolve_cli_secret,
     _SecretInputSpec,
+    _unlock_vault_store_for_write,
     _validate_secret_stdin_args,
 )
 from ..decorators import (
@@ -94,6 +99,7 @@ _PROFILE_ADD_SECRET_FLAG_SPECS: tuple[_SecretInputSpec, ...] = (
     _PROFILE_API_KEY_SPEC,
     _PROFILE_SECURITY_KEY_SPEC,
     _PROFILE_OIDC_TOKEN_SPEC,
+    *_VAULT_UNLOCK_FLAG_SPECS,
 )
 
 
@@ -260,12 +266,22 @@ def _handle_show(args: argparse.Namespace) -> None:
     )
 
 
+@dataclass(frozen=True)
+class _CredentialStoreOptions:
+    """Credential store backend and resolved vault unlock options."""
+
+    backend: str | None = None
+    vault_path: str | None = None
+    vault_key: str | None = None
+    vault_passphrase: str | None = None
+
+
 def _store_profile_credentials(
     profile_name: str,
     credentials: Credentials,
     *,
-    backend: str | None = None,
-    vault_path: str | None = None,
+    store_options: _CredentialStoreOptions | None = None,
+    secret_stack: ExitStack | None = None,
 ) -> None:
     """Persist secret flags in the profile-scoped CredentialStore instead of config.toml."""
     cleaned_api = credentials.api_key.strip() if isinstance(credentials.api_key, str) else ""
@@ -280,25 +296,58 @@ def _store_profile_credentials(
             "Both --api-key and --security-key are required to store API key credentials. "
             f"Run 'imednet auth login --profile {profile_name}' to configure credentials."
         )
+    options = store_options or _CredentialStoreOptions()
     store = resolve_credential_store(
-        backend=backend,
-        vault_path=vault_path,
+        backend=options.backend,
+        vault_path=options.vault_path,
+        vault_key=options.vault_key,
+        vault_passphrase=options.vault_passphrase,
         profile=profile_name,
         for_write=True,
     )
-    if store is None or (
-        isinstance(store, EncryptedFileCredentialStore) and not store.has_unlock_material()
-    ):
+    if store is None:
         raise ConfigurationError(
             "Plaintext secrets are not written to config.toml and no unlocked credential "
             f"store is available. Run 'imednet auth login --profile {profile_name}' instead."
         )
-    creds = (
-        Credentials(oidc_token=cleaned_oidc)
-        if cleaned_oidc
-        else Credentials(api_key=cleaned_api, security_key=cleaned_sec)
+    with ExitStack() as local_stack:
+        active_stack = secret_stack if secret_stack is not None else local_stack
+        store = _unlock_vault_store_for_write(
+            store,
+            profile=profile_name,
+            secret_stack=active_stack,
+        )
+        creds = (
+            Credentials(oidc_token=cleaned_oidc)
+            if cleaned_oidc
+            else Credentials(api_key=cleaned_api, security_key=cleaned_sec)
+        )
+        store.set_credentials(creds)
+
+
+def _resolve_add_secrets(
+    args: argparse.Namespace,
+    secret_stack: ExitStack,
+) -> tuple[Credentials, _CredentialStoreOptions]:
+    """Validate and resolve credential and vault unlock secrets for ``profile add``."""
+    _validate_secret_stdin_args(args, _PROFILE_ADD_SECRET_FLAG_SPECS)
+    api_key = _resolve_cli_secret(args, _PROFILE_API_KEY_SPEC)
+    security_key = _resolve_cli_secret(args, _PROFILE_SECURITY_KEY_SPEC)
+    oidc_token = _resolve_cli_secret(args, _PROFILE_OIDC_TOKEN_SPEC)
+    vault_key = _resolve_cli_secret(args, _VAULT_KEY_SPEC)
+    vault_passphrase = _resolve_cli_secret(args, _VAULT_PASSPHRASE_SPEC)
+    secret_stack.enter_context(
+        cli_secret_context(api_key, security_key, oidc_token, vault_key, vault_passphrase)
     )
-    store.set_credentials(creds)
+    return (
+        Credentials(api_key=api_key, security_key=security_key, oidc_token=oidc_token),
+        _CredentialStoreOptions(
+            backend=getattr(args, "backend", None),
+            vault_path=getattr(args, "vault_path", None),
+            vault_key=vault_key,
+            vault_passphrase=vault_passphrase,
+        ),
+    )
 
 
 def _parse_oidc_algorithms_arg(raw: str) -> tuple[str, ...] | None:
@@ -467,20 +516,18 @@ def _handle_add(args: argparse.Namespace) -> None:
             print_error(f"Error: {redact_cli_secrets(str(exc))}")
             sys.exit(1)
 
-    raw_api_key: str | None = getattr(args, "api_key", None)
-    raw_security_key: str | None = getattr(args, "security_key", None)
-    raw_oidc_token: str | None = getattr(args, "oidc_token", None)
-
     with ExitStack() as secret_stack:
         secret_stack.enter_context(
-            cli_secret_context(raw_api_key, raw_security_key, raw_oidc_token)
+            cli_secret_context(
+                getattr(args, "api_key", None),
+                getattr(args, "security_key", None),
+                getattr(args, "oidc_token", None),
+                getattr(args, "vault_key", None),
+                getattr(args, "vault_passphrase", None),
+            )
         )
         try:
-            _validate_secret_stdin_args(args, _PROFILE_ADD_SECRET_FLAG_SPECS)
-            api_key = _resolve_cli_secret(args, _PROFILE_API_KEY_SPEC)
-            security_key = _resolve_cli_secret(args, _PROFILE_SECURITY_KEY_SPEC)
-            oidc_token = _resolve_cli_secret(args, _PROFILE_OIDC_TOKEN_SPEC)
-            secret_stack.enter_context(cli_secret_context(api_key, security_key, oidc_token))
+            credentials, store_options = _resolve_add_secrets(args, secret_stack)
 
             registry = load_config_registry()
             existing = registry.get(name)
@@ -551,19 +598,19 @@ def _handle_add(args: argparse.Namespace) -> None:
             )
             _store_profile_credentials(
                 name,
-                Credentials(
-                    api_key=api_key,
-                    security_key=security_key,
-                    oidc_token=oidc_token,
-                ),
-                backend=getattr(args, "backend", None),
-                vault_path=getattr(args, "vault_path", None),
+                credentials,
+                store_options=store_options,
+                secret_stack=secret_stack,
             )
             updated = upsert_profile(profile, activate=bool(getattr(args, "use", False)))
             if bool(getattr(args, "use", False)) and updated.active_profile == name:
                 _sync_session_active_profile(name)
         except ConfigurationError as exc:
             print_error(f"Error: {redact_cli_secrets(str(exc))}")
+            sys.exit(1)
+        except Exception as exc:
+            detail = redact_cli_secrets(str(exc)) or type(exc).__name__
+            print_error(f"Error: {detail}")
             sys.exit(1)
 
     action = "Updated" if existing is not None else "Saved"
@@ -672,19 +719,24 @@ def _handle_clear(args: argparse.Namespace) -> None:
 
 def _handle_remove(args: argparse.Namespace) -> None:
     """Remove a named profile from config.toml and optionally purge its stored credentials."""
-    vault_key: str | None = getattr(args, "vault_key", None)
-    vault_passphrase: str | None = getattr(args, "vault_passphrase", None)
+    raw_vault_key: str | None = getattr(args, "vault_key", None)
+    raw_vault_passphrase: str | None = getattr(args, "vault_passphrase", None)
     keep_credentials = bool(getattr(args, "keep_credentials", False))
 
     with ExitStack() as secret_stack:
-        secret_stack.enter_context(cli_secret_context(vault_key, vault_passphrase))
+        secret_stack.enter_context(cli_secret_context(raw_vault_key, raw_vault_passphrase))
         try:
+            _validate_secret_stdin_args(args, _VAULT_UNLOCK_FLAG_SPECS)
             cleaned = _validate_profile_name(args.name)
             registry = load_config_registry()
             if cleaned not in registry.profiles:
                 raise ConfigurationError(
                     f"Profile {cleaned!r} is not defined in '{registry.source_path}'"
                 )
+
+            vault_key = _resolve_cli_secret(args, _VAULT_KEY_SPEC)
+            vault_passphrase = _resolve_cli_secret(args, _VAULT_PASSPHRASE_SPEC)
+            secret_stack.enter_context(cli_secret_context(vault_key, vault_passphrase))
 
             cleared_backend: str | None = None
             had_vault_file = True
@@ -705,9 +757,10 @@ def _handle_remove(args: argparse.Namespace) -> None:
                     secret_stack=secret_stack,
                     non_interactive_error=(
                         "Encrypted vault requires unlock material to purge stored credentials "
-                        "in non-interactive sessions. Pass --vault-key/--vault-passphrase, set "
-                        f"{VAULT_KEY_ENV}/{VAULT_PASSPHRASE_ENV}, or pass --keep-credentials "
-                        "to remove only the config.toml entry."
+                        "in non-interactive sessions. Pass --vault-key-stdin or "
+                        f"--vault-passphrase-stdin, set {VAULT_KEY_ENV} or "
+                        f"{VAULT_PASSPHRASE_ENV}, or pass --keep-credentials to remove only "
+                        "the config.toml entry."
                     ),
                 )
                 if cleared_store is not None:
@@ -799,19 +852,7 @@ def _register_add_subparser(
         default=False,
         help="Read the OIDC bearer token from standard input.",
     )
-    add_parser.add_argument(
-        "--backend",
-        dest="backend",
-        choices=("auto", "keyring", "vault"),
-        default=None,
-        help="Credential store backend (default: IMEDNET_CREDENTIAL_BACKEND or auto).",
-    )
-    add_parser.add_argument(
-        "--vault-path",
-        dest="vault_path",
-        default=None,
-        help="Override path for the encrypted local credential vault.",
-    )
+    _add_credential_store_args(add_parser)
     add_parser.add_argument(
         "--auth-mode",
         dest="auth_mode",
@@ -965,5 +1006,10 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
         default=False,
         help="Remove only the config.toml entry and leave stored credentials intact.",
     )
-    _add_credential_store_clear_args(remove_parser)
+    _add_credential_store_args(
+        remove_parser,
+        backend_help=(
+            "Credential store backend to clear (default: IMEDNET_CREDENTIAL_BACKEND or auto)."
+        ),
+    )
     remove_parser.set_defaults(func=_handle_remove)
