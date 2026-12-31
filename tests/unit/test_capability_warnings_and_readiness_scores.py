@@ -460,6 +460,7 @@ def test_cli_records_create_dry_run_and_schema_api_surface_warnings(
                 "--schema",
                 "api",
                 "--no-interactive",
+                "--confirm-prod",
             ]
         )
         assert code_api == 0, stderr_api
@@ -479,6 +480,7 @@ def test_cli_records_create_dry_run_and_schema_api_surface_warnings(
                 "--format",
                 "json",
                 "--no-interactive",
+                "--confirm-prod",
             ]
         )
         assert code_api_json == 0, stderr_api_json
