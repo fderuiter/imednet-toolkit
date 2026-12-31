@@ -286,19 +286,25 @@ class Config:
 
 def _read_credential_source(credential_source: CredentialSource | None) -> Credentials:
     """Read and validate a snapshot from an optional CredentialSource."""
+    if credential_source is None:
+        return Credentials()
+
     credentials = Credentials()
-    if credential_source is not None:
-        try:
-            snapshot = credential_source.get_credentials()
-            if snapshot is not None:
-                credentials = snapshot
-        except Exception as exc:
-            raise ConfigurationError(
-                "Credential source lookup failed",
-                diagnostic_context=DiagnosticContext(cause_type=type(exc).__name__),
-            ) from None
-        if not isinstance(credentials, Credentials):
-            raise ConfigurationError("Credential source returned an invalid snapshot")
+    try:
+        snapshot = credential_source.get_credentials()
+        if snapshot is not None:
+            credentials = snapshot
+    except Exception as exc:
+        from imednet.auth.stores import VaultLockedError
+
+        if isinstance(exc, VaultLockedError):
+            raise
+        raise ConfigurationError(
+            "Credential source lookup failed",
+            diagnostic_context=DiagnosticContext(cause_type=type(exc).__name__),
+        ) from None
+    if not isinstance(credentials, Credentials):
+        raise ConfigurationError("Credential source returned an invalid snapshot")
     return credentials
 
 
@@ -432,11 +438,15 @@ def merge_config_overrides(
     return config if updated == config else updated
 
 
-def _resolve_persistent_store(profile: str | None = None) -> CredentialSource | None:
+def _resolve_persistent_store(
+    profile: str | None = None,
+    *,
+    unlock_session: Any | None = None,
+) -> CredentialSource | None:
     """Resolve the persistent credential store scoped to *profile* if configured or available."""
     from imednet.auth.stores import resolve_credential_store
 
-    return resolve_credential_store(profile=profile)
+    return resolve_credential_store(profile=profile, unlock_session=unlock_session)
 
 
 def _resolve_profile_oidc_verification(profile: ProfileConfig) -> OIDCVerificationConfig | None:

@@ -989,3 +989,300 @@ async def test_tui_vault_named_profiles_ignore_cwd_dotenv_and_preserve_oidc_leew
         assert app.sdk.config.base_url is None
         assert app.sdk.config.oidc_verification is not None
         assert app.sdk.config.oidc_verification.leeway == 45.0
+
+
+@pytest.mark.asyncio
+async def test_tui_modal_vault_unlock_worker_retry_cancel_reuse_prod_confirm_and_clear(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Modal vault unlock offloads to worker thread, retries on error, reuses key, and clears on lock/exit."""
+    import threading
+
+    from textual.widgets import Input
+
+    from imednet.auth import stores as stores_mod
+    from imednet.auth.stores import (
+        CREDENTIAL_BACKEND_ENV,
+        VAULT_KEY_ENV,
+        VAULT_PASSPHRASE_ENV,
+        VAULT_PATH_ENV,
+        EncryptedFileCredentialStore,
+    )
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+    from imednet.spi.cli import (
+        PROFILES_FILE_ENV,
+        VaultUnlockSession,
+        build_profile_sdk,
+        load_profile_registry,
+    )
+    from imednet_tui.app import VaultUnlockModal
+
+    vault_path = tmp_path / "credentials.enc"
+    cfg_path = tmp_path / "config.toml"
+    passphrase = "tui-modal-vault-passphrase"  # noqa: S105 # pragma: allowlist secret
+
+    EncryptedFileCredentialStore(
+        path=vault_path,
+        passphrase=passphrase,
+        profile="uat",
+    ).set_credentials(
+        Credentials(
+            api_key="modal-uat-api",  # pragma: allowlist secret
+            security_key="modal-uat-sec",  # pragma: allowlist secret
+        )
+    )
+    EncryptedFileCredentialStore(
+        path=vault_path,
+        passphrase=passphrase,
+        profile="prod",
+    ).set_credentials(
+        Credentials(
+            oidc_token="modal-prod-oidc",  # noqa: S105 # pragma: allowlist secret
+        )
+    )
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://uat.imednetapi.com",
+            environment="UAT",
+            auth_mode="api_key",
+            study_key="UAT-STUDY-1",
+        ),
+        path=cfg_path,
+    )
+    upsert_profile(
+        ProfileConfig(
+            name="prod",
+            base_url="https://api.imednet.com",
+            environment="PROD",
+            auth_mode="oidc",
+            study_key="PROD-STUDY-1",
+        ),
+        path=cfg_path,
+    )
+
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+    monkeypatch.setenv(CREDENTIAL_BACKEND_ENV, "vault")
+    monkeypatch.setenv(VAULT_PATH_ENV, str(vault_path))
+    for var in (
+        VAULT_PASSPHRASE_ENV,
+        VAULT_KEY_ENV,
+        "IMEDNET_API_KEY",
+        "IMEDNET_SECURITY_KEY",
+        "IMEDNET_OIDC_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    registry = load_profile_registry()
+    uat_profile = registry.get("uat")
+    prod_profile = registry.get("prod")
+    assert uat_profile is not None and prod_profile is not None
+
+    main_thread_id = threading.get_ident()
+    builder_thread_ids: list[int] = []
+
+    def _threaded_real_builder(
+        profile: ProfileSpec,
+        *,
+        credential_source: Any = None,
+        simulation_override: bool | None = None,
+        unlock_session: VaultUnlockSession | None = None,
+    ) -> MagicMock:
+        builder_thread_ids.append(threading.get_ident())
+        with build_profile_sdk(
+            profile,
+            credential_source=credential_source,
+            simulation_override=simulation_override,
+            unlock_session=unlock_session,
+        ) as real_sdk:
+            cfg = real_sdk.config
+        mock_sdk = _make_mock_sdk(
+            base_url=cfg.base_url or "https://simulation.local",
+            api_key=cfg.api_key,
+            security_key=cfg.security_key,
+            oidc_token=cfg.oidc_token,
+            simulation_mode=cfg.simulation_mode,
+            studies=[Study(study_key=cfg.default_study_key or "SIM-1", study_name="Study")],
+        )
+        mock_sdk.config = cfg
+        return mock_sdk
+
+    sim_sdk = _make_mock_sdk(
+        base_url="https://simulation.local",
+        simulation_mode=True,
+        studies=[Study(study_key="SIM-1", study_name="Sim Study")],
+    )
+    vault_session = VaultUnlockSession()
+    app = ImednetTuiApp(
+        sim_sdk,
+        available_profiles=[uat_profile, prod_profile],
+        sdk_builder=_threaded_real_builder,
+        vault_session=vault_session,
+        owns_sdk=True,
+    )
+
+    orig_derive = stores_mod._derive_fernet_key_from_passphrase
+    derive_calls = 0
+
+    def _counting_derive(*args: Any, **kwargs: Any) -> bytes:
+        nonlocal derive_calls
+        derive_calls += 1
+        return orig_derive(*args, **kwargs)
+
+    monkeypatch.setattr(stores_mod, "_derive_fernet_key_from_passphrase", _counting_derive)
+
+    async with app.run_test(size=(120, 32)) as pilot:
+        await _settle(pilot)
+
+        # 1. Press 'p', select 'uat' -> locked vault opens VaultUnlockModal
+        await pilot.press("p")
+        await pilot.pause()
+        assert isinstance(app.screen, ProfileSwitcherModal)
+        list_view = app.screen.query_one("#profile-list", ListView)
+        uat_idx = next(i for i, p in enumerate(app.screen._profiles) if p.name == "uat")
+        list_view.index = uat_idx
+        await pilot.press("enter")
+        await _settle(pilot)
+
+        assert isinstance(app.screen, VaultUnlockModal)
+        secret_input = app.screen.query_one("#vault-secret-input", Input)
+        assert secret_input.password is True
+
+        # 2. Wrong passphrase preserves active simulation SDK and re-opens VaultUnlockModal for retry
+        secret_input.value = "wrong-passphrase"  # pragma: allowlist secret
+        await pilot.press("enter")
+        await _settle(pilot)
+
+        assert app.sdk is sim_sdk
+        assert isinstance(app.screen, VaultUnlockModal)
+        assert not vault_session.is_unlocked
+
+        # 3. Escape cancels unlock cleanly and preserves simulation SDK
+        await pilot.press("escape")
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+        assert app.sdk is sim_sdk
+
+        # 4. Select 'uat' again and enter valid passphrase -> unlocks off main thread and rebinds
+        await pilot.press("p")
+        await pilot.pause()
+        assert isinstance(app.screen, ProfileSwitcherModal)
+        app.screen.query_one("#profile-list", ListView).index = uat_idx
+        await pilot.press("enter")
+        await _settle(pilot)
+        assert isinstance(app.screen, VaultUnlockModal)
+        app.screen.query_one("#vault-secret-input", Input).value = passphrase
+        await pilot.press("enter")
+        await _settle(pilot)
+
+        assert isinstance(app.screen, DashboardScreen)
+        assert app.sdk.config.api_key == "modal-uat-api"  # pragma: allowlist secret
+        assert app.sdk.config.security_key == "modal-uat-sec"  # pragma: allowlist secret
+        assert vault_session.is_unlocked is True
+        assert any(tid != main_thread_id for tid in builder_thread_ids)
+        derive_calls_after_first_unlock = derive_calls
+
+        # 5. Switch to 'prod' in same vault -> PROD confirmation FIRST, then reuses cached key (0 PBKDF2!)
+        await pilot.press("p")
+        await pilot.pause()
+        assert isinstance(app.screen, ProfileSwitcherModal)
+        # Lock Vault button is visible while unlocked
+        assert app.screen.query_one("#btn-lock-vault", Button) is not None
+        prod_idx = next(i for i, p in enumerate(app.screen._profiles) if p.name == "prod")
+        app.screen.query_one("#profile-list", ListView).index = prod_idx
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, ProfileSwitcherModal)
+        assert app.screen.awaiting_prod_confirmation is True
+
+        await pilot.press("y")
+        await _settle(pilot)
+        assert isinstance(app.screen, DashboardScreen)
+        assert app.sdk.config.oidc_token == "modal-prod-oidc"  # noqa: S105
+        assert derive_calls == derive_calls_after_first_unlock
+
+        # 6. Lock Vault action clears cached keys from memory
+        await pilot.press("p")
+        await pilot.pause()
+        assert isinstance(app.screen, ProfileSwitcherModal)
+        app.screen.query_one("#btn-lock-vault", Button).press()
+        await _settle(pilot)
+        assert vault_session.is_unlocked is False
+
+        # Re-populate session to verify on_unmount clears it on TUI exit
+        vault_session.unlock_vault(vault_path, passphrase=passphrase)
+        assert vault_session.is_unlocked is True
+
+    # Exiting TUI clears in-memory vault session
+    assert vault_session.is_unlocked is False
+
+
+@pytest.mark.asyncio
+async def test_tui_switcher_refreshes_edited_config_toml_profile_specs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Editing a profile in config.toml while TUI is running updates ProfileSwitcherModal immediately."""
+    from imednet.profiles import CONFIG_FILE_ENV, ProfileConfig, upsert_profile
+    from imednet.spi.cli import PROFILES_FILE_ENV, load_profile_registry
+
+    cfg_path = tmp_path / "config.toml"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(PROFILES_FILE_ENV, str(tmp_path / "missing-profiles.toml"))
+
+    upsert_profile(
+        ProfileConfig(
+            name="uat",
+            base_url="https://uat-old.imednetapi.com",
+            environment="UAT",
+            study_key="OLD-STUDY",
+            simulation_mode=True,
+        ),
+        path=cfg_path,
+    )
+    initial_registry = load_profile_registry()
+    stale_uat = initial_registry.get("uat")
+    assert stale_uat is not None
+    assert stale_uat.base_url == "https://uat-old.imednetapi.com"
+    assert stale_uat.default_study == "OLD-STUDY"
+
+    sim_sdk = _make_mock_sdk(
+        base_url="https://simulation.local",
+        simulation_mode=True,
+        studies=[Study(study_key="OLD-STUDY", study_name="Old")],
+    )
+    app = ImednetTuiApp(
+        sim_sdk,
+        profile=stale_uat,
+        available_profiles=[stale_uat],
+    )
+
+    async with app.run_test(size=(120, 32)) as pilot:
+        await _settle(pilot)
+
+        # Edit config.toml while TUI is running
+        upsert_profile(
+            ProfileConfig(
+                name="uat",
+                base_url="https://uat-updated.imednetapi.com",
+                environment="UAT",
+                study_key="NEW-STUDY",
+                simulation_mode=False,
+            ),
+            path=cfg_path,
+        )
+
+        refreshed = {spec.name: spec for spec in app._collect_switcher_profiles()}
+        assert refreshed["uat"].base_url == "https://uat-updated.imednetapi.com"
+        assert refreshed["uat"].default_study == "NEW-STUDY"
+        assert refreshed["uat"].simulation is False
+
+        await pilot.press("p")
+        await pilot.pause()
+        assert isinstance(app.screen, ProfileSwitcherModal)
+        modal_uat = next(p for p in app.screen._profiles if p.name == "uat")
+        assert modal_uat.base_url == "https://uat-updated.imednetapi.com"
+        assert modal_uat.default_study == "NEW-STUDY"

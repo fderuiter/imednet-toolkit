@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from enum import Enum
+from pathlib import Path
 from typing import Any, ClassVar, Self, cast
 from unittest.mock import NonCallableMock
 from urllib.parse import urlparse
@@ -54,6 +55,8 @@ from imednet.spi.cli import (
     EnvironmentTier,
     ProfileSpec,
     SessionStateStore,
+    VaultLockedError,
+    VaultUnlockSession,
     build_profile_sdk,
     infer_auth_mode,
     infer_environment_tier,
@@ -97,7 +100,7 @@ from .palette import (
     SearchScope,
     ServerSearchCoordinator,
 )
-from .profiles_modal import ProfileSwitchAction, ProfileSwitcherModal
+from .profiles_modal import ProfileSwitchAction, ProfileSwitcherModal, VaultUnlockModal
 from .terminal import is_interactive_terminal
 from .veeva_modal import VeevaSyncModal
 
@@ -120,6 +123,7 @@ __all__ = [
     "StudyList",
     "SubjectTable",
     "TextualLogHandler",
+    "VaultUnlockModal",
     "is_interactive_terminal",
     "run_tui",
 ]
@@ -5002,6 +5006,7 @@ class ImednetTuiApp(App[None]):
         session_store: SessionStateStore | None = None,
         owns_sdk: bool = False,
         sdk_builder: Callable[..., ImednetFacade | AsyncImednetFacade] | None = None,
+        vault_session: VaultUnlockSession | None = None,
         **kwargs: Any,
     ) -> None:
         """Initialize the iMednet TUI application.
@@ -5020,6 +5025,7 @@ class ImednetTuiApp(App[None]):
             session_store: Optional ``SessionStateStore`` for persisting active profile/study.
             owns_sdk: When True, ``ImednetTuiApp`` closes the current SDK on rebind and exit.
             sdk_builder: Optional factory ``(profile, *, credential_source, simulation_override) -> sdk``.
+            vault_session: Optional in-memory :class:`VaultUnlockSession` caching derived vault keys.
             **kwargs: Additional application arguments.
         """
         super().__init__(**kwargs)
@@ -5028,6 +5034,9 @@ class ImednetTuiApp(App[None]):
         self._closing_sdk_tasks: set[asyncio.Task[Any]] = set()
         self._credential_source = credential_source
         self._sdk_builder = sdk_builder if sdk_builder is not None else build_profile_sdk
+        self._vault_session: VaultUnlockSession = (
+            vault_session if vault_session is not None else VaultUnlockSession()
+        )
         self._session_store: SessionStateStore | None = (
             session_store
             if session_store is not None
@@ -5138,7 +5147,13 @@ class ImednetTuiApp(App[None]):
         for screen in self.screen_stack:
             if isinstance(
                 screen,
-                (DashboardScreen, HelpModalScreen, ProfileSwitcherModal, CommandPalette),
+                (
+                    DashboardScreen,
+                    HelpModalScreen,
+                    ProfileSwitcherModal,
+                    VaultUnlockModal,
+                    CommandPalette,
+                ),
             ):
                 screen.set_class(self.high_contrast_enabled, "high-contrast")
         self._rerender_job_monitors()
@@ -5251,7 +5266,8 @@ class ImednetTuiApp(App[None]):
         self.push_screen(dashboard)
 
     def on_unmount(self) -> None:
-        """Close any app-owned SDK instance cleanly when exiting the TUI."""
+        """Clear cached vault keys and close any app-owned SDK instance cleanly on exit."""
+        self._vault_session.clear()
         if self._owns_sdk:
             old_sdk = self.sdk
             self._owns_sdk = False
@@ -5347,41 +5363,47 @@ class ImednetTuiApp(App[None]):
                 self._session_store.record_active_profile(next_profile.name)
 
     def _collect_switcher_profiles(self) -> list[ProfileSpec]:
-        """Collect configured profiles from memory and config.toml (with legacy profiles.toml fallback)."""
+        """Collect configured profiles from memory and config.toml, refreshing stale entries."""
         merged: dict[str, ProfileSpec] = dict(self._available_profiles)
         with contextlib.suppress(Exception):
             registry = load_profile_registry()
             for name, spec in registry.profiles.items():
-                merged.setdefault(name, spec)
+                merged[name] = spec
+                self._available_profiles[name] = spec
         merged.setdefault(self.active_profile.name, self.active_profile)
         return list(merged.values())
 
-    def _apply_profile_switch(
+    def _invoke_sdk_builder(
         self,
         target_profile: ProfileSpec,
         *,
-        preserve_state: bool = False,
         simulation_override: bool | None = None,
-    ) -> None:
-        """Build a fresh SDK for *target_profile* and rebind in place, reporting errors cleanly."""
+    ) -> ImednetFacade | AsyncImednetFacade:
+        """Invoke ``self._sdk_builder`` passing ``unlock_session`` when accepted."""
+        kwargs: dict[str, Any] = {
+            "credential_source": self._credential_source,
+            "simulation_override": simulation_override,
+        }
         try:
-            new_sdk = self._sdk_builder(
-                target_profile,
-                credential_source=self._credential_source,
-                simulation_override=simulation_override,
+            params = inspect.signature(self._sdk_builder).parameters
+            accepts_unlock_session = "unlock_session" in params or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
             )
-        except Exception as exc:
-            dashboard = self._get_dashboard()
-            reg = dashboard.active_phi_registry() if dashboard is not None else None
-            sanitized = _sanitize_text(redact_cli_secrets(str(exc), sdk=self.sdk), registry=reg)
-            logging.getLogger("imednet_tui").error(
-                "Failed to switch/reload SDK for profile '%s': %s",
-                target_profile.name,
-                sanitized,
-            )
-            self.notify(f"SDK switch failed: {sanitized}", severity="error", markup=False)
-            return
+        except (TypeError, ValueError):
+            accepts_unlock_session = False
+        if accepts_unlock_session:
+            kwargs["unlock_session"] = self._vault_session
+        return self._sdk_builder(target_profile, **kwargs)
 
+    def _complete_profile_switch(
+        self,
+        new_sdk: ImednetFacade | AsyncImednetFacade,
+        *,
+        target_profile: ProfileSpec,
+        preserve_state: bool,
+        simulation_override: bool | None,
+    ) -> None:
+        """Rebind the TUI in place after a background SDK build completes."""
         effective_profile = target_profile
         if simulation_override is not None and target_profile.simulation != simulation_override:
             effective_profile = replace(
@@ -5400,6 +5422,195 @@ class ImednetTuiApp(App[None]):
             owns_sdk=True,
         )
 
+    def _report_sdk_switch_error(self, target_profile: ProfileSpec, exc: Exception) -> None:
+        """Log and toast a sanitized SDK switch failure without leaking secrets."""
+        dashboard = self._get_dashboard()
+        reg = dashboard.active_phi_registry() if dashboard is not None else None
+        sanitized = _sanitize_text(redact_cli_secrets(str(exc), sdk=self.sdk), registry=reg)
+        logging.getLogger("imednet_tui").error(
+            "Failed to switch/reload SDK for profile '%s': %s",
+            target_profile.name,
+            sanitized,
+        )
+        self.notify(f"SDK switch failed: {sanitized}", severity="error", markup=False)
+
+    def _prompt_vault_unlock(
+        self,
+        target_profile: ProfileSpec,
+        *,
+        vault_path: Path,
+        kdf: str,
+        preserve_state: bool,
+        simulation_override: bool | None,
+        error_message: str | None = None,
+    ) -> None:
+        """Open ``VaultUnlockModal`` and schedule background unlock + rebind on submission."""
+        modal = VaultUnlockModal(
+            profile_name=target_profile.name,
+            kdf=kdf,
+            error_message=error_message,
+        )
+        if self.high_contrast_enabled:
+            modal.add_class("high-contrast")
+
+        def _on_secret_entered(secret: str | None) -> None:
+            if not secret:
+                self.notify("Vault unlock cancelled.", severity="warning", markup=False)
+                return
+            self.run_worker(
+                self._run_vault_unlock_and_switch_worker(
+                    target_profile,
+                    vault_path=vault_path,
+                    kdf=kdf,
+                    secret=secret,
+                    preserve_state=preserve_state,
+                    simulation_override=simulation_override,
+                ),
+                exclusive=True,
+                group="profile-switch",
+            )
+
+        self.push_screen(modal, _on_secret_entered)
+
+    def _unlock_and_build_sdk(
+        self,
+        target_profile: ProfileSpec,
+        *,
+        vault_path: Path,
+        kdf: str,
+        secret: str,
+        simulation_override: bool | None,
+    ) -> ImednetFacade | AsyncImednetFacade:
+        """Unlock the encrypted vault into the in-memory session and construct the SDK."""
+        if kdf == "fernet":
+            self._vault_session.unlock_vault(vault_path, key=secret)
+        else:
+            self._vault_session.unlock_vault(vault_path, passphrase=secret)
+        return self._invoke_sdk_builder(
+            target_profile,
+            simulation_override=simulation_override,
+        )
+
+    async def _run_vault_unlock_and_switch_worker(
+        self,
+        target_profile: ProfileSpec,
+        *,
+        vault_path: Path,
+        kdf: str,
+        secret: str,
+        preserve_state: bool,
+        simulation_override: bool | None,
+    ) -> None:
+        """Derive the vault key and build the SDK off the UI thread, retrying on bad secret."""
+        self.notify(
+            f"Unlocking vault for '{target_profile.name}'...",
+            severity="information",
+            markup=False,
+        )
+        try:
+            new_sdk = await asyncio.to_thread(
+                self._unlock_and_build_sdk,
+                target_profile,
+                vault_path=vault_path,
+                kdf=kdf,
+                secret=secret,
+                simulation_override=simulation_override,
+            )
+        except Exception as exc:
+            is_invalid_secret = type(exc).__name__ == "InvalidToken" or isinstance(exc, ValueError)
+            if is_invalid_secret:
+                label = "Fernet key" if kdf == "fernet" else "passphrase"
+                message = f"Incorrect vault {label}. Please try again or press Esc to cancel."
+                logging.getLogger("imednet_tui").error(
+                    "Failed to unlock vault for profile '%s': invalid %s",
+                    target_profile.name,
+                    label,
+                )
+                self.notify(
+                    f"Vault unlock failed: invalid {label}.",
+                    severity="error",
+                    markup=False,
+                )
+                self._prompt_vault_unlock(
+                    target_profile,
+                    vault_path=vault_path,
+                    kdf=kdf,
+                    preserve_state=preserve_state,
+                    simulation_override=simulation_override,
+                    error_message=message,
+                )
+                return
+            self._report_sdk_switch_error(target_profile, exc)
+            return
+
+        self._complete_profile_switch(
+            new_sdk,
+            target_profile=target_profile,
+            preserve_state=preserve_state,
+            simulation_override=simulation_override,
+        )
+
+    async def _run_profile_switch_worker(
+        self,
+        target_profile: ProfileSpec,
+        *,
+        preserve_state: bool,
+        simulation_override: bool | None,
+    ) -> None:
+        """Build a fresh SDK off the UI thread, prompting for vault unlock when locked."""
+        try:
+            new_sdk = await asyncio.to_thread(
+                self._invoke_sdk_builder,
+                target_profile,
+                simulation_override=simulation_override,
+            )
+        except VaultLockedError as exc:
+            self._prompt_vault_unlock(
+                target_profile,
+                vault_path=exc.vault_path,
+                kdf=exc.kdf,
+                preserve_state=preserve_state,
+                simulation_override=simulation_override,
+            )
+            return
+        except Exception as exc:
+            self._report_sdk_switch_error(target_profile, exc)
+            return
+
+        self._complete_profile_switch(
+            new_sdk,
+            target_profile=target_profile,
+            preserve_state=preserve_state,
+            simulation_override=simulation_override,
+        )
+
+    def _apply_profile_switch(
+        self,
+        target_profile: ProfileSpec,
+        *,
+        preserve_state: bool = False,
+        simulation_override: bool | None = None,
+    ) -> None:
+        """Offload SDK construction for *target_profile* to an exclusive Textual worker."""
+        self.run_worker(
+            self._run_profile_switch_worker(
+                target_profile,
+                preserve_state=preserve_state,
+                simulation_override=simulation_override,
+            ),
+            exclusive=True,
+            group="profile-switch",
+        )
+
+    def action_lock_vault(self) -> None:
+        """Clear all cached derived vault keys from the in-memory session."""
+        self._vault_session.clear()
+        self.notify(
+            "Encrypted vault locked; cached keys cleared from memory.",
+            severity="information",
+            markup=False,
+        )
+
     def _handle_profile_switch_action(self, action: ProfileSwitchAction | None) -> None:
         """Dispatch the confirmed action returned by ``ProfileSwitcherModal``."""
         if action is None:
@@ -5409,6 +5620,9 @@ class ImednetTuiApp(App[None]):
             return
         if action.kind == "toggle_simulation":
             self.action_toggle_simulation()
+            return
+        if action.kind == "lock_vault":
+            self.action_lock_vault()
             return
         if action.kind == "switch_profile" and action.profile_name:
             profiles = {spec.name: spec for spec in self._collect_switcher_profiles()}
@@ -5435,6 +5649,7 @@ class ImednetTuiApp(App[None]):
             active_profile_name=self.active_profile_name,
             active_tier=self._active_environment_tier(),
             simulation_active=is_sim,
+            vault_unlocked=self._vault_session.is_unlocked,
         )
         if self.high_contrast_enabled:
             modal.add_class("high-contrast")
@@ -5443,8 +5658,10 @@ class ImednetTuiApp(App[None]):
     def action_reload_credentials(self) -> None:
         """Re-read credentials for the active profile and rebind SDK without losing jobs/logs."""
         is_sim, _ = _resolve_sdk_endpoint(self.sdk)
+        profiles = {spec.name: spec for spec in self._collect_switcher_profiles()}
+        target_profile = profiles.get(self.active_profile.name, self.active_profile)
         self._apply_profile_switch(
-            self.active_profile,
+            target_profile,
             preserve_state=True,
             simulation_override=is_sim,
         )
@@ -5649,6 +5866,7 @@ def run_tui(
     credential_source: CredentialSource | None = None,
     session_store: SessionStateStore | None = None,
     owns_sdk: bool = False,
+    vault_session: VaultUnlockSession | None = None,
 ) -> None:
     """Run the TUI application.
 
@@ -5665,6 +5883,7 @@ def run_tui(
         credential_source: Optional ``CredentialSource`` for credential reload.
         session_store: Optional ``SessionStateStore``; defaults to user-local session store.
         owns_sdk: When True, ``ImednetTuiApp`` closes the SDK on rebind and exit.
+        vault_session: Optional in-memory :class:`VaultUnlockSession` caching derived vault keys.
 
     Raises:
         RuntimeError: If stdin or stdout is not connected to an interactive TTY and force is False.
@@ -5684,5 +5903,6 @@ def run_tui(
         credential_source=credential_source,
         session_store=effective_store,
         owns_sdk=owns_sdk,
+        vault_session=vault_session,
     )
     app.run()

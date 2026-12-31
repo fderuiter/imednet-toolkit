@@ -13,6 +13,8 @@ if TYPE_CHECKING:
     from .stores import (
         EncryptedFileCredentialStore,
         KeyringCredentialStore,
+        VaultLockedError,
+        VaultUnlockSession,
         resolve_credential_store,
     )
     from .strategy import AuthStrategy
@@ -27,6 +29,8 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "KeyringCredentialStore": ("imednet.auth.stores", "KeyringCredentialStore"),
     "MemoryCredentialStore": ("imednet.auth.credentials", "MemoryCredentialStore"),
     "OIDCAuth": ("imednet.auth.oidc", "OIDCAuth"),
+    "VaultLockedError": ("imednet.auth.stores", "VaultLockedError"),
+    "VaultUnlockSession": ("imednet.auth.stores", "VaultUnlockSession"),
     "resolve_credential_store": ("imednet.auth.stores", "resolve_credential_store"),
 }
 
@@ -60,5 +64,7 @@ __all__ = [
     "KeyringCredentialStore",
     "MemoryCredentialStore",
     "OIDCAuth",
+    "VaultLockedError",
+    "VaultUnlockSession",
     "resolve_credential_store",
 ]

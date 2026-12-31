@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import os
 import re
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 from imednet.errors import ConfigurationError
@@ -13,16 +15,22 @@ from imednet.spi.cli import (
     PROFILE_ENV,
     ProfileSpec,
     SessionStateStore,
+    VaultLockedError,
+    VaultUnlockSession,
     add_mask_phi_arg,
     add_no_interactive,
     add_simulation_arg,
     add_study_key_args,
     build_profile_sdk,
+    default_vault_path,
+    inspect_credential_store,
     is_non_interactive,
     load_profile_registry,
     print_error,
+    read_vault_kdf,
     redact_cli_secrets,
     simulation_mode_context,
+    supports_interactive_stdin,
     validate_cli_path_segment,
     with_sdk,
 )
@@ -48,6 +56,59 @@ def _parse_batch_args(raw_batches: Sequence[str] | str | None) -> list[str]:
                 seen.add(cleaned)
                 parsed.append(cleaned)
     return parsed
+
+
+def _has_ambient_profile_env_credentials(profile: ProfileSpec) -> bool:
+    """Return True when shell environment variables already supply credentials for *profile*."""
+    api_var = profile.api_key_env or "IMEDNET_API_KEY"
+    sec_var = profile.security_key_env or "IMEDNET_SECURITY_KEY"
+    oidc_var = profile.oidc_token_env or "IMEDNET_OIDC_TOKEN"
+    has_oidc = bool((os.environ.get(oidc_var) or "").strip())
+    has_api_pair = bool((os.environ.get(api_var) or "").strip()) and bool(
+        (os.environ.get(sec_var) or "").strip()
+    )
+    return has_oidc or has_api_pair
+
+
+def _unlock_vault_at_startup(
+    vault_session: VaultUnlockSession,
+    *,
+    profile_name: str,
+    vault_path: Path | None = None,
+    kdf: str | None = None,
+) -> None:
+    """Prompt once with masked input to unlock an encrypted vault before starting Textual."""
+    if not supports_interactive_stdin():
+        raise ConfigurationError(
+            "Encrypted credential vault is locked and requires an interactive TTY to unlock; "
+            "set IMEDNET_VAULT_PASSPHRASE or IMEDNET_VAULT_KEY in non-interactive sessions."
+        )
+    target_path = vault_path if vault_path is not None else default_vault_path()
+    effective_kdf = kdf if kdf is not None else (read_vault_kdf(target_path) or "pbkdf2-sha256")
+    prompt = (
+        f"Vault Fernet key for profile '{profile_name}': "
+        if effective_kdf == "fernet"
+        else f"Vault passphrase for profile '{profile_name}': "
+    )
+    try:
+        secret = getpass.getpass(prompt)
+    except (EOFError, KeyboardInterrupt):
+        raise ConfigurationError("Vault unlock cancelled.") from None
+    if effective_kdf == "fernet":
+        secret = secret.strip()
+    if not secret:
+        raise ConfigurationError("Vault unlock cancelled (empty input).")
+    try:
+        if effective_kdf == "fernet":
+            vault_session.unlock_vault(target_path, key=secret)
+        else:
+            vault_session.unlock_vault(target_path, passphrase=secret)
+    except ConfigurationError:
+        raise
+    except Exception:
+        raise ConfigurationError(
+            "Failed to unlock encrypted credential vault: invalid passphrase or key."
+        ) from None
 
 
 def _build_run_kwargs(
@@ -156,17 +217,52 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
 
         sim_flag = bool(args and getattr(args, "simulation", False))
         sim_override: bool | None = True if sim_flag else None
+        effective_sim = bool(sim_override) if sim_override is not None else bool(profile.simulation)
+        vault_session = VaultUnlockSession()
         sdk: Any = None
+        prompted_vault = False
         try:
-            sdk = build_profile_sdk(profile, simulation_override=sim_override)
-        except ConfigurationError as exc:
-            print_error(f"Configuration Error: {redact_cli_secrets(str(exc), sdk=sdk)}")
-            raise SystemExit(1) from None
-        except Exception as exc:
-            print_error(f"Error initializing SDK: {redact_cli_secrets(str(exc), sdk=sdk)}")
-            raise SystemExit(1) from None
+            try:
+                if (
+                    not effective_sim
+                    and not profile.env_file
+                    and not _has_ambient_profile_env_credentials(profile)
+                ):
+                    store_status = inspect_credential_store(
+                        profile=profile.name,
+                        unlock_session=vault_session,
+                    )
+                    if store_status.state == "locked":
+                        prompted_vault = True
+                        _unlock_vault_at_startup(vault_session, profile_name=profile.name)
+                try:
+                    sdk = build_profile_sdk(
+                        profile,
+                        simulation_override=sim_override,
+                        unlock_session=vault_session,
+                    )
+                except VaultLockedError as locked_exc:
+                    if prompted_vault:
+                        raise
+                    prompted_vault = True
+                    _unlock_vault_at_startup(
+                        vault_session,
+                        profile_name=profile.name,
+                        vault_path=locked_exc.vault_path,
+                        kdf=locked_exc.kdf,
+                    )
+                    sdk = build_profile_sdk(
+                        profile,
+                        simulation_override=sim_override,
+                        unlock_session=vault_session,
+                    )
+            except ConfigurationError as exc:
+                print_error(f"Configuration Error: {redact_cli_secrets(str(exc), sdk=sdk)}")
+                raise SystemExit(1) from None
+            except Exception as exc:
+                print_error(f"Error initializing SDK: {redact_cli_secrets(str(exc), sdk=sdk)}")
+                raise SystemExit(1) from None
 
-        try:
             run_kwargs = _build_run_kwargs(
                 args,
                 profile=profile,
@@ -174,8 +270,11 @@ def setup_parser(subparsers: argparse._SubParsersAction[Any]) -> None:
                 resolved_study_override=resolved_study,
                 resolved_batches_override=resolved_batches,
             )
+            if vault_session.is_unlocked:
+                run_kwargs["vault_session"] = vault_session
             run_tui(sdk, **run_kwargs)
         finally:
+            vault_session.clear()
             close = getattr(sdk, "close", None)
             if callable(close):
                 close()

@@ -57,6 +57,14 @@ from imednet.cli.utils import (
 
 if TYPE_CHECKING:
     from imednet.auth.credentials import Credentials, CredentialSource
+    from imednet.auth.stores import (
+        CredentialStoreStatus,
+        VaultLockedError,
+        VaultUnlockSession,
+        default_vault_path,
+        inspect_credential_store,
+        read_vault_kdf,
+    )
     from imednet.cli.utils import is_interactive_terminal
     from imednet.cli.utils.args import collect_list_items_with_remainder, prepare_list_query
     from imednet.cli.utils.export import (
@@ -110,6 +118,7 @@ __all__ = [
     "AuthMode",
     "Console",
     "CredentialSource",
+    "CredentialStoreStatus",
     "Credentials",
     "EnvironmentTier",
     "ProfileRegistry",
@@ -118,6 +127,8 @@ __all__ = [
     "SessionStateStore",
     "Status",
     "UniqueStoreAction",
+    "VaultLockedError",
+    "VaultUnlockSession",
     "add_high_contrast",
     "add_mask_phi_arg",
     "add_no_interactive",
@@ -132,6 +143,7 @@ __all__ = [
     "console",
     "default_profiles_path",
     "default_session_path",
+    "default_vault_path",
     "display_list",
     "emit_json",
     "export_list_to_file",
@@ -140,6 +152,7 @@ __all__ = [
     "format_job_progress",
     "infer_auth_mode",
     "infer_environment_tier",
+    "inspect_credential_store",
     "is_dumb_terminal",
     "is_interactive_terminal",
     "is_json_output_mode",
@@ -157,6 +170,7 @@ __all__ = [
     "positive_int",
     "prepare_list_query",
     "print_error",
+    "read_vault_kdf",
     "redact_cli_secrets",
     "resolve_cli_phi_fields",
     "resolve_cli_schema",
@@ -233,6 +247,16 @@ _LAZY_PROFILE_FUNCTIONS = frozenset(
     }
 )
 _LAZY_CREDENTIAL_NAMES = frozenset({"CredentialSource", "Credentials"})
+_LAZY_STORE_NAMES = frozenset(
+    {
+        "CredentialStoreStatus",
+        "VaultLockedError",
+        "VaultUnlockSession",
+        "default_vault_path",
+        "inspect_credential_store",
+        "read_vault_kdf",
+    }
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -261,6 +285,10 @@ def __getattr__(name: str) -> Any:
         from imednet.auth import credentials as _auth_credentials
 
         return getattr(_auth_credentials, name)
+    if name in _LAZY_STORE_NAMES:
+        from imednet.auth import stores as _auth_stores
+
+        return getattr(_auth_stores, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
