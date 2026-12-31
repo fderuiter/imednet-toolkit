@@ -155,7 +155,7 @@ def test_profile_cli_crud_and_secret_masking(
     assert "super-secret-uat-sec" not in res_show.stdout
 
     # Switch active profile to 'prod'
-    res_use = runner.invoke(cli.app, ["profile", "use", "prod"])
+    res_use = runner.invoke(cli.app, ["profile", "use", "prod", "--confirm-prod"])
     assert res_use.exit_code == 0, res_use.stderr
     assert load_config_registry().active_profile == "prod"
 

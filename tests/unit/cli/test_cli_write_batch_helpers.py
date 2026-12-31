@@ -79,6 +79,7 @@ def sim_sdk(monkeypatch: pytest.MonkeyPatch) -> ImednetSDK:
                 security_key="sim-secret",  # pragma: allowlist secret
                 base_url="https://edc.sim.imednet.com",
                 transport=base_transport,
+                simulation_mode=True,
             )
         )
 
@@ -336,6 +337,7 @@ def test_run_cli_batch_write_preserves_upstream_path_traversal_auth_and_offline_
             "-d",
             "V_AGE=30",
             "--no-interactive",
+            "--confirm-prod",
             "--format",
             "json",
         ]

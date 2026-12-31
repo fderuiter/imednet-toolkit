@@ -71,6 +71,7 @@ def sim_sdk_and_requests(
                 security_key="sim-secret",  # pragma: allowlist secret
                 base_url="https://edc.sim.imednet.com",
                 transport=SpyTransport(),
+                simulation_mode=True,
             )
         )
 
@@ -454,6 +455,7 @@ def _install_reusable_sim_sdk(
                 security_key="sim-secret",  # pragma: allowlist secret
                 base_url="https://edc.sim.imednet.com",
                 transport=spy,
+                simulation_mode=True,
             )
         )
 
@@ -911,6 +913,7 @@ def test_cli_partial_post_and_wait_failures_retain_committed_batches(
                 security_key="sim-secret",  # pragma: allowlist secret
                 base_url="https://edc.sim.imednet.com",
                 transport=httpx.MockTransport(handler),
+                simulation_mode=True,
             )
         )
 
@@ -1965,6 +1968,7 @@ def test_cli_records_pipe_list_envelope_into_create_fails_exit_1(
                 security_key="sim-secret",  # pragma: allowlist secret
                 base_url="https://edc.sim.imednet.com",
                 transport=SimulationTransport(state=sim_sdk_and_requests[1]),
+                simulation_mode=True,
             )
         ),
     )
@@ -2015,6 +2019,7 @@ def test_cli_records_create_preserves_string_data_and_applies_form_key_before_co
                 security_key="sim-secret",  # pragma: allowlist secret
                 base_url="https://edc.sim.imednet.com",
                 transport=_MultiCallSpyTransport(),
+                simulation_mode=True,
             )
         ),
     )
@@ -2129,6 +2134,7 @@ def test_cli_subjects_register_rerun_with_explicit_subject_key_creates_zero_dupl
                 security_key="sim-secret",  # pragma: allowlist secret
                 base_url="https://edc.sim.imednet.com",
                 transport=SimulationTransport(state=state),
+                simulation_mode=True,
             )
         ),
     )
@@ -2238,6 +2244,7 @@ def test_cli_write_wait_exits_1_and_emits_json_counts_on_result_url_errors_or_ht
             security_key="sim-secret",  # pragma: allowlist secret
             base_url="https://edc.sim.imednet.com",
             transport=httpx.MockTransport(handler),
+            simulation_mode=True,
         )
     )
     monkeypatch.setattr(
@@ -2401,6 +2408,7 @@ def test_all_four_cli_write_commands_json_emit_unsubmitted_chunks_plain_states_a
                 security_key="sim-secret",  # pragma: allowlist secret
                 base_url="https://edc.sim.imednet.com",
                 transport=httpx.MockTransport(handler),
+                simulation_mode=True,
             )
         )
 

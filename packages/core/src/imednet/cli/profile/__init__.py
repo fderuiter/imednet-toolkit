@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 from contextlib import ExitStack
@@ -27,6 +28,7 @@ from imednet.auth.stores import (
     resolve_credential_store,
 )
 from imednet.config import ResultResolutionPolicy, parse_result_resolution_policy
+from imednet.constants import DEFAULT_BASE_URL
 from imednet.errors.validation import ConfigurationError
 from imednet.profiles import (
     EnvironmentTier,
@@ -39,6 +41,7 @@ from imednet.profiles import (
     set_active_profile,
     upsert_profile,
 )
+from imednet.utils.validators import parse_bool
 
 from ..auth import (
     _add_credential_store_clear_args,
@@ -53,9 +56,16 @@ from ..decorators import (
     register_cli_secret_env_vars,
     validate_cli_path_segment,
 )
+from ..utils._prod_guard import (
+    ProdConfirmationRequest,
+    add_confirm_prod_arg,
+    require_prod_confirmation,
+    sanitize_endpoint_display,
+)
 from ..utils.args import add_output_format, resolve_output_format
 from ..utils.output import display_list, print_error
 from ..utils.profiles import infer_environment_tier
+from ..utils.terminal import SIMULATION_MODE_ENV
 
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -574,13 +584,51 @@ def _sync_session_active_profile(profile_name: str) -> None:
 def _handle_use(args: argparse.Namespace) -> None:
     """Switch the active profile in config.toml."""
     try:
-        updated = set_active_profile(args.name)
+        cleaned = _validate_profile_name(args.name)
+        registry = load_config_registry()
+        target_profile = registry.get(cleaned)
+        if target_profile is None:
+            raise ConfigurationError(
+                f"Profile {cleaned!r} is not defined in '{registry.source_path}'"
+            )
+    except ConfigurationError as exc:
+        print_error(f"Error: {redact_cli_secrets(str(exc))}")
+        sys.exit(1)
+
+    effective_sim = (
+        bool(target_profile.simulation_mode)
+        or getattr(args, "simulation", None) is True
+        or parse_bool(os.environ.get(SIMULATION_MODE_ENV, "false"), strict=False)
+    )
+    effective_tier = infer_environment_tier(
+        target_profile.base_url,
+        simulation=effective_sim,
+        explicit=target_profile.environment,
+    )
+    endpoint_display = sanitize_endpoint_display(target_profile.base_url or DEFAULT_BASE_URL)
+    is_prod_confirmed = require_prod_confirmation(
+        ProdConfirmationRequest(
+            tier=effective_tier,
+            action_description="switching active profile",
+            endpoint=endpoint_display,
+            profile_name=target_profile.name,
+            confirm_prod=bool(getattr(args, "confirm_prod", False)),
+            no_interactive=bool(getattr(args, "no_interactive", False)),
+            output_format=getattr(args, "output_format", None),
+        )
+    )
+
+    try:
+        updated = set_active_profile(cleaned)
     except ConfigurationError as exc:
         print_error(f"Error: {redact_cli_secrets(str(exc))}")
         sys.exit(1)
     if updated.active_profile:
         _sync_session_active_profile(updated.active_profile)
-    print(f"Active profile set to '{updated.active_profile}'.")
+    if is_prod_confirmed:
+        print(f"Active profile set to '{updated.active_profile}' (PROD: {endpoint_display}).")
+    else:
+        print(f"Active profile set to '{updated.active_profile}'.")
 
 
 def _handle_clear(args: argparse.Namespace) -> None:
@@ -872,6 +920,7 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
 
     use_parser = profile_sub.add_parser("use", help="Set the active profile.")
     use_parser.add_argument("name", help="Name of the profile to activate.")
+    add_confirm_prod_arg(use_parser)
     use_parser.set_defaults(func=_handle_use)
 
     clear_parser = profile_sub.add_parser(

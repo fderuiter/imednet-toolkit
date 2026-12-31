@@ -14,6 +14,11 @@ from imednet.validation.cache import ValidationSchemaProtocol
 
 from ..decorators import validate_cli_path_segment
 from . import write_helpers as _wh
+from ._prod_guard import (
+    ProdConfirmationRequest,
+    require_prod_confirmation,
+    resolve_cli_write_environment,
+)
 from .args import resolve_study_key
 from .output import print_error
 
@@ -60,6 +65,26 @@ def run_cli_batch_write(
 ) -> None:
     """Resolve schema, run batch write with progress reporting, handle errors, and render summary."""
     no_interactive = bool(getattr(args, "no_interactive", False))
+    if not bool(getattr(args, "dry_run", False)):
+        tier, profile_name, endpoint_display = resolve_cli_write_environment(sdk, args)
+        uses_stdin_payload = (
+            getattr(args, "input_file", None) == "-" or getattr(args, "file", None) == "-"
+        )
+        require_prod_confirmation(
+            ProdConfirmationRequest(
+                tier=tier,
+                action_description=f"live {action_label}",
+                endpoint=endpoint_display,
+                profile_name=profile_name,
+                study_key=getattr(args, "study_key", None),
+                confirm_prod=bool(getattr(args, "confirm_prod", False)),
+                dry_run=False,
+                no_interactive=no_interactive,
+                output_format=getattr(args, "output_format", None),
+                uses_stdin_payload=uses_stdin_payload,
+            )
+        )
+
     total_records = 0
     skipped_count = 0
 
