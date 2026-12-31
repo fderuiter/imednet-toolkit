@@ -1089,8 +1089,11 @@ def test_auth_logout_non_interactive_locked_vault_fails_closed(
         )
         assert res.exit_code == 1
         assert "Configuration Error:" in res.stderr
-        assert "--vault-key" in res.stderr
-        assert "--vault-passphrase" in res.stderr
+        assert "--vault-key-stdin" in res.stderr
+        assert "--vault-passphrase-stdin" in res.stderr
+        assert "IMEDNET_VAULT_KEY" in res.stderr
+        assert "IMEDNET_VAULT_PASSPHRASE" in res.stderr
+        assert "--vault-key/" not in res.stderr
         assert "--all-profiles" in res.stderr
 
     assert vault_path.exists()
@@ -1973,3 +1976,309 @@ def test_auth_status_reports_active_study_in_json_and_text(
     back_item = json.loads(res_back.stdout)["items"][0]
     assert back_item["active_profile"] is None
     assert back_item["active_study"] == "DEMO-STUDY"
+
+
+def test_auth_logout_help_documents_stdin_and_deprecated_vault_flags() -> None:
+    """auth logout --help documents --vault-*-stdin and deprecation notices on plaintext flags."""
+    res = _run_cli(["auth", "logout", "--help"])
+    assert res.exit_code == 0
+    assert "--vault-key-stdin" in res.stdout
+    assert "--vault-passphrase-stdin" in res.stdout
+    assert "Deprecated: Fernet key" in res.stdout
+    assert "Deprecated: Passphrase" in res.stdout
+
+
+def test_auth_logout_stdin_unlock_deprecation_warnings_conflicts_and_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auth logout supports --vault-*-stdin, warns on plaintext flags, rejects conflicts, and redacts errors."""
+    monkeypatch.setenv("IMEDNET_NON_INTERACTIVE", "1")
+    fernet_key = Fernet.generate_key().decode("ascii")
+    vault_pass = "logout-stdin-passphrase-123"  # pragma: allowlist secret
+    uat_creds = Credentials(oidc_token="logout-uat-oidc")  # pragma: allowlist secret
+    prod_creds = Credentials(oidc_token="logout-prod-oidc")  # pragma: allowlist secret
+
+    # 1. --vault-key-stdin unlocks and clears target profile without deprecation warning
+    key_vault = tmp_path / "logout_key_stdin.enc"
+    EncryptedFileCredentialStore(path=key_vault, key=fernet_key, profile="uat").set_credentials(
+        uat_creds
+    )
+    EncryptedFileCredentialStore(path=key_vault, key=fernet_key, profile="prod").set_credentials(
+        prod_creds
+    )
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{fernet_key}\n"))
+    res_key_stdin = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--profile",
+            "uat",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(key_vault),
+            "--vault-key-stdin",
+        ]
+    )
+    assert res_key_stdin.exit_code == 0, res_key_stdin.stderr
+    assert res_key_stdin.stderr == ""
+    assert fernet_key not in res_key_stdin.stdout
+    assert (
+        EncryptedFileCredentialStore(
+            path=key_vault, key=fernet_key, profile="uat"
+        ).get_credentials()
+        is None
+    )
+    assert (
+        EncryptedFileCredentialStore(
+            path=key_vault, key=fernet_key, profile="prod"
+        ).get_credentials()
+        == prod_creds
+    )
+
+    # 2. --vault-passphrase-stdin unlocks and clears target profile without deprecation warning
+    pass_vault = tmp_path / "logout_pass_stdin.enc"
+    EncryptedFileCredentialStore(
+        path=pass_vault, passphrase=vault_pass, profile="uat"
+    ).set_credentials(uat_creds)
+    EncryptedFileCredentialStore(
+        path=pass_vault, passphrase=vault_pass, profile="prod"
+    ).set_credentials(prod_creds)
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{vault_pass}\r\n"))
+    res_pass_stdin = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--profile",
+            "uat",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(pass_vault),
+            "--vault-passphrase-stdin",
+        ]
+    )
+    assert res_pass_stdin.exit_code == 0, res_pass_stdin.stderr
+    assert res_pass_stdin.stderr == ""
+    assert vault_pass not in res_pass_stdin.stdout
+    assert (
+        EncryptedFileCredentialStore(
+            path=pass_vault, passphrase=vault_pass, profile="uat"
+        ).get_credentials()
+        is None
+    )
+
+    # 3. Plaintext --vault-key and --vault-passphrase emit process-listing deprecation warnings
+    res_warn_key = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--profile",
+            "prod",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(key_vault),
+            f"--vault-key={fernet_key}",
+        ]
+    )
+    assert res_warn_key.exit_code == 0, res_warn_key.stderr
+    assert "Warning:" in res_warn_key.stderr
+    assert "--vault-key" in res_warn_key.stderr
+    assert "--vault-key-stdin" in res_warn_key.stderr
+    assert fernet_key not in res_warn_key.stderr
+
+    res_warn_pass = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--profile",
+            "prod",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(pass_vault),
+            "--vault-passphrase",
+            vault_pass,
+        ]
+    )
+    assert res_warn_pass.exit_code == 0, res_warn_pass.stderr
+    assert "Warning:" in res_warn_pass.stderr
+    assert "--vault-passphrase" in res_warn_pass.stderr
+    assert "--vault-passphrase-stdin" in res_warn_pass.stderr
+    assert vault_pass not in res_warn_pass.stderr
+
+    # 4. Conflicting flag + stdin pairs and multiple stdin flags fail cleanly
+    for flag_name, stdin_flag in (
+        ("--vault-key", "--vault-key-stdin"),
+        ("--vault-passphrase", "--vault-passphrase-stdin"),
+    ):
+        monkeypatch.setattr("sys.stdin", io.StringIO("stdin-secret\n"))
+        res_conflict = _run_cli(
+            [
+                "auth",
+                "logout",
+                "--backend",
+                "vault",
+                "--vault-path",
+                str(key_vault),
+                flag_name,
+                "flag-secret",
+                stdin_flag,
+            ]
+        )
+        assert res_conflict.exit_code == 1
+        assert f"Cannot combine {flag_name} with {stdin_flag}" in res_conflict.stderr
+        assert "flag-secret" not in res_conflict.stderr
+
+    res_multi = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(key_vault),
+            "--vault-key-stdin",
+            "--vault-passphrase-stdin",
+        ]
+    )
+    assert res_multi.exit_code == 1
+    assert "Cannot combine multiple stdin secret flags" in res_multi.stderr
+
+    # 5. Empty stdin raises ConfigurationError
+    for stdin_flag, payload in (("--vault-key-stdin", ""), ("--vault-passphrase-stdin", "  \n")):
+        monkeypatch.setattr("sys.stdin", io.StringIO(payload))
+        res_empty = _run_cli(
+            [
+                "auth",
+                "logout",
+                "--backend",
+                "vault",
+                "--vault-path",
+                str(key_vault),
+                stdin_flag,
+            ]
+        )
+        assert res_empty.exit_code == 1
+        assert "Configuration Error:" in res_empty.stderr
+        assert stdin_flag in res_empty.stderr
+
+    # 6. Stdin vault secret is redacted on store failure
+    leaked_stdin_pass = "super-secret-logout-stdin-pass-999"  # pragma: allowlist secret
+    EncryptedFileCredentialStore(path=pass_vault, passphrase=vault_pass).set_credentials(uat_creds)
+
+    def _boom_clear(self: EncryptedFileCredentialStore) -> None:
+        raise RuntimeError(f"logout clear failed for {self._passphrase}")
+
+    monkeypatch.setattr(EncryptedFileCredentialStore, "clear", _boom_clear)
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{leaked_stdin_pass}\n"))
+    res_redact = _run_cli(
+        [
+            "auth",
+            "logout",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(pass_vault),
+            "--vault-passphrase-stdin",
+        ]
+    )
+    assert res_redact.exit_code == 1
+    assert leaked_stdin_pass not in res_redact.stderr
+    assert "********" in res_redact.stderr
+
+
+def test_auth_login_interactive_prompts_confirm_only_for_new_vault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auth login prompts twice when creating a new vault and once when unlocking an existing vault."""
+    vault_path = tmp_path / "interactive_login_vault.enc"
+    vault_pass = "shared-interactive-pass-123"  # pragma: allowlist secret
+    monkeypatch.setattr("imednet.cli.auth.supports_interactive_stdin", lambda: True)
+
+    # 1. New vault prompts twice; mismatch aborts without creating vault
+    mismatch_prompts: list[str] = []
+    mismatch_answers = iter(["first-pass", "second-pass"])
+
+    def _mismatch_getpass(prompt: str) -> str:
+        mismatch_prompts.append(prompt)
+        return next(mismatch_answers)
+
+    monkeypatch.setattr("imednet.cli.auth.getpass.getpass", _mismatch_getpass)
+    res_mismatch = _run_cli(
+        [
+            "auth",
+            "login",
+            "--profile",
+            "uat",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--oidc-token",
+            "uat-oidc-secret",
+        ]
+    )
+    assert res_mismatch.exit_code == 1
+    assert "do not match" in res_mismatch.stderr
+    assert len(mismatch_prompts) == 2
+    assert not vault_path.exists()
+
+    # 2. New vault with matching passphrases prompts twice and writes uat slot
+    new_prompts: list[str] = []
+    new_answers = iter([vault_pass, vault_pass])
+
+    def _new_getpass(prompt: str) -> str:
+        new_prompts.append(prompt)
+        return next(new_answers)
+
+    monkeypatch.setattr("imednet.cli.auth.getpass.getpass", _new_getpass)
+    res_new = _run_cli(
+        [
+            "auth",
+            "login",
+            "--profile",
+            "uat",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--oidc-token",
+            "uat-oidc-secret",
+        ]
+    )
+    assert res_new.exit_code == 0, res_new.stderr
+    assert len(new_prompts) == 2
+    assert vault_path.exists()
+
+    # 3. Existing vault prompts only once and preserves uat while adding prod
+    existing_prompts: list[str] = []
+
+    def _existing_getpass(prompt: str) -> str:
+        existing_prompts.append(prompt)
+        return vault_pass
+
+    monkeypatch.setattr("imednet.cli.auth.getpass.getpass", _existing_getpass)
+    res_existing = _run_cli(
+        [
+            "auth",
+            "login",
+            "--profile",
+            "prod",
+            "--backend",
+            "vault",
+            "--vault-path",
+            str(vault_path),
+            "--oidc-token",
+            "prod-oidc-secret",
+        ]
+    )
+    assert res_existing.exit_code == 0, res_existing.stderr
+    assert len(existing_prompts) == 1
+    assert EncryptedFileCredentialStore(
+        path=vault_path, passphrase=vault_pass, profile="uat"
+    ).get_credentials() == Credentials(oidc_token="uat-oidc-secret")  # pragma: allowlist secret
+    assert EncryptedFileCredentialStore(
+        path=vault_path, passphrase=vault_pass, profile="prod"
+    ).get_credentials() == Credentials(oidc_token="prod-oidc-secret")  # pragma: allowlist secret
