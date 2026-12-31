@@ -363,3 +363,109 @@ async def test_missing_plugin_and_missing_study(
         app.action_open_veeva_sync()
         await settle_pilot(pilot)
         assert isinstance(app.screen, DashboardScreen)
+
+
+async def test_modal_reuses_saved_profile_scoped_credentials_and_opt_in_save(
+    settle_pilot: Settle, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from cryptography.fernet import Fernet
+    from textual.widgets import Checkbox
+
+    vault_file = tmp_path / "veeva-credentials.enc"
+    config_toml = tmp_path / "imednet-config.toml"
+    config_toml.write_text(
+        '[profiles.staging]\nsimulation_mode = true\n\n[profiles.prod]\nsimulation_mode = true\n',
+        encoding="utf-8",
+    )
+    key = Fernet.generate_key().decode("ascii")
+    monkeypatch.setenv("IMEDNET_CONFIG_FILE", str(config_toml))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VEEVA_VAULT_PATH", str(vault_file))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", key)
+    monkeypatch.setenv("IMEDNET_PROFILE", "staging")
+
+    with ImednetSDK(simulation_mode=True) as sdk:
+        vault = SimulatedVault.for_source(veeva.fetch_source(sdk, "DEMO-STUDY"))
+    path = tmp_path / "map.json"
+    veeva.save_config(simulated_config("DEMO-STUDY"), path)
+    used: list[Any] = []
+
+    def connect(_host: str, _vault_id: int, credentials: Any, **_kwargs: Any) -> Any:
+        used.append(credentials)
+        return vault.client()
+
+    monkeypatch.setattr(session_module, "is_simulation_mode_active", lambda _sdk: False)
+    monkeypatch.setattr(session_module, "resolve_config_path", lambda *_a, **_k: path)
+    monkeypatch.setattr(session_module, "VeevaClient", connect)
+
+    # First open: opt in to saving credentials via the checkbox.
+    app = make_app()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle_pilot(pilot)
+        await pilot.press("v")
+        await settle_pilot(pilot)
+        assert app.screen.query_one("#veeva-login").has_class("visible")
+        save_box = app.screen.query_one("#veeva-save-credentials", Checkbox)
+        assert not save_box.has_class("hidden")
+        assert save_box.value is False
+        save_box.value = True
+        await pilot.press("m", "e", "enter", "s", "3", "enter")
+        await settle_pilot(pilot)
+        assert (used[0].username, used[0].password) == ("me", "s3")
+        assert "Saved Vault credentials for this profile." in text(app, "veeva-status")
+        await pilot.press("escape")
+        await settle_pilot(pilot)
+
+        # Second open under same profile: reuses saved credentials without prompting.
+        await pilot.press("v")
+        await settle_pilot(pilot)
+        assert not app.screen.query_one("#veeva-login").has_class("visible")
+        assert (used[1].username, used[1].password) == ("me", "s3")
+        await pilot.press("escape")
+        await settle_pilot(pilot)
+
+        # Switching to a 'prod' profile SDK does NOT reuse 'staging' credentials.
+        monkeypatch.setenv("IMEDNET_PROFILE", "prod")
+        prod_sdk = ImednetSDK(simulation_mode=True)
+        app.push_screen(VeevaSyncModal(prod_sdk, "DEMO-STUDY"))
+        await settle_pilot(pilot)
+        assert app.screen.query_one("#veeva-login").has_class("visible")
+        prod_sdk.close()
+
+
+async def test_modal_redacts_interactive_password_and_session_token_in_errors(
+    settle_pilot: Settle, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+    with ImednetSDK(simulation_mode=True) as sdk:
+        vault = SimulatedVault.for_source(veeva.fetch_source(sdk, "DEMO-STUDY"))
+    path = tmp_path / "map.json"
+    veeva.save_config(simulated_config("DEMO-STUDY"), path)
+
+    interactive_pw = "tui-secret-pw-42"  # noqa: S105  # pragma: allowlist secret
+    runtime_session = "simulated-session"
+
+    def fail_after_login(self: Any, *_args: Any, **_kwargs: Any) -> Any:
+        self.client.login()
+        raise ImednetError(f"Failure leaking {interactive_pw} and {runtime_session}")
+
+    monkeypatch.setattr(session_module, "is_simulation_mode_active", lambda _sdk: False)
+    monkeypatch.setattr(session_module, "resolve_config_path", lambda *_a, **_k: path)
+    monkeypatch.setattr(session_module, "VeevaClient", lambda *_a, **_k: vault.client())
+    monkeypatch.setattr(connector_module.VeevaConnector, "plan", fail_after_login)
+
+    app = make_app()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle_pilot(pilot)
+        await pilot.press("v")
+        await settle_pilot(pilot)
+        app.screen.query_one("#veeva-username", Input).value = "me"
+        pw_input = app.screen.query_one("#veeva-password", Input)
+        pw_input.value = interactive_pw
+        pw_input.focus()
+        await pilot.press("enter")
+        await settle_pilot(pilot)
+        status = text(app, "veeva-status")
+        assert interactive_pw not in status
+        assert runtime_session not in status
+        assert "********" in status

@@ -542,3 +542,147 @@ def test_setup_works_without_permission_to_list_objects(
     code, _, err = run("setup", *flags)
     assert code == 0
     assert "Could not list this Vault's objects: No access." in err
+
+
+# --- veeva auth and secret redaction ---------------------------------------------------------
+
+
+def _run_raw(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
+    capsys.readouterr()
+    code = 0
+    try:
+        cli.app(list(argv))
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else int(exc.code is not None)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_veeva_auth_login_status_logout_and_profile_scoped_sync(
+    capsys: pytest.CaptureFixture[str],
+    run: Run,
+    real_vault: SimulatedVault,
+    mapping: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from cryptography.fernet import Fernet
+
+    vault_file = tmp_path / "veeva-credentials.enc"
+    config_toml = tmp_path / "imednet-config.toml"
+    config_toml.write_text(
+        '[profiles.staging]\nsimulation_mode = true\n\n[profiles.prod]\nsimulation_mode = true\n',
+        encoding="utf-8",
+    )
+    key = Fernet.generate_key().decode("ascii")
+    secret_pw = "vault-super-secret-pw"  # noqa: S105  # pragma: allowlist secret
+
+    monkeypatch.delenv("IMEDNET_VEEVA_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("IMEDNET_CONFIG_FILE", str(config_toml))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "vault")
+    monkeypatch.setenv("IMEDNET_VEEVA_VAULT_PATH", str(vault_file))
+    monkeypatch.setenv("IMEDNET_VAULT_KEY", key)
+    monkeypatch.setenv("IMEDNET_PROFILE", "staging")
+
+    # Save credentials for profile 'staging' via stdin (no secret on command line).
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(f"{secret_pw}\n"))
+    code, out, err = _run_raw(
+        capsys,
+        "veeva",
+        "auth",
+        "login",
+        "--config",
+        mapping,
+        "--username",
+        "staging-user",
+        "--password-stdin",
+        "--format",
+        "json",
+    )
+    assert code == 0, err
+    login_doc = json.loads(out)
+    assert login_doc["resource"] == "veeva_auth"
+    assert login_doc["items"][0]["stored"] is True
+    assert login_doc["items"][0]["profile"] == "staging"
+    assert login_doc["items"][0]["vault_id"] == SIMULATED_VAULT_ID
+    assert secret_pw not in out
+    assert secret_pw not in err
+
+    # Inspect status without exposing secrets.
+    code, out, err = _run_raw(
+        capsys,
+        "veeva",
+        "auth",
+        "status",
+        "--config",
+        mapping,
+        "--format",
+        "json",
+    )
+    assert code == 0, err
+    status_item = json.loads(out)["items"][0]
+    assert status_item["active_source"] == "vault"
+    assert status_item["auth_mode"] == "password"
+    assert status_item["store_state"] == "configured"
+    assert secret_pw not in out
+
+    # Sync under 'staging' reuses stored credentials without prompting.
+    monkeypatch.setattr(veeva_cli, "_can_prompt", lambda _options: False)
+    code, out, err = run("sync", "--config", mapping)
+    assert code == 0, err
+
+    # Switching to 'prod' profile cannot reuse 'staging' credentials.
+    monkeypatch.setenv("IMEDNET_PROFILE", "prod")
+    code, _, err = run("sync", "--config", mapping)
+    assert code == 1
+    assert "imednet veeva auth login" in err
+
+    # Logout clears 'staging' credentials.
+    monkeypatch.setenv("IMEDNET_PROFILE", "staging")
+    code, out, err = _run_raw(
+        capsys,
+        "veeva",
+        "auth",
+        "logout",
+        "--config",
+        mapping,
+        "--format",
+        "json",
+    )
+    assert code == 0, err
+    assert json.loads(out)["items"][0]["cleared"] is True
+    assert not vault_file.exists()
+
+
+def test_cli_redacts_interactive_password_and_runtime_session_token_in_errors(
+    run: Run,
+    real_vault: SimulatedVault,
+    mapping: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from imednet_workflows.veeva import VeevaError
+
+    monkeypatch.delenv("IMEDNET_VEEVA_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+
+    interactive_pw = "interactive-pw-998877"  # noqa: S105  # pragma: allowlist secret
+    runtime_session = "simulated-session"
+
+    answer(monkeypatch, "me")
+    monkeypatch.setattr(veeva_cli.getpass, "getpass", lambda _prompt: interactive_pw)
+
+    def boom(self: Any, *_args: Any, **_kwargs: Any) -> Any:
+        # Force login so runtime_session is acquired, then leak both secrets in error text.
+        self.client.login()
+        raise VeevaError(f"Simulated failure leaking {interactive_pw} and {runtime_session}")
+
+    monkeypatch.setattr("imednet_workflows.veeva.connector.VeevaConnector.plan", boom)
+
+    code, out, err = run("sync", "--config", mapping)
+    assert code == 1
+    combined = out + err
+    assert interactive_pw not in combined
+    assert runtime_session not in combined
+    assert "********" in combined
