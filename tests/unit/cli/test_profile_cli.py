@@ -2413,3 +2413,188 @@ def test_studies_status_clear_and_profile_clear_profiled_workflow(
     res_clear_profile_again = runner.invoke(cli.app, ["profile", "clear"])
     assert res_clear_profile_again.exit_code == 0, res_clear_profile_again.stderr
     assert "No active profile is set." in res_clear_profile_again.stdout
+
+
+def test_studies_clear_syncs_session_state_profiled_unprofiled_and_session_only(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """studies clear removes session.json studies for profiled, unprofiled, and session-only cases."""
+    from imednet.cli.utils.profiles import SESSION_FILE_ENV, SessionStateStore
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    session_path = tmp_path / "session.json"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(SESSION_FILE_ENV, str(session_path))
+    monkeypatch.chdir(tmp_path)
+
+    # Setup profiled uat with study in both config.toml and session.json, plus unrelated prod study
+    res_add = runner.invoke(
+        cli.app,
+        ["profile", "add", "uat", "--simulation-mode", "--study-key", "UAT-1", "--use"],
+    )
+    assert res_add.exit_code == 0, res_add.stderr
+    store = SessionStateStore(session_path)
+    store.record_active_study("prod", "PROD-1")
+    store.record_active_study("uat", "UAT-1")
+
+    # 1. Profiled studies clear removes study from both config.toml and session.json
+    res_clear = runner.invoke(cli.app, ["studies", "clear"])
+    assert res_clear.exit_code == 0, res_clear.stderr
+    assert "Cleared active study 'UAT-1' for profile 'uat'." in res_clear.stdout
+    assert load_config_registry().profiles["uat"].study_key is None
+    assert store.load().study_for("uat") is None
+    assert store.load().study_for("prod") == "PROD-1"
+
+    res_status = runner.invoke(cli.app, ["studies", "status", "--format", "json"])
+    assert res_status.exit_code == 0, res_status.stderr
+    assert json.loads(res_status.stdout)["study_key"] is None
+    assert json.loads(res_status.stdout)["source"] == "none"
+
+    # 2. Profiled studies clear when study exists only in session.json (e.g. set via TUI)
+    store.record_active_study("uat", "TUI-UAT-ONLY")
+    res_clear_session_only = runner.invoke(cli.app, ["studies", "clear"])
+    assert res_clear_session_only.exit_code == 0, res_clear_session_only.stderr
+    assert "Cleared active study 'TUI-UAT-ONLY' for profile 'uat'." in res_clear_session_only.stdout
+    assert store.load().study_for("uat") is None
+    assert store.load().study_for("prod") == "PROD-1"
+
+    res_status_after = runner.invoke(cli.app, ["studies", "status", "--format", "json"])
+    assert res_status_after.exit_code == 0, res_status_after.stderr
+    assert json.loads(res_status_after.stdout)["study_key"] is None
+    assert json.loads(res_status_after.stdout)["source"] == "none"
+
+    # 3. Unprofiled studies clear when study exists only in session.json
+    res_prof_clear = runner.invoke(cli.app, ["profile", "clear"])
+    assert res_prof_clear.exit_code == 0, res_prof_clear.stderr
+    store.record_active_study("default", "TUI-DEFAULT-ONLY")
+    store.clear_active_profile()
+
+    res_clear_default = runner.invoke(cli.app, ["studies", "clear"])
+    assert res_clear_default.exit_code == 0, res_clear_default.stderr
+    assert "Cleared active study 'TUI-DEFAULT-ONLY'." in res_clear_default.stdout
+    assert store.load().study_for("default") is None
+    assert store.load().study_for("prod") == "PROD-1"
+
+    res_status_default = runner.invoke(cli.app, ["studies", "status", "--format", "json"])
+    assert res_status_default.exit_code == 0, res_status_default.stderr
+    assert json.loads(res_status_default.stdout)["study_key"] is None
+    assert json.loads(res_status_default.stdout)["source"] == "none"
+
+
+def test_profile_clear_and_remove_sync_session_state_and_preserve_other_profiles(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """profile clear and profile remove synchronize SessionStateStore without touching other profiles."""
+    from imednet.cli.utils.profiles import SESSION_FILE_ENV, SessionStateStore
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    session_path = tmp_path / "session.json"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(SESSION_FILE_ENV, str(session_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+    monkeypatch.chdir(tmp_path)
+
+    for name in ("uat", "prod", "staging"):
+        res = runner.invoke(cli.app, ["profile", "add", name, "--simulation-mode"])
+        assert res.exit_code == 0, res.stderr
+
+    assert runner.invoke(cli.app, ["profile", "use", "uat"]).exit_code == 0
+
+    store = SessionStateStore(session_path)
+    store.record_active_study("prod", "PROD-1")
+    store.record_batches("prod", "PROD-1", ["B-PROD"])
+    store.record_active_study("staging", "STAGING-1")
+    store.record_batches("staging", "STAGING-1", ["B-STAGING"])
+    store.record_active_study("uat", "UAT-1")
+    store.record_batches("uat", "UAT-1", ["B-UAT"])
+
+    # 1. profile clear clears active_profile in config.toml and session.json, preserving studies/batches
+    res_clear = runner.invoke(cli.app, ["profile", "clear"])
+    assert res_clear.exit_code == 0, res_clear.stderr
+    assert load_config_registry().active_profile is None
+    state_after_clear = store.load()
+    assert state_after_clear.active_profile is None
+    assert state_after_clear.study_by_profile == {
+        "prod": "PROD-1",
+        "staging": "STAGING-1",
+        "uat": "UAT-1",
+    }
+    assert state_after_clear.batches_for("uat", "UAT-1") == ["B-UAT"]
+
+    # Unprofiled studies status must not resurrect UAT-1 after profile clear
+    res_status = runner.invoke(cli.app, ["studies", "status", "--format", "json"])
+    assert res_status.exit_code == 0, res_status.stderr
+    assert json.loads(res_status.stdout)["study_key"] is None
+    assert json.loads(res_status.stdout)["source"] == "none"
+
+    # 2. profile remove on active profile removes active_profile, study_by_profile, and batches_by_profile
+    assert runner.invoke(cli.app, ["profile", "use", "uat"]).exit_code == 0
+    assert store.load().active_profile == "uat"
+
+    res_rm_uat = runner.invoke(cli.app, ["profile", "remove", "uat"])
+    assert res_rm_uat.exit_code == 0, res_rm_uat.stderr
+    state_after_rm_uat = store.load()
+    assert state_after_rm_uat.active_profile is None
+    assert "uat" not in state_after_rm_uat.study_by_profile
+    assert "uat" not in state_after_rm_uat.batches_by_profile
+    assert state_after_rm_uat.study_for("prod") == "PROD-1"
+    assert state_after_rm_uat.batches_for("prod", "PROD-1") == ["B-PROD"]
+
+    # 3. profile remove on inactive profile preserves active_profile
+    assert runner.invoke(cli.app, ["profile", "use", "prod", "--confirm-prod"]).exit_code == 0
+    res_rm_staging = runner.invoke(cli.app, ["profile", "remove", "staging"])
+    assert res_rm_staging.exit_code == 0, res_rm_staging.stderr
+    state_after_rm_staging = store.load()
+    assert state_after_rm_staging.active_profile == "prod"
+    assert "staging" not in state_after_rm_staging.study_by_profile
+    assert "staging" not in state_after_rm_staging.batches_by_profile
+    assert state_after_rm_staging.study_for("prod") == "PROD-1"
+    assert state_after_rm_staging.batches_for("prod", "PROD-1") == ["B-PROD"]
+
+
+def test_cli_clear_and_remove_tolerate_readonly_session_state_store(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Read-only SessionStateStore OSErrors never break studies clear, profile clear, or profile remove."""
+    from imednet.cli.utils.profiles import SESSION_FILE_ENV, SessionStateStore
+
+    _clear_env(monkeypatch)
+    cfg_path = tmp_path / "config.toml"
+    session_path = tmp_path / "session.json"
+    monkeypatch.setenv(CONFIG_FILE_ENV, str(cfg_path))
+    monkeypatch.setenv(SESSION_FILE_ENV, str(session_path))
+    monkeypatch.setenv("IMEDNET_CREDENTIAL_BACKEND", "none")
+    monkeypatch.chdir(tmp_path)
+
+    res_add = runner.invoke(
+        cli.app,
+        ["profile", "add", "uat", "--simulation-mode", "--study-key", "UAT-1", "--use"],
+    )
+    assert res_add.exit_code == 0, res_add.stderr
+
+    def _raise_study(self: SessionStateStore, _profile: str | None = None) -> str | None:
+        raise PermissionError("read-only session file")
+
+    def _raise_profile(self: SessionStateStore) -> str | None:
+        raise PermissionError("read-only session file")
+
+    def _raise_remove(self: SessionStateStore, _profile: str) -> bool:
+        raise PermissionError("read-only session file")
+
+    monkeypatch.setattr(SessionStateStore, "clear_active_study", _raise_study)
+    monkeypatch.setattr(SessionStateStore, "clear_active_profile", _raise_profile)
+    monkeypatch.setattr(SessionStateStore, "remove_profile", _raise_remove)
+
+    res_clear_study = runner.invoke(cli.app, ["studies", "clear"])
+    assert res_clear_study.exit_code == 0, res_clear_study.stderr
+    assert load_config_registry().profiles["uat"].study_key is None
+
+    res_clear_profile = runner.invoke(cli.app, ["profile", "clear"])
+    assert res_clear_profile.exit_code == 0, res_clear_profile.stderr
+    assert load_config_registry().active_profile is None
+
+    res_remove = runner.invoke(cli.app, ["profile", "remove", "uat"])
+    assert res_remove.exit_code == 0, res_remove.stderr
+    assert load_config_registry().get("uat") is None
