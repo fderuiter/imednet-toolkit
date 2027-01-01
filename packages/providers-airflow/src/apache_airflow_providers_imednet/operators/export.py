@@ -14,7 +14,7 @@ from urllib.parse import quote_plus, urlsplit
 from imednet import ImednetSDK
 from imednet.spi import sink_base
 from imednet.spi.sinks import redact_uri
-from imednet.spi.utils import redact_sensitive_text
+from imednet.spi.utils import extract_sdk_profile, redact_sensitive_text
 
 from .. import export
 from .._airflow_compat import AirflowException, BaseOperator, Context
@@ -1142,7 +1142,9 @@ class ImednetExportOperator(BaseOperator):
                     raw_run_id = context.get("run_id") or context.get("ts_nodash")
                     if isinstance(raw_run_id, str) and raw_run_id.strip():
                         run_token = f"{raw_run_id.strip()}/{uuid.uuid4().hex[:8]}"
-                conn_profile = self._connection_checkpoint_profile()
+                conn_profile = extract_sdk_profile(sdk)
+                if conn_profile is None:
+                    conn_profile = self._connection_checkpoint_profile()
                 default_sink_stream = self._default_airflow_stream_name(
                     dest,
                     sink_prefix=True,

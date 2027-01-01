@@ -2004,3 +2004,169 @@ def test_job_trigger_default_study_key_async_resolution_and_validation(monkeypat
         assert "super-secret-value" not in secret_events[0].payload["message"]
 
     asyncio.run(_run())
+
+
+def test_imednet_hook_connection_profile_propagation_sync_async_and_env_fallback(
+    monkeypatch,
+    tmp_path,
+):
+    """ImednetHook sets connection-scoped profile for get_conn, get_async_conn, and env fallback."""
+    import asyncio
+    from types import SimpleNamespace
+
+    _setup_airflow(monkeypatch)
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    from apache_airflow_providers_imednet._connection_profile import derive_connection_profile
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+    from imednet.spi.utils import extract_sdk_profile
+
+    empty_config = tmp_path / "empty_config.toml"
+    empty_config.write_text("", encoding="utf-8")
+    monkeypatch.setenv("IMEDNET_CONFIG_FILE", str(empty_config))
+    monkeypatch.delenv("IMEDNET_PROFILE", raising=False)
+
+    conn = SimpleNamespace(
+        login="KEY",
+        password="SEC",  # pragma: allowlist secret
+        extra_dejson={"base_url": "https://edc.example.invalid"},
+    )
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: conn),
+    )
+
+    async def _aget_conn(cls, cid):
+        _ = (cls, cid)
+        return conn
+
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "aget_connection",
+        classmethod(_aget_conn),
+        raising=False,
+    )
+
+    # 1. Default, blank, and unset connection IDs keep profile=None
+    for raw_conn_id in ("imednet_default", "", "   ", None):
+        hook = ImednetHook(imednet_conn_id=raw_conn_id)  # type: ignore[arg-type]
+        sdk = hook.get_conn()
+        try:
+            assert sdk.config.profile is None
+            assert extract_sdk_profile(sdk) is None
+        finally:
+            sdk.close()
+
+        async def _assert_none(h=hook) -> None:
+            async_sdk = await h.get_async_conn()
+            try:
+                assert async_sdk.config.profile is None
+                assert extract_sdk_profile(async_sdk) is None
+            finally:
+                await async_sdk.aclose()
+
+        asyncio.run(_assert_none())
+
+    # 2. Clean and special-character non-default connections propagate deterministic profiles
+    expected_special = derive_connection_profile("sponsor/uat.1")
+    assert expected_special is not None
+    assert expected_special.startswith("sponsor_uat_1_")
+    assert expected_special != derive_connection_profile("sponsor_uat_1")
+
+    for conn_id, expected in (
+        ("imednet_uat", "imednet_uat"),
+        ("sponsor/uat.1", expected_special),
+    ):
+        hook = ImednetHook(imednet_conn_id=conn_id)
+        sdk = hook.get_conn()
+        try:
+            assert sdk.config.profile == expected
+            assert extract_sdk_profile(sdk) == expected
+        finally:
+            sdk.close()
+
+        async def _assert_profile(h=hook, exp=expected) -> None:
+            async_sdk = await h.get_async_conn()
+            try:
+                assert async_sdk.config.profile == exp
+                assert extract_sdk_profile(async_sdk) == exp
+            finally:
+                await async_sdk.aclose()
+
+        asyncio.run(_assert_profile())
+
+    # 3. allow_env_fallback=True applies connection profile after load_config when config.profile is None
+    monkeypatch.setenv("IMEDNET_API_KEY", "ENV_KEY")
+    monkeypatch.setenv("IMEDNET_SECURITY_KEY", "ENV_SEC")  # pragma: allowlist secret
+    monkeypatch.setenv("IMEDNET_BASE_URL", "https://env.example.invalid")
+
+    empty_conn = SimpleNamespace(login=None, password=None, extra_dejson={})
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "get_connection",
+        classmethod(lambda cls, cid: empty_conn),
+    )
+
+    async def _aget_empty_conn(cls, cid):
+        _ = (cls, cid)
+        return empty_conn
+
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "aget_connection",
+        classmethod(_aget_empty_conn),
+        raising=False,
+    )
+
+    env_special_hook = ImednetHook(imednet_conn_id="sponsor/uat.1", allow_env_fallback=True)
+    env_sdk = env_special_hook.get_conn()
+    try:
+        assert env_sdk.config.profile == expected_special
+        assert extract_sdk_profile(env_sdk) == expected_special
+    finally:
+        env_sdk.close()
+
+    async def _assert_env_async() -> None:
+        async_sdk = await env_special_hook.get_async_conn()
+        try:
+            assert async_sdk.config.profile == expected_special
+            assert extract_sdk_profile(async_sdk) == expected_special
+        finally:
+            await async_sdk.aclose()
+
+    asyncio.run(_assert_env_async())
+
+    env_default_sdk = ImednetHook(
+        imednet_conn_id="imednet_default", allow_env_fallback=True
+    ).get_conn()
+    try:
+        assert env_default_sdk.config.profile is None
+    finally:
+        env_default_sdk.close()
+
+    # 4. allow_env_fallback=True preserves an active profile resolved by load_config from config.toml
+    profiled_env = tmp_path / "toml_prod.env"
+    profiled_env.write_text(
+        "IMEDNET_API_KEY=TOML_KEY\nIMEDNET_SECURITY_KEY=TOML_SEC\n",  # pragma: allowlist secret
+        encoding="utf-8",
+    )
+    profiled_config = tmp_path / "profiled_config.toml"
+    profiled_config.write_text(
+        'active_profile = "toml_prod"\n\n'
+        "[profiles.toml_prod]\n"
+        'base_url = "https://toml-prod.example.invalid"\n'
+        f'env_file = "{profiled_env.as_posix()}"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("IMEDNET_CONFIG_FILE", str(profiled_config))
+
+    env_profiled_sdk = ImednetHook(
+        imednet_conn_id="imednet_uat", allow_env_fallback=True
+    ).get_conn()
+    try:
+        assert env_profiled_sdk.config.profile == "toml_prod"
+        assert extract_sdk_profile(env_profiled_sdk) == "toml_prod"
+    finally:
+        env_profiled_sdk.close()

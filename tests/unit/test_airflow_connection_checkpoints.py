@@ -470,3 +470,141 @@ def test_seed_pre_upgrade_watermark_isolates_non_default_connections() -> None:
     )
     assert seeded_by_form is None
     by_form_prov.set_last_timestamp.assert_not_called()
+
+
+def test_hook_sdk_profile_isolates_resolve_effective_profile_from_ambient_config_toml(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Hook-built SDKs isolate resolve_effective_profile from ambient config.toml active_profile."""
+    import asyncio
+
+    import airflow.sdk.bases.hook as hooks_base
+
+    from apache_airflow_providers_imednet._connection_profile import derive_connection_profile
+    from apache_airflow_providers_imednet.hooks import ImednetHook
+    from imednet.spi.utils import extract_sdk_profile
+    from imednet_workflows._store_paths import resolve_effective_profile
+
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        'active_profile = "ambient_prod"\n\n'
+        "[profiles.ambient_prod]\n"
+        'base_url = "https://ambient.example.invalid"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("IMEDNET_CONFIG_FILE", str(config_path))
+    monkeypatch.delenv("IMEDNET_PROFILE", raising=False)
+
+    # Confirm ambient config.toml is active when no SDK profile is supplied
+    assert resolve_effective_profile(None) == "ambient_prod"
+
+    conn = SimpleNamespace(
+        login="CONN_KEY",
+        password="CONN_SEC",  # pragma: allowlist secret
+        extra_dejson={"base_url": "https://uat.example.invalid"},
+    )
+    monkeypatch.setattr(hooks_base.BaseHook, "get_connection", classmethod(lambda cls, cid: conn))
+
+    async def _aget_conn(cls: Any, cid: str) -> Any:
+        _ = (cls, cid)
+        return conn
+
+    monkeypatch.setattr(
+        hooks_base.BaseHook,
+        "aget_connection",
+        classmethod(_aget_conn),
+        raising=False,
+    )
+
+    # Default connection preserves profile=None
+    default_sdk = ImednetHook("imednet_default").get_conn()
+    try:
+        assert default_sdk.config.profile is None
+        assert extract_sdk_profile(default_sdk) is None
+    finally:
+        default_sdk.close()
+
+    # Non-default connection isolates resolve_effective_profile from ambient config.toml
+    uat_sdk = ImednetHook("imednet_uat").get_conn()
+    try:
+        assert uat_sdk.config.profile == "imednet_uat"
+        assert extract_sdk_profile(uat_sdk) == "imednet_uat"
+        assert resolve_effective_profile(None, sdk=uat_sdk) == "imednet_uat"
+    finally:
+        uat_sdk.close()
+
+    # Special-character non-default connection isolates both sync and async SDKs identically
+    expected_special = derive_connection_profile("sponsor/uat.1")
+    assert expected_special is not None
+    assert expected_special.startswith("sponsor_uat_1_")
+
+    special_hook = ImednetHook("sponsor/uat.1")
+    special_sdk = special_hook.get_conn()
+    try:
+        assert special_sdk.config.profile == expected_special
+        assert resolve_effective_profile(None, sdk=special_sdk) == expected_special
+    finally:
+        special_sdk.close()
+
+    async def _check_async() -> None:
+        async_sdk = await special_hook.get_async_conn()
+        try:
+            assert async_sdk.config.profile == expected_special
+            assert extract_sdk_profile(async_sdk) == expected_special
+            assert resolve_effective_profile(None, sdk=async_sdk) == expected_special
+        finally:
+            await async_sdk.aclose()
+
+    asyncio.run(_check_async())
+
+
+def test_export_operator_execute_prefers_sdk_profile_and_falls_back_for_mocked_sdk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ImednetExportOperator.execute prefers extract_sdk_profile(sdk) and falls back when omitted."""
+    from apache_airflow_providers_imednet.operators import export as export_ops
+    from apache_airflow_providers_imednet.operators.export import ImednetExportOperator
+    from imednet.spi import sink_base
+
+    captured_profiles: list[str | None] = []
+
+    def _fake_run_streaming_export(
+        sdk: Any,
+        study_key: str,
+        sink: Any,
+        config: Any,
+        **kwargs: Any,
+    ) -> None:
+        _ = (sdk, study_key, sink, config)
+        captured_profiles.append(kwargs.get("state_profile"))
+
+    monkeypatch.setattr(sink_base, "run_streaming_export", _fake_run_streaming_export)
+
+    def _run_with_sdk(sdk: Any, *, conn_id: str) -> str | None:
+        captured_profiles.clear()
+        hook_inst = MagicMock(
+            get_sdk_client=MagicMock(return_value=sdk),
+            get_base_url=MagicMock(return_value="https://edc.example.invalid"),
+        )
+        monkeypatch.setattr(export_ops, "ImednetHook", MagicMock(return_value=hook_inst))
+        op = ImednetExportOperator(
+            task_id="export_sf",
+            study_key="STUDY1",
+            destination="snowflake",
+            incremental=True,
+            imednet_conn_id=conn_id,
+        )
+        monkeypatch.setattr(op, "_resolve_sink", lambda cfg, sdk=None: _RecordingSyncSink(cfg))
+        op.execute({"dag_id": "clin_dag"})
+        assert len(captured_profiles) == 1
+        return captured_profiles[0]
+
+    # 1. SDK carrying an explicit profile is preferred over connection-derived profile
+    sdk_with_profile = SimpleNamespace(profile="sdk_owned_profile", close=lambda: None)
+    assert _run_with_sdk(sdk_with_profile, conn_id="imednet_uat") == "sdk_owned_profile"
+
+    # 2. Mocked SDK without profile falls back to _connection_checkpoint_profile()
+    mocked_sdk = MagicMock()
+    assert _run_with_sdk(mocked_sdk, conn_id="imednet_uat") == "imednet_uat"
+    assert _run_with_sdk(mocked_sdk, conn_id="imednet_default") is None
