@@ -516,15 +516,21 @@ class AsyncMultiStudyOrchestrator:
             ]
 
         if self._profile_sdks is not None:
-            resolved: list[StudyTarget] = []
-            for profile, profile_sdk in self._profile_sdks.items():
-                study_keys = await _fetch_study_keys_async(profile_sdk)
+            semaphore = asyncio.Semaphore(self._max_workers)
+
+            async def _discover_profile_targets(
+                profile: str,
+                profile_sdk: AsyncImednetFacade,
+            ) -> list[StudyTarget]:
+                async with semaphore:
+                    study_keys = await _fetch_study_keys_async(profile_sdk)
                 gov_target: Any = (
                     profile_sdk.sync_sdk
                     if isinstance(profile_sdk, SyncToAsyncFacadeAdapter)
                     else profile_sdk
                 )
                 base_url = extract_sdk_base_url(gov_target)
+                profile_targets: list[StudyTarget] = []
                 for study_key in study_keys:
                     candidate = StudyTarget(
                         study_key=study_key,
@@ -532,8 +538,17 @@ class AsyncMultiStudyOrchestrator:
                         base_url=base_url,
                     )
                     if _matches_target_filters(candidate, whitelist, blacklist):
-                        resolved.append(candidate)
-            return resolved
+                        profile_targets.append(candidate)
+                return profile_targets
+
+            per_profile_targets = await asyncio.gather(
+                *(
+                    _discover_profile_targets(profile, profile_sdk)
+                    for profile, profile_sdk in self._profile_sdks.items()
+                ),
+                return_exceptions=False,
+            )
+            return [target for group in per_profile_targets for target in group]
 
         if self._sdk is not None:
             active_studies = await self.resolve_active_studies(
@@ -805,8 +820,12 @@ class MultiStudyOrchestrator:
             if not validated_sync_sdks and profile_resolver is None:
                 raise ValueError("'sdks' mapping must not be empty.")
             self._profile_sdks = validated_sync_sdks
+            offload_discovery = len(validated_sync_sdks) > 1
             adapted_sdks = {
-                profile: SyncToAsyncFacadeAdapter(profile_sdk, offload_threads=False)
+                profile: SyncToAsyncFacadeAdapter(
+                    profile_sdk,
+                    offload_threads=offload_discovery,
+                )
                 for profile, profile_sdk in validated_sync_sdks.items()
             }
 

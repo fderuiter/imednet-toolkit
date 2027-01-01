@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import stat
 import sys
+import threading
 import types
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
@@ -1689,3 +1691,209 @@ async def test_orchestrator_origin_mismatch_fails_fast_and_allows_equivalent_ori
     assert equiv_results["sponsor_a:STUDY-001"]["status"] == "SUCCESS"
     assert equiv_results["sponsor_a:STUDY-002"]["status"] == "SUCCESS"
     sync_sdk.close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_async_orchestrator_parallel_profile_discovery_bounds_order_and_duplicates() -> None:
+    """AsyncMultiStudyOrchestrator discovers profiles concurrently within max_workers and preserves order."""
+    max_workers = 2
+    active = 0
+    peak_active = 0
+    two_concurrent = asyncio.Event()
+    release_first_wave = asyncio.Event()
+
+    def _make_delayed_async_sdk(
+        *,
+        profile: str,
+        studies: list[str],
+        base_url: str,
+        wait_for_release: bool = False,
+    ) -> MagicMock:
+        sdk = _make_async_sdk(studies=studies, base_url=base_url)
+
+        async def _list() -> list[Study]:
+            nonlocal active, peak_active
+            active += 1
+            peak_active = max(peak_active, active)
+            if active >= max_workers:
+                two_concurrent.set()
+            try:
+                if wait_for_release:
+                    await asyncio.wait_for(two_concurrent.wait(), timeout=5.0)
+                    await asyncio.wait_for(release_first_wave.wait(), timeout=5.0)
+                else:
+                    await asyncio.sleep(0)
+                return [Study(study_key=s) for s in studies]
+            finally:
+                active -= 1
+
+        sdk.studies.list = _list
+        return sdk
+
+    # sponsor_a waits until sponsor_b is also in flight, proving concurrent overlap;
+    # sponsor_b finishes before sponsor_a, proving deterministic insertion ordering.
+    sdk_a = _make_delayed_async_sdk(
+        profile="sponsor_a",
+        studies=["STUDY-001", "STUDY-A"],
+        base_url="https://a.imednetapi.com",
+        wait_for_release=True,
+    )
+    sdk_b = _make_delayed_async_sdk(
+        profile="sponsor_b",
+        studies=["STUDY-001", "STUDY-B"],
+        base_url="https://b.imednetapi.com",
+        wait_for_release=False,
+    )
+    sdk_c = _make_delayed_async_sdk(
+        profile="sponsor_c",
+        studies=["STUDY-001", "STUDY-C"],
+        base_url="https://c.imednetapi.com",
+        wait_for_release=False,
+    )
+
+    orchestrator = AsyncMultiStudyOrchestrator(
+        sdks={"sponsor_a": sdk_a, "sponsor_b": sdk_b, "sponsor_c": sdk_c},
+        max_workers=max_workers,
+    )
+
+    async def _release_when_concurrent() -> None:
+        await asyncio.wait_for(two_concurrent.wait(), timeout=5.0)
+        # Allow a loop turn so any unguarded third task would have entered if not bounded.
+        await asyncio.sleep(0.02)
+        release_first_wave.set()
+
+    releaser = asyncio.create_task(_release_when_concurrent())
+    try:
+        targets = await orchestrator.resolve_study_targets()
+    finally:
+        await releaser
+
+    assert peak_active == max_workers
+    assert [(t.profile, t.study_key, t.base_url) for t in targets] == [
+        ("sponsor_a", "STUDY-001", "https://a.imednetapi.com"),
+        ("sponsor_a", "STUDY-A", "https://a.imednetapi.com"),
+        ("sponsor_b", "STUDY-001", "https://b.imednetapi.com"),
+        ("sponsor_b", "STUDY-B", "https://b.imednetapi.com"),
+        ("sponsor_c", "STUDY-001", "https://c.imednetapi.com"),
+        ("sponsor_c", "STUDY-C", "https://c.imednetapi.com"),
+    ]
+
+    # Verify whitelist/blacklist filtering preserves profile order and duplicate study_keys.
+    active = 0
+    peak_active = 0
+    two_concurrent.clear()
+    release_first_wave.set()
+    filtered = await orchestrator.resolve_study_targets(
+        whitelist={"STUDY-001", "sponsor_c:STUDY-C"}
+    )
+    assert [(t.profile, t.study_key) for t in filtered] == [
+        ("sponsor_a", "STUDY-001"),
+        ("sponsor_b", "STUDY-001"),
+        ("sponsor_c", "STUDY-001"),
+        ("sponsor_c", "STUDY-C"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_async_orchestrator_parallel_profile_discovery_propagates_exceptions() -> None:
+    """AsyncMultiStudyOrchestrator propagates discovery exceptions immediately."""
+    sdk_ok = _make_async_sdk(studies=["STUDY-001"], base_url="https://a.imednetapi.com")
+    sdk_fail = _make_async_sdk(studies=[], base_url="https://b.imednetapi.com")
+    sdk_fail.studies.list = AsyncMock(side_effect=RuntimeError("profile b discovery failed"))
+
+    orchestrator = AsyncMultiStudyOrchestrator(
+        sdks={"sponsor_a": sdk_ok, "sponsor_b": sdk_fail},
+        max_workers=2,
+    )
+
+    with pytest.raises(RuntimeError, match="profile b discovery failed"):
+        await orchestrator.resolve_study_targets()
+
+
+def test_sync_orchestrator_parallel_profile_discovery_bounds_order_and_exceptions() -> None:
+    """MultiStudyOrchestrator offloads multi-profile discovery concurrently and respects max_workers."""
+    max_workers = 2
+    lock = threading.Lock()
+    active = 0
+    peak_active = 0
+    concurrent_barrier = threading.Barrier(max_workers, timeout=5.0)
+
+    def _make_blocking_sync_sdk(
+        *,
+        studies: list[str],
+        base_url: str,
+        use_barrier: bool,
+    ) -> MagicMock:
+        sdk = _make_sync_sdk(studies=studies, base_url=base_url)
+
+        def _list() -> list[Study]:
+            nonlocal active, peak_active
+            with lock:
+                active += 1
+                peak_active = max(peak_active, active)
+            try:
+                if use_barrier:
+                    concurrent_barrier.wait()
+                return [Study(study_key=s) for s in studies]
+            finally:
+                with lock:
+                    active -= 1
+
+        sdk.studies.list.side_effect = _list
+        return sdk
+
+    # sponsor_a and sponsor_b both wait on a 2-party Barrier; this can only succeed
+    # if MultiStudyOrchestrator offloads their blocking studies.list() calls concurrently.
+    sdk_a = _make_blocking_sync_sdk(
+        studies=["STUDY-001", "STUDY-A"],
+        base_url="https://a.imednetapi.com",
+        use_barrier=True,
+    )
+    sdk_b = _make_blocking_sync_sdk(
+        studies=["STUDY-001", "STUDY-B"],
+        base_url="https://b.imednetapi.com",
+        use_barrier=True,
+    )
+    sdk_c = _make_blocking_sync_sdk(
+        studies=["STUDY-001", "STUDY-C"],
+        base_url="https://c.imednetapi.com",
+        use_barrier=False,
+    )
+
+    orchestrator = MultiStudyOrchestrator(
+        sdks={"sponsor_a": sdk_a, "sponsor_b": sdk_b, "sponsor_c": sdk_c},
+        max_workers=max_workers,
+    )
+    targets = orchestrator.resolve_study_targets()
+
+    assert peak_active == max_workers
+    assert [(t.profile, t.study_key, t.base_url) for t in targets] == [
+        ("sponsor_a", "STUDY-001", "https://a.imednetapi.com"),
+        ("sponsor_a", "STUDY-A", "https://a.imednetapi.com"),
+        ("sponsor_b", "STUDY-001", "https://b.imednetapi.com"),
+        ("sponsor_b", "STUDY-B", "https://b.imednetapi.com"),
+        ("sponsor_c", "STUDY-001", "https://c.imednetapi.com"),
+        ("sponsor_c", "STUDY-C", "https://c.imednetapi.com"),
+    ]
+
+    # Single-SDK and single-profile orchestrators keep offload_threads=False.
+    single_sdk_orch = MultiStudyOrchestrator(_make_sync_sdk(studies=["STUDY-001"]))
+    assert single_sdk_orch._adapter is not None
+    assert single_sdk_orch._adapter._offload_threads is False
+
+    single_profile_orch = MultiStudyOrchestrator(
+        sdks={"only_profile": _make_sync_sdk(studies=["STUDY-001"])}
+    )
+    adapted_only = single_profile_orch._async_orchestrator.profile_sdks["only_profile"]
+    assert getattr(adapted_only, "_offload_threads", None) is False
+
+    # Discovery exception in any sync profile propagates immediately.
+    sdk_ok = _make_sync_sdk(studies=["STUDY-001"], base_url="https://a.imednetapi.com")
+    sdk_fail = _make_sync_sdk(studies=[], base_url="https://b.imednetapi.com")
+    sdk_fail.studies.list.side_effect = RuntimeError("sync profile b discovery failed")
+    failing_orch = MultiStudyOrchestrator(
+        sdks={"sponsor_a": sdk_ok, "sponsor_b": sdk_fail},
+        max_workers=2,
+    )
+    with pytest.raises(RuntimeError, match="sync profile b discovery failed"):
+        failing_orch.resolve_study_targets()
