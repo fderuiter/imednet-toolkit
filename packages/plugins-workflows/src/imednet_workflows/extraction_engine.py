@@ -50,6 +50,17 @@ _RECORD_FIELD_MAP: dict[str, str] = {name: name for name in Record.model_fields}
 for _name, _field in Record.model_fields.items():
     if _field.alias:
         _RECORD_FIELD_MAP[_field.alias] = _name
+for _name, _computed_field in Record.model_computed_fields.items():
+    _RECORD_FIELD_MAP[_name] = _name
+    if _computed_field.alias:
+        _RECORD_FIELD_MAP[_computed_field.alias] = _name
+
+_RECORD_PROPERTY_NAMES: frozenset[str] = frozenset(
+    name
+    for cls in Record.__mro__
+    for name, attr in cls.__dict__.items()
+    if isinstance(attr, property)
+)
 
 
 class ExtractionResult(BaseModel):
@@ -108,8 +119,16 @@ class _LazyRecordPayload(dict[str, Any]):
         """Populate the dictionary from the record model if not already done."""
         if not self._populated:
             self._populated = True
-            self.update(self._record.model_dump(by_alias=False))
-            self.update(self._record.model_dump(by_alias=True))
+            dumped = self._record.model_dump(by_alias=True)
+            self.update(dumped)
+            record_cls = type(self._record)
+            for name, field in record_cls.model_fields.items():
+                alias = field.serialization_alias or field.alias
+                if name not in self and alias and alias in dumped:
+                    self[name] = dumped[alias]
+            for name, computed_field in record_cls.model_computed_fields.items():
+                if name not in self and computed_field.alias and computed_field.alias in dumped:
+                    self[name] = dumped[computed_field.alias]
 
     def __getitem__(self, key: Any) -> Any:
         self._ensure_populated()
@@ -167,34 +186,45 @@ def _extract_rule_value_from_payload(
     if source_path.startswith("record_data."):
         return _get_from_path(record.record_data, source_path[len("record_data.") :])
 
-    # Direct resolution from record fields or aliases
+    # Direct resolution from known Record fields or aliases without hasattr misses
     field_name = _RECORD_FIELD_MAP.get(source_path)
-    if field_name is not None and hasattr(record, field_name):
+    if field_name is not None:
         val = getattr(record, field_name)
         if val is not None:
             return val
-    elif hasattr(record, source_path):
+
+    # Direct lookup in record_data for unprefixed identifiers before attribute/payload fallback
+    record_data = record.record_data
+    is_unprefixed = "." not in source_path
+    if is_unprefixed and isinstance(record_data, dict) and source_path in record_data:
+        return record_data[source_path]
+
+    is_exact_record = type(record) is Record
+    if field_name is None and (
+        source_path in _RECORD_PROPERTY_NAMES
+        or (not is_exact_record and hasattr(record, source_path))
+    ):
         val = getattr(record, source_path)
         if val is not None:
             return val
 
-    # Direct lookup in record_data for unprefixed identifiers
-    if (
-        "." not in source_path
-        and isinstance(record.record_data, dict)
-        and source_path in record.record_data
-    ):
-        return record.record_data[source_path]
+    # Fall back to top-level payload when an explicit plain dict is provided, for Record
+    # subclasses, or for dotted paths rooted at a known Record field.
+    is_explicit_dict_payload = top_level_payload is not None and not isinstance(
+        top_level_payload, _LazyRecordPayload
+    )
+    if is_exact_record and not is_explicit_dict_payload:
+        if is_unprefixed:
+            return None
+        root_segment = source_path.partition(".")[0]
+        if root_segment not in _RECORD_FIELD_MAP:
+            return None
 
-    # Fall back to top-level payload for dotted paths or aliases not present in raw record data
     if top_level_payload is None:
         top_level_payload = _LazyRecordPayload(record)
     value = _get_from_path(top_level_payload, source_path)
     if value is not None:
         return value
-
-    if "." not in source_path and isinstance(record.record_data, dict):
-        return record.record_data.get(source_path)
 
     return None
 
