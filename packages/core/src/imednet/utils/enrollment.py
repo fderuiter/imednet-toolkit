@@ -15,6 +15,7 @@ from imednet.models.sites import (
     is_site_enrollment_eligible,
 )
 from imednet.models.subjects import Subject, SubjectStatus, normalize_subject_status
+from imednet.utils.filters import build_filter_string
 from imednet.utils.tabular import (
     _READ_ONLY_RECORD_COLUMNS,
     _is_dataframe_instance,
@@ -37,6 +38,8 @@ _READ_ONLY_REGISTRATION_DICT_KEYS: frozenset[str] = _READ_ONLY_RECORD_COLUMNS | 
         "intervalName",
     }
 )
+
+DEFAULT_SUBJECT_FILTER_CHUNK_SIZE: int = 50
 
 if TYPE_CHECKING:
     from imednet.validation.cache import ValidationSchemaProtocol
@@ -385,8 +388,54 @@ def filter_existing_subject_registrations(
     return subjects_data, skipped_count
 
 
+def build_candidate_subject_filter_chunks(
+    normalized_pairs: Sequence[
+        tuple[RegisterSubjectRequest | dict[str, Any], RegisterSubjectRequest]
+    ],
+    *,
+    subject_key_field: str | None = None,
+    chunk_size: int = DEFAULT_SUBJECT_FILTER_CHUNK_SIZE,
+) -> list[str]:
+    """Build bounded OR-only ``filter`` strings for candidate subject keys/OIDs.
+
+    Extracts unique non-empty candidate keys from *normalized_pairs* using
+    :func:`extract_candidate_subject_key`, splits them into chunks of at most
+    *chunk_size* keys (producing two OR clauses per key: ``subjectKey`` and
+    ``subjectOid``), and serializes each chunk with :func:`build_filter_string`.
+    Returns an empty list when no candidate keys are present.
+    """
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be a positive integer, got {chunk_size}")
+
+    seen: set[str] = set()
+    candidate_keys: list[str] = []
+    for raw_subj, subj in normalized_pairs:
+        dumped = subj.model_dump(by_alias=True, exclude_none=True)
+        cand = extract_candidate_subject_key(
+            raw_subj, payload=dumped, subject_key_field=subject_key_field
+        )
+        if cand and cand not in seen:
+            seen.add(cand)
+            candidate_keys.append(cand)
+
+    if not candidate_keys:
+        return []
+
+    return [
+        build_filter_string(
+            {"subjectKey": chunk, "subjectOid": chunk},
+            and_connector=",",
+            or_connector=",",
+        )
+        for start in range(0, len(candidate_keys), chunk_size)
+        if (chunk := candidate_keys[start : start + chunk_size])
+    ]
+
+
 __all__ = [
+    "DEFAULT_SUBJECT_FILTER_CHUNK_SIZE",
     "ELIGIBLE_SITE_ENROLLMENT_STATUSES",
+    "build_candidate_subject_filter_chunks",
     "extract_candidate_subject_key",
     "filter_existing_subject_registrations",
     "is_site_enrollment_eligible",
