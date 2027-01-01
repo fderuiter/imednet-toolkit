@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from typing_extensions import deprecated
@@ -16,6 +17,7 @@ from imednet.spi.utils import (
     JobProgressHandler,
     RecordsInput,
     SyncToAsyncFacadeAdapter,
+    build_candidate_subject_filter_chunks,
     call_async_facade_method,
     filter_existing_subject_registrations,
     is_async_facade,
@@ -161,16 +163,28 @@ class _RegisterSubjectsBase:
         eff_chunk, offline_dry_run, should_filter = self._prepare_registration_batch(
             chunk_size, filter_enrolled, skip_existing, schema, dry_run, _single_job_method
         )
-        sites = (
-            None
-            if offline_dry_run
-            else await call_async_facade_method(async_sdk, "get_sites", study_key=study_key)
-        )
         pairs = normalize_subject_registration_inputs(subjects, schema=schema, study_key=study_key)
-        existing = (
-            await call_async_facade_method(async_sdk, "get_subjects", study_key=study_key)
+        filter_chunks = (
+            build_candidate_subject_filter_chunks(pairs, subject_key_field=subject_key_field)
             if should_filter
-            else None
+            else []
+        )
+        preflight_tasks: list[Awaitable[Any]] = []
+        if not offline_dry_run:
+            preflight_tasks.append(
+                call_async_facade_method(async_sdk, "get_sites", study_key=study_key)
+            )
+        for filter_chunk in filter_chunks:
+            preflight_tasks.append(
+                call_async_facade_method(
+                    async_sdk, "get_subjects", study_key=study_key, filter=filter_chunk
+                )
+            )
+        preflight_results = list(await asyncio.gather(*preflight_tasks)) if preflight_tasks else []
+        sites = None if offline_dry_run else preflight_results[0]
+        subject_pages = preflight_results[0 if offline_dry_run else 1 :]
+        existing: list[Any] | None = (
+            [subj for page in subject_pages if page for subj in page] if filter_chunks else None
         )
         opts = (wait_for_completion, timeout, poll_interval, on_progress, dry_run, collect_errors)
         spec = self._build_registration_spec(

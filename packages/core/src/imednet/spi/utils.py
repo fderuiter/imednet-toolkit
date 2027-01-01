@@ -77,7 +77,9 @@ if TYPE_CHECKING:
     )
     from imednet.utils.db import get_db_init_lock, get_sqlite_connection, sqlite_connection
     from imednet.utils.enrollment import (
+        DEFAULT_SUBJECT_FILTER_CHUNK_SIZE,
         ELIGIBLE_SITE_ENROLLMENT_STATUSES,
+        build_candidate_subject_filter_chunks,
         extract_candidate_subject_key,
         filter_existing_subject_registrations,
         is_site_enrollment_eligible,
@@ -197,6 +199,10 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
         "CompiledRecordPredicate",
     ),
     "DEFAULT_BATCH_CHUNK_SIZE": ("imednet.utils.batch_coordinator", "DEFAULT_BATCH_CHUNK_SIZE"),
+    "DEFAULT_SUBJECT_FILTER_CHUNK_SIZE": (
+        "imednet.utils.enrollment",
+        "DEFAULT_SUBJECT_FILTER_CHUNK_SIZE",
+    ),
     "DataFrameLike": ("imednet.utils.typing", "DataFrameLike"),
     "DefaultRetryPolicy": ("imednet.core.retry", "DefaultRetryPolicy"),
     "ELIGIBLE_SITE_ENROLLMENT_STATUSES": (
@@ -235,6 +241,10 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "SyncToAsyncFacadeAdapter": ("imednet.utils.async_bridge", "SyncToAsyncFacadeAdapter"),
     "TabularBatchStamp": ("imednet.integrations.sink_base", "TabularBatchStamp"),
     "base_url_context": ("imednet.core.context", "base_url_context"),
+    "build_candidate_subject_filter_chunks": (
+        "imednet.utils.enrollment",
+        "build_candidate_subject_filter_chunks",
+    ),
     "build_filter_string": ("imednet.utils.filters", "build_filter_string"),
     "build_study_sensitivity_registry": (
         "imednet.utils.security",
@@ -435,6 +445,7 @@ def __dir__() -> list[str]:
 __all__ = [
     "ALLOWED_OPERATORS",
     "DEFAULT_BATCH_CHUNK_SIZE",
+    "DEFAULT_SUBJECT_FILTER_CHUNK_SIZE",
     "ELIGIBLE_SITE_ENROLLMENT_STATUSES",
     "MASKED_SENTINEL",
     "ORDERED_FILTER_OPERATORS",
@@ -473,6 +484,7 @@ __all__ = [
     "SyncToAsyncFacadeAdapter",
     "TabularBatchStamp",
     "base_url_context",
+    "build_candidate_subject_filter_chunks",
     "build_filter_string",
     "build_study_sensitivity_registry",
     "call_async_facade_method",

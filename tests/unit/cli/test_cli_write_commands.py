@@ -2859,3 +2859,134 @@ def test_cli_jobs_wait_resolve_results_json_emits_resolved_counters_and_masks_st
     parsed_val = json.loads(captured_val.out)
     assert parsed_val["status"] == "failed"
     assert "***MASKED***" in parsed_val["items"][0]["error"]
+
+
+def test_cli_subjects_register_skip_existing_uses_filtered_and_keyless_preflight(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI subjects register --skip-existing skips keyless lookups and sends OR-only filters."""
+    _state, requests = _install_reusable_sim_sdk(monkeypatch)
+
+    # 1. Keyless input with --skip-existing makes zero GET .../subjects calls
+    keyless_csv = tmp_path / "keyless.csv"
+    keyless_csv.write_text("formKey,siteName,V_AGE\nF_DM,SITE,33\n", encoding="utf-8")
+    res_keyless = _invoke_cli(
+        capsys,
+        [
+            "subjects",
+            "register",
+            "STUDY",
+            "--file",
+            str(keyless_csv),
+            "--skip-existing",
+            "--wait",
+            "--timeout",
+            "5",
+            "--interval",
+            "0",
+            "--no-interactive",
+            "--format",
+            "json",
+        ],
+    )
+    assert res_keyless.exit_code == 0, res_keyless.stderr
+    assert [
+        req for req in requests if req.method == "GET" and req.url.path.endswith("/subjects")
+    ] == []
+
+    # 2. Keyed input with special characters sends OR-only filter query param
+    requests.clear()
+    keyed_json = tmp_path / "keyed.json"
+    keyed_json.write_text(
+        json.dumps(
+            [
+                {"formKey": "F_DM", "siteName": "SITE", "subjectKey": "SUB1"},
+                {"formKey": "F_DM", "siteName": "SITE", "subjectKey": 'SUB "SPECIAL",1'},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    res_keyed = _invoke_cli(
+        capsys,
+        [
+            "subjects",
+            "register",
+            "STUDY",
+            "--file",
+            str(keyed_json),
+            "--skip-existing",
+            "--wait",
+            "--timeout",
+            "5",
+            "--interval",
+            "0",
+            "--no-interactive",
+            "--format",
+            "json",
+        ],
+    )
+    assert res_keyed.exit_code == 0, res_keyed.stderr
+    item = json.loads(res_keyed.stdout)["items"][0]
+    assert item["skippedCount"] == 1
+    assert item["totalRecords"] == 1
+    subject_gets = [
+        req for req in requests if req.method == "GET" and req.url.path.endswith("/subjects")
+    ]
+    assert len(subject_gets) == 1
+    flt = subject_gets[0].url.params.get("filter")
+    assert (
+        flt == 'subjectKey==SUB1,subjectKey=="SUB \\"SPECIAL\\",1",'
+        'subjectOid==SUB1,subjectOid=="SUB \\"SPECIAL\\",1"'
+    )
+
+
+def test_cli_subjects_register_skip_existing_chunks_large_key_lists(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI subjects register --skip-existing chunks >50 candidate keys into bounded filter calls."""
+    _state, requests = _install_reusable_sim_sdk(monkeypatch)
+    large_json = tmp_path / "large_subjects.json"
+    large_json.write_text(
+        json.dumps(
+            [
+                {"formKey": "F_DM", "siteName": "SITE", "subjectKey": "SUB1"},
+                *[
+                    {"formKey": "F_DM", "siteName": "SITE", "subjectKey": f"SUB-CLI-{i:03d}"}
+                    for i in range(104)
+                ],
+            ]
+        ),
+        encoding="utf-8",
+    )
+    res = _invoke_cli(
+        capsys,
+        [
+            "subjects",
+            "register",
+            "STUDY",
+            "--file",
+            str(large_json),
+            "--skip-existing",
+            "--dry-run",
+            "--no-interactive",
+            "--format",
+            "json",
+        ],
+    )
+    assert res.exit_code == 0, res.stderr
+    item = json.loads(res.stdout)["items"][0]
+    assert item["skippedCount"] == 1
+    assert item["totalRecords"] == 104
+    subject_gets = [
+        req for req in requests if req.method == "GET" and req.url.path.endswith("/subjects")
+    ]
+    assert len(subject_gets) == 3
+    for req in subject_gets:
+        flt = req.url.params.get("filter")
+        assert flt is not None
+        assert ";" not in flt
+        assert "deleted" not in flt

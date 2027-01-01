@@ -8,6 +8,7 @@ from typing import Any
 
 from ...sdk import ImednetSDK
 from ...utils.enrollment import (
+    build_candidate_subject_filter_chunks,
     filter_existing_subject_registrations,
     normalize_subject_registration_inputs,
     validate_subject_registration_sites,
@@ -168,11 +169,18 @@ def setup_parser(subparsers: argparse._SubParsersAction) -> None:  # type: ignor
             sites = None if offline_dry_run else list(sdk.sites.list(args.study_key))
             validate_subject_registration_sites(normalized_pairs, sites)
 
-            existing_subjects = (
-                list(sdk.subjects.list(args.study_key))
-                if (args.skip_existing and not offline_dry_run)
-                else None
-            )
+            existing_subjects: list[Any] | None = None
+            if args.skip_existing and not offline_dry_run:
+                filter_chunks = build_candidate_subject_filter_chunks(
+                    normalized_pairs,
+                    subject_key_field=args.subject_key_field,
+                )
+                if filter_chunks:
+                    existing_subjects = []
+                    for filter_chunk in filter_chunks:
+                        existing_subjects.extend(
+                            sdk.subjects.list(args.study_key, filter=filter_chunk)
+                        )
             return filter_existing_subject_registrations(
                 normalized_pairs,
                 existing_subjects,
