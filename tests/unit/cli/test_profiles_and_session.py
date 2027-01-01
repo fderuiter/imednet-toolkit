@@ -1428,3 +1428,109 @@ def test_infer_environment_tier_shared_normalizer_and_cli_to_tui_resolution(
     spec_cleared = reg_cleared.get("prod-custom")
     assert spec_cleared is not None
     assert spec_cleared.resolved_tier == "STAGING"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions only")
+def test_session_state_store_save_preserves_preexisting_shared_dir_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Saving session state to a pre-existing custom 0755 dir preserves 0755 and sets file 0600."""
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.delenv(SESSION_FILE_ENV, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    shared_dir = tmp_path / "shared_session_dir"
+    shared_dir.mkdir(mode=0o755)
+    os.chmod(shared_dir, 0o755)
+    session_path = shared_dir / "session.json"
+
+    store = SessionStateStore(session_path)
+    store.save(SessionState(active_profile="uat"))
+
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(session_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions only")
+def test_session_state_store_save_hardens_newly_created_nested_dirs_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Newly created nested session dirs get 0700 while pre-existing base dir stays 0755."""
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.delenv(SESSION_FILE_ENV, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+
+    shared_base = tmp_path / "shared_base"
+    shared_base.mkdir(mode=0o755)
+    os.chmod(shared_base, 0o755)
+
+    nested_mid = shared_base / "mid"
+    nested_leaf = nested_mid / "leaf"
+    session_path = nested_leaf / "session.json"
+
+    store = SessionStateStore(session_path)
+    store.save(SessionState(active_profile="prod"))
+
+    assert stat.S_IMODE(shared_base.stat().st_mode) == 0o755
+    assert stat.S_IMODE(nested_mid.stat().st_mode) == 0o700
+    assert stat.S_IMODE(nested_leaf.stat().st_mode) == 0o700
+    assert stat.S_IMODE(session_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions only")
+def test_session_state_store_save_hardens_dedicated_default_dirs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Dedicated default session dirs (~/.local/state/imednet and $XDG_STATE_HOME/imednet) get 0700."""
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.delenv(SESSION_FILE_ENV, raising=False)
+
+    fake_home = tmp_path / "home"
+    local_state_base = fake_home / ".local" / "state"
+    default_state_dir = local_state_base / "imednet"
+    default_state_dir.mkdir(parents=True)
+    os.chmod(local_state_base, 0o755)
+    os.chmod(default_state_dir, 0o755)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    session_home = default_state_dir / "session.json"
+    SessionStateStore(session_home).save(SessionState(active_profile="uat"))
+    assert stat.S_IMODE(local_state_base.stat().st_mode) == 0o755
+    assert stat.S_IMODE(default_state_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(session_home.stat().st_mode) == 0o600
+
+    xdg_state_base = tmp_path / "xdg_state"
+    xdg_state_imednet = xdg_state_base / "imednet"
+    xdg_state_imednet.mkdir(parents=True)
+    os.chmod(xdg_state_base, 0o755)
+    os.chmod(xdg_state_imednet, 0o755)
+    monkeypatch.setenv("XDG_STATE_HOME", str(xdg_state_base))
+
+    session_xdg = xdg_state_imednet / "session.json"
+    SessionStateStore(session_xdg).save(SessionState(active_profile="prod"))
+    assert stat.S_IMODE(xdg_state_base.stat().st_mode) == 0o755
+    assert stat.S_IMODE(xdg_state_imednet.stat().st_mode) == 0o700
+    assert stat.S_IMODE(session_xdg.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions only")
+def test_session_state_store_save_resolve_oserror_falls_back_safely(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """OSError during default-dir path resolution does not raise and preserves custom dir mode."""
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    monkeypatch.delenv(SESSION_FILE_ENV, raising=False)
+
+    shared_dir = tmp_path / "shared_err"
+    shared_dir.mkdir(mode=0o755)
+    os.chmod(shared_dir, 0o755)
+    session_path = shared_dir / "session.json"
+
+    def _raise_oserror(self: Path, strict: bool = False) -> Path:
+        raise OSError("simulated resolve failure")
+
+    monkeypatch.setattr(Path, "resolve", _raise_oserror)
+
+    SessionStateStore(session_path).save(SessionState(active_profile="sim"))
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(session_path.stat().st_mode) == 0o600
