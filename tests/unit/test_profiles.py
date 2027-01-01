@@ -1163,3 +1163,104 @@ def test_clear_active_study_handles_unprofiled_profiled_env_missing_and_idempote
     # 6. Missing explicit profile raises ConfigurationError
     with pytest.raises(ConfigurationError, match="not defined"):
         clear_active_study(profile="does-not-exist")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions only")
+def test_save_config_registry_preserves_preexisting_shared_dir_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Saving to a pre-existing custom 0755 directory preserves 0755 and enforces 0600 on file."""
+    from imednet.profiles import ConfigRegistry, save_config_registry
+
+    _clear_imednet_env(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    shared_dir = tmp_path / "shared_custom"
+    shared_dir.mkdir(mode=0o755)
+    os.chmod(shared_dir, 0o755)
+    cfg_path = shared_dir / "config.toml"
+
+    save_config_registry(ConfigRegistry(active_study="STUDY-1"), path=cfg_path)
+
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions only")
+def test_save_config_registry_hardens_newly_created_nested_dirs_only(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Newly created nested dirs get 0700 while pre-existing shared ancestor preserves 0755."""
+    from imednet.profiles import ConfigRegistry, save_config_registry
+
+    _clear_imednet_env(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    shared_base = tmp_path / "shared_base"
+    shared_base.mkdir(mode=0o755)
+    os.chmod(shared_base, 0o755)
+
+    nested_mid = shared_base / "new_mid"
+    nested_leaf = nested_mid / "new_leaf"
+    cfg_path = nested_leaf / "config.toml"
+
+    save_config_registry(ConfigRegistry(active_study="STUDY-2"), path=cfg_path)
+
+    assert stat.S_IMODE(shared_base.stat().st_mode) == 0o755
+    assert stat.S_IMODE(nested_mid.stat().st_mode) == 0o700
+    assert stat.S_IMODE(nested_leaf.stat().st_mode) == 0o700
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions only")
+def test_save_config_registry_hardens_dedicated_default_dirs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Dedicated default config dirs (~/.imednet and $XDG_CONFIG_HOME/imednet) get 0700."""
+    from imednet.profiles import ConfigRegistry, save_config_registry
+
+    _clear_imednet_env(monkeypatch)
+    fake_home = tmp_path / "home"
+    home_imednet = fake_home / ".imednet"
+    home_imednet.mkdir(parents=True)
+    os.chmod(home_imednet, 0o755)
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    cfg_home = home_imednet / "config.toml"
+    save_config_registry(ConfigRegistry(active_study="STUDY-HOME"), path=cfg_home)
+    assert stat.S_IMODE(home_imednet.stat().st_mode) == 0o700
+    assert stat.S_IMODE(cfg_home.stat().st_mode) == 0o600
+
+    xdg_base = tmp_path / "xdg_config"
+    xdg_imednet = xdg_base / "imednet"
+    xdg_imednet.mkdir(parents=True)
+    os.chmod(xdg_base, 0o755)
+    os.chmod(xdg_imednet, 0o755)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_base))
+
+    cfg_xdg = xdg_imednet / "config.toml"
+    save_config_registry(ConfigRegistry(active_study="STUDY-XDG"), path=cfg_xdg)
+    assert stat.S_IMODE(xdg_base.stat().st_mode) == 0o755
+    assert stat.S_IMODE(xdg_imednet.stat().st_mode) == 0o700
+    assert stat.S_IMODE(cfg_xdg.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions only")
+def test_save_config_registry_resolve_oserror_falls_back_safely(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """OSError during default-dir path resolution does not raise and preserves custom dir mode."""
+    from imednet.profiles import ConfigRegistry, save_config_registry
+
+    _clear_imednet_env(monkeypatch)
+    shared_dir = tmp_path / "shared_err"
+    shared_dir.mkdir(mode=0o755)
+    os.chmod(shared_dir, 0o755)
+    cfg_path = shared_dir / "config.toml"
+
+    def _raise_oserror(self: Path, strict: bool = False) -> Path:
+        raise OSError("simulated resolve failure")
+
+    monkeypatch.setattr(Path, "resolve", _raise_oserror)
+
+    save_config_registry(ConfigRegistry(active_study="STUDY-ERR"), path=cfg_path)
+    assert stat.S_IMODE(shared_dir.stat().st_mode) == 0o755
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600

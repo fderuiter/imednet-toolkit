@@ -34,6 +34,8 @@ from imednet.profiles import (
     EnvironmentTier,
     ProfileConfig,
     _clean_optional_float,
+    _ensure_private_parent_dir,
+    _matches_any_directory,
     default_config_path,
     load_config_registry,
     normalize_environment_tier,
@@ -124,6 +126,18 @@ def default_session_path() -> Path:
     xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
     base = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local" / "state"
     return base / "imednet" / "session.json"
+
+
+def _is_default_session_dir(parent: Path) -> bool:
+    """Return True when *parent* matches a dedicated default ``imednet`` session directory."""
+    candidates: list[Path] = []
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    if xdg_state:
+        with contextlib.suppress(OSError, RuntimeError):
+            candidates.append(Path(xdg_state).expanduser() / "imednet")
+    with contextlib.suppress(OSError, RuntimeError):
+        candidates.append(Path.home() / ".local" / "state" / "imednet")
+    return _matches_any_directory(parent, candidates)
 
 
 def infer_environment_tier(
@@ -865,10 +879,7 @@ class SessionStateStore:
     def save(self, state: SessionState) -> None:
         """Atomically persist *state* with owner-only ``0600`` permissions."""
         parent = self.path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            with contextlib.suppress(OSError):
-                os.chmod(parent, stat.S_IRWXU)
+        _ensure_private_parent_dir(parent, is_dedicated_default=_is_default_session_dir(parent))
 
         sanitized_studies: dict[str, str] = {}
         for prof, study in state.study_by_profile.items():

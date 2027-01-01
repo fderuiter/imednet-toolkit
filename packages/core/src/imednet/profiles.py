@@ -15,7 +15,7 @@ import stat
 import tempfile
 import tomllib
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -132,6 +132,54 @@ def default_config_path() -> Path:
     if xdg_config:
         return Path(xdg_config).expanduser() / "imednet" / "config.toml"
     return Path.home() / ".imednet" / "config.toml"
+
+
+def _matches_any_directory(parent: Path, candidates: Iterable[Path]) -> bool:
+    """Return True when *parent* resolves to any directory in *candidates*."""
+    try:
+        resolved_parent = parent.resolve()
+    except OSError:
+        return False
+    for candidate in candidates:
+        try:
+            if resolved_parent == candidate.resolve():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_default_config_dir(parent: Path) -> bool:
+    """Return True when *parent* matches a dedicated default ``imednet`` config directory."""
+    candidates: list[Path] = []
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_config:
+        with contextlib.suppress(OSError, RuntimeError):
+            candidates.append(Path(xdg_config).expanduser() / "imednet")
+    with contextlib.suppress(OSError, RuntimeError):
+        candidates.append(Path.home() / ".imednet")
+    return _matches_any_directory(parent, candidates)
+
+
+def _ensure_private_parent_dir(parent: Path, *, is_dedicated_default: bool) -> None:
+    """Create *parent* and apply ``0700`` on POSIX only to newly created or dedicated dirs."""
+    missing_ancestors: list[Path] = []
+    if os.name == "posix":
+        probe = parent
+        while not probe.exists() and probe != probe.parent:
+            missing_ancestors.append(probe)
+            probe = probe.parent
+
+    parent.mkdir(mode=stat.S_IRWXU, parents=True, exist_ok=True)
+    if os.name != "posix":
+        return
+
+    for created_dir in reversed(missing_ancestors):
+        with contextlib.suppress(OSError):
+            os.chmod(created_dir, stat.S_IRWXU)
+    if is_dedicated_default and parent not in missing_ancestors:
+        with contextlib.suppress(OSError):
+            os.chmod(parent, stat.S_IRWXU)
 
 
 @dataclass(frozen=True)
@@ -670,10 +718,7 @@ def save_config_registry(
         else (registry.source_path if registry.source_path is not None else default_config_path())
     )
     parent = target.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        with contextlib.suppress(OSError):
-            os.chmod(parent, stat.S_IRWXU)
+    _ensure_private_parent_dir(parent, is_dedicated_default=_is_default_config_dir(parent))
 
     serialized = _serialize_registry_toml(registry)
     fd, tmp_name = tempfile.mkstemp(
