@@ -565,16 +565,196 @@ def test_lazy_record_payload_initializes_on_demand() -> None:
     )
     lazy = _LazyRecordPayload(record)
     assert not lazy._populated
-    assert len(lazy) > 0  # Triggers __len__ -> _ensure_populated
-    assert lazy._populated
-    assert lazy["subjectKey"] == "SUBJ-42"
-    assert lazy["subject_key"] == "SUBJ-42"
-    assert lazy.get("recordId") == 42
-    assert "formKey" in lazy
-    assert list(lazy.keys())
-    assert list(lazy.values())
-    assert list(lazy.items())
-    assert iter(lazy)
+    with patch.object(Record, "model_dump", wraps=Record.model_dump, autospec=True) as mock_dump:
+        assert len(lazy) > 0  # Triggers __len__ -> _ensure_populated
+        assert lazy._populated
+        assert mock_dump.call_count == 1
+        assert lazy["subjectKey"] == "SUBJ-42"
+        assert lazy["subject_key"] == "SUBJ-42"
+        assert lazy.get("recordId") == 42
+        assert lazy.get("record_id") == 42
+        assert "formKey" in lazy
+        assert "form_key" in lazy
+        assert list(lazy.keys())
+        assert list(lazy.values())
+        assert list(lazy.items())
+        assert iter(lazy)
+        assert mock_dump.call_count == 1
+
+
+def test_sparse_unprefixed_crf_and_unknown_dotted_paths_skip_model_dump() -> None:
+    """Sparse unprefixed CRF rules and unknown dotted paths never invoke Record.model_dump."""
+    config = StudyConfiguration(
+        study_key="STUDY-SPARSE",
+        mappings=[
+            MappingRule(
+                domain="AE",
+                target_field="subjectKey",
+                source_form_key="AE_FORM",
+                source_variable_name="subjectKey",
+            ),
+            MappingRule(
+                domain="AE",
+                target_field="aeTerm",
+                source_form_key="AE_FORM",
+                source_variable_name="AETERM",
+                fallback_value="Unspecified",
+            ),
+            MappingRule(
+                domain="AE",
+                target_field="aeSeverity",
+                source_form_key="AE_FORM",
+                source_variable_name="AESEV",
+                fallback_value="MILD",
+            ),
+            MappingRule(
+                domain="AE",
+                target_field="aeOutcome",
+                source_form_key="AE_FORM",
+                source_variable_name="unknownRoot.nestedField",
+            ),
+        ],
+    )
+
+    records = [
+        Record(
+            record_id=201,
+            form_key="AE_FORM",
+            subject_key="SUBJ-201",
+            date_created=datetime(2024, 1, 1),
+            record_data={"AETERM": "Nausea"},
+        ),
+        Record(
+            record_id=202,
+            form_key="AE_FORM",
+            subject_key="SUBJ-202",
+            date_created=datetime(2024, 1, 2),
+            record_data={},
+        ),
+    ]
+
+    with patch.object(Record, "model_dump", wraps=Record.model_dump, autospec=True) as mock_dump:
+        result = extract_canonical_records(records=records, study_configuration=config)
+        assert mock_dump.call_count == 0
+
+    assert len(result.adverse_events) == 2
+    assert result.adverse_events[0].ae_term == "Nausea"
+    assert result.adverse_events[0].ae_severity == "MILD"
+    assert result.adverse_events[1].ae_term == "Unspecified"
+    assert result.adverse_events[1].ae_severity == "MILD"
+
+
+def test_extract_rule_value_resolves_record_properties_and_none_field_fallback() -> None:
+    """Record properties resolve without model_dump and None fields fall back to record_data."""
+    record = Record(
+        record_id=301,
+        form_key="AE_FORM",
+        subject_key="SUBJ-301",
+        record_status="Complete",
+        deleted=False,
+        date_created=datetime(2024, 1, 1),
+        record_data={"subject_oid": "OID-FROM-DATA"},
+    )
+
+    with patch.object(Record, "model_dump", wraps=Record.model_dump, autospec=True) as mock_dump:
+        # Record properties from MRO
+        rule_is_deleted = MappingRule(
+            domain="AE",
+            target_field="aeTerm",
+            source_form_key="AE_FORM",
+            source_variable_name="is_deleted",
+        )
+        assert _extract_rule_value_from_payload(record, rule_is_deleted) is False
+
+        rule_effective_status = MappingRule(
+            domain="AE",
+            target_field="aeTerm",
+            source_form_key="AE_FORM",
+            source_variable_name="effective_status",
+        )
+        assert _extract_rule_value_from_payload(record, rule_effective_status) == "Complete"
+
+        # Record field is None, but unprefixed key exists in record_data
+        rule_none_field_fallback = MappingRule(
+            domain="AE",
+            target_field="aeTerm",
+            source_form_key="AE_FORM",
+            source_variable_name="subject_oid",
+        )
+        assert _extract_rule_value_from_payload(record, rule_none_field_fallback) == "OID-FROM-DATA"
+
+        # Record field is None and absent from record_data
+        rule_none_field_missing = MappingRule(
+            domain="AE",
+            target_field="aeTerm",
+            source_form_key="AE_FORM",
+            source_variable_name="visit_id",
+        )
+        assert _extract_rule_value_from_payload(record, rule_none_field_missing) is None
+
+        assert mock_dump.call_count == 0
+
+
+def test_extract_rule_value_preserves_subclass_and_explicit_dict_payload_fallback() -> None:
+    """Record subclasses and explicit plain dict payloads preserve fallback resolution."""
+    from pydantic import Field as PydanticField
+
+    class CustomRecord(Record):
+        custom_meta: dict[str, str] = PydanticField(default_factory=dict, alias="customMeta")
+
+        @property
+        def custom_label(self) -> str:
+            return f"custom:{self.subject_key}"
+
+    custom_record = CustomRecord(
+        record_id=401,
+        form_key="AE_FORM",
+        subject_key="SUBJ-401",
+        date_created=datetime(2024, 1, 1),
+        customMeta={"source": "edc-ext"},
+        record_data={},
+    )
+
+    # Subclass property resolution
+    rule_prop = MappingRule(
+        domain="AE",
+        target_field="aeTerm",
+        source_form_key="AE_FORM",
+        source_variable_name="custom_label",
+    )
+    assert _extract_rule_value_from_payload(custom_record, rule_prop) == "custom:SUBJ-401"
+
+    # Subclass dotted alias path via lazy payload fallback
+    rule_subclass_dotted = MappingRule(
+        domain="AE",
+        target_field="aeTerm",
+        source_form_key="AE_FORM",
+        source_variable_name="customMeta.source",
+    )
+    assert _extract_rule_value_from_payload(custom_record, rule_subclass_dotted) == "edc-ext"
+
+    # Explicit plain dict top_level_payload on base Record
+    base_record = Record(
+        record_id=402,
+        form_key="AE_FORM",
+        subject_key="SUBJ-402",
+        date_created=datetime(2024, 1, 1),
+        record_data={},
+    )
+    rule_explicit_dict = MappingRule(
+        domain="AE",
+        target_field="aeTerm",
+        source_form_key="AE_FORM",
+        source_variable_name="extraRoot.value",
+    )
+    assert (
+        _extract_rule_value_from_payload(
+            base_record,
+            rule_explicit_dict,
+            top_level_payload={"extraRoot": {"value": "from-explicit-dict"}},
+        )
+        == "from-explicit-dict"
+    )
 
 
 def test_extraction_engine_rejects_class_traversal_payloads(
