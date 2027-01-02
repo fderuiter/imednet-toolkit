@@ -248,6 +248,69 @@ async def test_vault_fields_can_be_browsed_and_filtered(settle_pilot: Settle) ->
         assert rows(app) == []
 
 
+async def test_mapping_modal_reuses_vault_setup_across_edits_and_invalidates_on_object_change(
+    settle_pilot: Settle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with ImednetSDK(simulation_mode=True) as sdk:
+        source = veeva.fetch_source(sdk, "DEMO-STUDY")
+    vault = SimulatedVault.for_source(source)
+    connector = veeva.VeevaConnector(vault.client(), simulated_config("DEMO-STUDY"), simulated=True)
+    inspect_calls = 0
+    original_inspect = veeva.discovery.inspect_vault
+
+    def spy_inspect(*args: Any, **kwargs: Any) -> Any:
+        nonlocal inspect_calls
+        inspect_calls += 1
+        return original_inspect(*args, **kwargs)
+
+    monkeypatch.setattr("imednet_workflows.veeva.discovery.inspect_vault", spy_inspect)
+
+    app = make_app()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await settle_pilot(pilot)
+        app.push_screen(VeevaMappingModal(connector, source))
+        await settle_pilot(pilot)
+
+        await pilot.press("f")
+        await settle_pilot(pilot)
+        assert inspect_calls == 1
+        assert not any(path == "/objects/users/me/permissions" for _method, path in vault.requests)
+        subject_oid_row = next(row for row in rows(app) if row[2] == "subject_oid__c")
+        assert subject_oid_row[5] == ""
+
+        await pilot.press("f")
+        vault.requests.clear()
+        await pilot.press("enter", "enter")
+        await settle_pilot(pilot)
+        await pilot.press("f")
+        await settle_pilot(pilot)
+
+        assert inspect_calls == 1
+        metadata_requests = [
+            path
+            for _method, path in vault.requests
+            if path.startswith(
+                (
+                    "/metadata/",
+                    "/objects/picklists/",
+                    "/configuration/Objecttype",
+                    "/objects/users/me/permissions",
+                )
+            )
+        ]
+        assert metadata_requests == []
+        updated_row = next(row for row in rows(app) if row[2] == "subject_oid__c")
+        assert updated_row[5] == "subject_oid"
+
+        await pilot.press("f")
+        connector.config.visits = None
+        await pilot.press("f")
+        await settle_pilot(pilot)
+
+        assert inspect_calls == 2
+        assert all(row[0] != "Subject Visit" for row in rows(app))
+
+
 async def test_a_broken_mapping_can_be_fixed_here(
     settle_pilot: Settle, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

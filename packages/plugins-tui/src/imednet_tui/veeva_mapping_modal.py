@@ -96,6 +96,8 @@ class VeevaMappingModal(ModalScreen[bool]):
         self._items: list[Any] = []
         self._fields: list[dict[str, Any]] = []
         self._shown_fields: list[dict[str, Any]] = []
+        self._field_setup: Any = None
+        self._field_objects: dict[str, str] | None = None
         self._show_fields = False
         self._chosen: Any = None
         self._changed = False
@@ -277,8 +279,24 @@ class VeevaMappingModal(ModalScreen[bool]):
         else:
             self._changed = True
             message = "Saved." if saved else "Simulation: changed here, not saved."
-        self._fields = []
+        self._refresh_cached_fields()
         await self._load(message)
+
+    def _build_fields(self, setup: Any, config: Any) -> list[dict[str, Any]]:
+        return [r for o in setup.objects for r in self._discovery.field_rows(o, config)]
+
+    def _refresh_cached_fields(self) -> None:
+        if self._field_setup is None:
+            self._fields = []
+            return
+        config = self._connector.config
+        objects = self._discovery.connector_objects(config)
+        if objects == self._field_objects:
+            self._fields = self._build_fields(self._field_setup, config)
+        else:
+            self._field_setup = None
+            self._field_objects = None
+            self._fields = []
 
     # --- Vault fields ------------------------------------------------------------------------
 
@@ -294,9 +312,14 @@ class VeevaMappingModal(ModalScreen[bool]):
         self._set_detail("")
         if not self._show_fields:
             self._show_mapping()
-        elif self._fields:
+        elif self._fields and self._field_objects == self._discovery.connector_objects(
+            self._connector.config
+        ):
             self._show_field_rows()
         else:
+            self._field_setup = None
+            self._field_objects = None
+            self._fields = []
             self.query_one(DataTable).clear(columns=True)
             self._set_detail("Reading the Vault's fields...")
             self._start(self._load_fields())
@@ -304,20 +327,26 @@ class VeevaMappingModal(ModalScreen[bool]):
 
     async def _load_fields(self) -> None:
         config = self._connector.config
+        objects = self._discovery.connector_objects(config)
 
-        def read() -> list[dict[str, Any]]:
-            setup = self._discovery.inspect_vault(
-                self._connector.client, self._discovery.connector_objects(config)
+        def read() -> Any:
+            return self._discovery.inspect_vault(
+                self._connector.client,
+                objects,
+                connector=self._connector,
+                include_permissions=False,
             )
-            return [r for o in setup.objects for r in self._discovery.field_rows(o, config)]
 
         try:
-            self._fields = await asyncio.to_thread(read)
+            setup = await asyncio.to_thread(read)
         except ImednetError as exc:
             self._set_detail(f"Could not read the fields: {redact_cli_secrets(str(exc))}")
             return
         finally:
             self._busy = False
+        self._field_setup = setup
+        self._field_objects = dict(objects)
+        self._fields = self._build_fields(setup, config)
         self._show_field_rows()
 
     def action_filter(self) -> None:
