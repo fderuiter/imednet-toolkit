@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import inspect
 import logging
+import math
 from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -140,6 +142,47 @@ def _values_match(submitted_val: Any, stored_val: Any) -> bool:
         except (TypeError, ValueError):
             return False
     return False
+
+
+def _coarse_value_key(val: Any) -> tuple[str, Any]:
+    """Return a sound hashable coarse bucket key compatible with ``_values_match``."""
+    if val is None:
+        return ("none", None)
+    if isinstance(val, bool):
+        return ("bool", val)
+    if isinstance(val, dict):
+        return ("dict", len(val))
+    if isinstance(val, (set, frozenset)):
+        return ("set", len(val))
+    s = str(val).strip()
+    lower = s.lower()
+    if lower == "true":
+        return ("bool", True)
+    if lower == "false":
+        return ("bool", False)
+    try:
+        num = float(s)
+    except (TypeError, ValueError, OverflowError):
+        return ("str", s)
+    if math.isnan(num):
+        return ("str", s)
+    return ("num", 0.0 if num == 0.0 else num)
+
+
+def _build_record_filter_kwargs(
+    batch_item_groups: list[tuple[BatchSubmission, list[_SubmittedRegistrationItem]]],
+) -> dict[str, Any]:
+    """Build server-side ``get_records`` filter kwargs from submitted registration batches."""
+    form_keys = {
+        fk
+        for _, items in batch_item_groups
+        for item in items
+        if (fk := _clean_str(item.form_key)) is not None
+    }
+    record_filters: dict[str, Any] = {"deleted": False}
+    if len(form_keys) == 1:
+        record_filters["form_key"] = next(iter(form_keys))
+    return record_filters
 
 
 def _record_matches_submitted_item(rec: Any, item: _SubmittedRegistrationItem) -> bool:
@@ -915,6 +958,51 @@ class _BulkRecordSubmissionBase:
         if total_submitted == 0:
             return [], None
 
+        subjects_index_built = False
+        subjects_by_id: dict[int, list[Any]] = {}
+        subjects_by_oid: dict[str, list[Any]] = {}
+        subjects_by_key: dict[str, Any] = {}
+        records_index_built = False
+        records_by_id: dict[int, list[Any]] = {}
+        records_by_oid: dict[str, list[Any]] = {}
+
+        def _populate_subject_indices(loaded_subjects: list[Any] | None) -> None:
+            nonlocal subjects_index_built
+            if subjects_index_built:
+                return
+            subjects_index_built = True
+            if not loaded_subjects:
+                return
+            for subj in loaded_subjects:
+                sk = _clean_str(_get_attr_or_key(subj, "subject_key", "subjectKey"))
+                if sk:
+                    subjects_by_key[sk] = subj
+                if bool(_get_attr_or_key(subj, "deleted")):
+                    continue
+                cand_id = _clean_int(_get_attr_or_key(subj, "subject_id", "subjectId"))
+                if cand_id is not None:
+                    subjects_by_id.setdefault(cand_id, []).append(subj)
+                cand_oid = _clean_str(_get_attr_or_key(subj, "subject_oid", "subjectOid"))
+                if cand_oid is not None:
+                    subjects_by_oid.setdefault(cand_oid, []).append(subj)
+
+        def _populate_record_indices(loaded_records: list[Any] | None) -> None:
+            nonlocal records_index_built
+            if records_index_built:
+                return
+            records_index_built = True
+            if not loaded_records:
+                return
+            for rec in loaded_records:
+                if bool(_get_attr_or_key(rec, "deleted")):
+                    continue
+                cand_id = _clean_int(_get_attr_or_key(rec, "record_id", "recordId"))
+                if cand_id is not None:
+                    records_by_id.setdefault(cand_id, []).append(rec)
+                cand_oid = _clean_str(_get_attr_or_key(rec, "record_oid", "recordOid"))
+                if cand_oid is not None:
+                    records_by_oid.setdefault(cand_oid, []).append(rec)
+
         async def _subject_key_from_subject_lookup(
             subj_id: int | None,
             subj_oid: str | None,
@@ -926,13 +1014,24 @@ class _BulkRecordSubmissionBase:
                 return None
             if subj_oid and subj_oid in pre_existing.subject_oids:
                 return None
-            subjects: list[Any] | None = await _await_if_needed(load_subjects())
-            if not subjects:
+            if not subjects_index_built:
+                _populate_subject_indices(await _await_if_needed(load_subjects()))
+            if subj_id is not None and subj_oid is not None:
+                id_cands = subjects_by_id.get(subj_id)
+                oid_cands = subjects_by_oid.get(subj_oid)
+                if not id_cands or not oid_cands:
+                    return None
+                candidates = id_cands if len(id_cands) <= len(oid_cands) else oid_cands
+            elif subj_id is not None:
+                candidates = subjects_by_id.get(subj_id, [])
+            elif subj_oid is not None:
+                candidates = subjects_by_oid.get(subj_oid, [])
+            else:
+                return None
+            if not candidates:
                 return None
             matches: list[str] = []
-            for subj in subjects:
-                if bool(_get_attr_or_key(subj, "deleted")):
-                    continue
+            for subj in candidates:
                 cand_id = _clean_int(_get_attr_or_key(subj, "subject_id", "subjectId"))
                 cand_oid = _clean_str(_get_attr_or_key(subj, "subject_oid", "subjectOid"))
                 if subj_id is not None and cand_id != subj_id:
@@ -960,13 +1059,26 @@ class _BulkRecordSubmissionBase:
             rec_oid: str | None,
             item: _SubmittedRegistrationItem,
         ) -> str | None:
-            records: list[Any] | None = await _await_if_needed(load_records())
-            if not records:
+            if rec_id is None and rec_oid is None:
+                return None
+            if not records_index_built:
+                _populate_record_indices(await _await_if_needed(load_records()))
+            if rec_id is not None and rec_oid is not None:
+                id_cands = records_by_id.get(rec_id)
+                oid_cands = records_by_oid.get(rec_oid)
+                if not id_cands or not oid_cands:
+                    return None
+                candidates = id_cands if len(id_cands) <= len(oid_cands) else oid_cands
+            elif rec_id is not None:
+                candidates = records_by_id.get(rec_id, [])
+            elif rec_oid is not None:
+                candidates = records_by_oid.get(rec_oid, [])
+            else:
+                return None
+            if not candidates:
                 return None
             matches: list[str] = []
-            for rec in records:
-                if bool(_get_attr_or_key(rec, "deleted")):
-                    continue
+            for rec in candidates:
                 cand_id = _clean_int(_get_attr_or_key(rec, "record_id", "recordId"))
                 cand_oid = _clean_str(_get_attr_or_key(rec, "record_oid", "recordOid"))
                 if rec_id is not None and cand_id != rec_id:
@@ -1099,7 +1211,10 @@ class _BulkRecordSubmissionBase:
                         "payload lacks distinguishing data to correlate batch ownership.",
                     )
 
-                records: list[Any] | None = await _await_if_needed(load_records())
+                records, subjects = await asyncio.gather(
+                    _await_if_needed(load_records()),
+                    _await_if_needed(load_subjects()),
+                )
                 if not records:
                     return (
                         None,
@@ -1107,15 +1222,10 @@ class _BulkRecordSubmissionBase:
                         "unavailable to correlate enrolled subjects to this batch.",
                     )
 
-                subjects: list[Any] | None = await _await_if_needed(load_subjects())
-                subjects_by_key: dict[str, Any] = {}
-                if subjects is not None:
-                    for subj in subjects:
-                        sk = _clean_str(_get_attr_or_key(subj, "subject_key", "subjectKey"))
-                        if sk:
-                            subjects_by_key[sk] = subj
+                _populate_subject_indices(subjects)
 
                 candidate_records: list[tuple[Any, str]] = []
+                tier2_index: dict[tuple[str, str, tuple[str, Any]], list[tuple[Any, str]]] = {}
                 for rec in records:
                     if bool(_get_attr_or_key(rec, "deleted")):
                         continue
@@ -1140,6 +1250,14 @@ class _BulkRecordSubmissionBase:
                         if subj_oid and subj_oid in pre_existing.subject_oids:
                             continue
                     candidate_records.append((rec, sk))
+                    rec_fk = _clean_str(_get_attr_or_key(rec, "form_key", "formKey"))
+                    rec_data = _get_attr_or_key(rec, "record_data", "recordData", "data")
+                    if rec_fk and isinstance(rec_data, dict) and rec_data:
+                        for field_name, field_val in rec_data.items():
+                            tier2_index.setdefault(
+                                (rec_fk, field_name, _coarse_value_key(field_val)),
+                                [],
+                            ).append((rec, sk))
 
                 groups: dict[
                     tuple[str, str, int | None, tuple[tuple[str, str, str], ...]],
@@ -1157,8 +1275,22 @@ class _BulkRecordSubmissionBase:
                 tier2_assigned: set[str] = set()
                 for group in groups.values():
                     sample = group[0][1]
+                    if sample.form_key:
+                        posting_lists: list[list[tuple[Any, str]]] = []
+                        for field_name, field_val in sample.data.items():
+                            bucket = tier2_index.get(
+                                (sample.form_key, field_name, _coarse_value_key(field_val))
+                            )
+                            if not bucket:
+                                posting_lists = []
+                                break
+                            posting_lists.append(bucket)
+                        group_candidates = min(posting_lists, key=len) if posting_lists else []
+                    else:
+                        group_candidates = candidate_records
+
                     matched_keys: list[str] = []
-                    for rec, sk in candidate_records:
+                    for rec, sk in group_candidates:
                         if not _record_matches_submitted_item(rec, sample):
                             continue
                         if sk in subjects_by_key:
@@ -1447,6 +1579,7 @@ class BulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
         cached_subjects: list[Any] | None = None
         records_loaded = False
         cached_records: list[Any] | None = None
+        record_filters = _build_record_filter_kwargs(batch_item_groups)
 
         def _load_subjects() -> list[Any] | None:
             nonlocal subjects_loaded, cached_subjects
@@ -1454,7 +1587,7 @@ class BulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
                 subjects_loaded = True
                 fn = getattr(self.sdk, "get_subjects", None)
                 if callable(fn) and not _is_unconfigured_mock_method(fn):
-                    res = fn(study_key)
+                    res = fn(study_key, deleted=False)
                     if isinstance(res, list):
                         cached_subjects = res
             return cached_subjects
@@ -1465,7 +1598,7 @@ class BulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
                 records_loaded = True
                 fn = getattr(self.sdk, "get_records", None)
                 if callable(fn) and not _is_unconfigured_mock_method(fn):
-                    res = fn(study_key)
+                    res = fn(study_key, **record_filters)
                     if isinstance(res, list):
                         cached_records = res
             return cached_records
@@ -1671,13 +1804,16 @@ class AsyncBulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
         cached_subjects: list[Any] | None = None
         records_loaded = False
         cached_records: list[Any] | None = None
+        record_filters = _build_record_filter_kwargs(batch_item_groups)
 
         async def _load_subjects() -> list[Any] | None:
             nonlocal subjects_loaded, cached_subjects
             if not subjects_loaded:
                 subjects_loaded = True
                 if self._has_sdk_method("get_subjects"):
-                    res = await call_async_facade_method(self.sdk, "get_subjects", study_key)
+                    res = await call_async_facade_method(
+                        self.sdk, "get_subjects", study_key, deleted=False
+                    )
                     if isinstance(res, list):
                         cached_subjects = res
             return cached_subjects
@@ -1687,7 +1823,9 @@ class AsyncBulkRecordSubmissionWorkflow(_BulkRecordSubmissionBase):
             if not records_loaded:
                 records_loaded = True
                 if allow_record_lookup and self._has_sdk_method("get_records"):
-                    res = await call_async_facade_method(self.sdk, "get_records", study_key)
+                    res = await call_async_facade_method(
+                        self.sdk, "get_records", study_key, **record_filters
+                    )
                     if isinstance(res, list):
                         cached_records = res
             return cached_records
