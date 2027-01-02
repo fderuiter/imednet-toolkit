@@ -32,7 +32,9 @@ from imednet_workflows.veeva import (
     save_config,
 )
 from imednet_workflows.veeva import client as client_module
+from imednet_workflows.veeva.config import default_visit_mapping
 from imednet_workflows.veeva.connector import adapt_mapping, read_history
+from imednet_workflows.veeva.export import EXPORT_OBJECTS
 from imednet_workflows.veeva.planner import record_key, scalar
 from imednet_workflows.veeva.simulation import (
     SIMULATED_DNS,
@@ -830,6 +832,103 @@ def test_export_masks_subject_text_and_lists_skipped_objects(
     assert "does not exist" in result.skipped["quality_issue__v"]
     manifest = json.loads((tmp_path / "out" / "manifest.json").read_text())
     assert manifest["masked"] is mask
+    assert vault.writes == []
+
+
+@pytest.mark.parametrize("visit_object", ["event__v", "custom_visit__c"])
+@pytest.mark.parametrize("mask", [True, False])
+def test_export_includes_configured_visit_object_and_applies_phi_masking(
+    vault: SimulatedVault, tmp_path: Path, visit_object: str, mask: bool
+) -> None:
+    add_subject(vault, "SUBJ1", "S-001", "SITE1", subject_status__clin=["enrolled__v"])
+    vault.schema[visit_object] = dict(vault.schema["visit__v"])
+    vault.records[visit_object] = {}
+    vault.add(
+        visit_object,
+        id="VIS1",
+        name__v="=Baseline",
+        subject__v="SUBJ1",
+        visit_def__v="DEF1",
+        visit_date__v="2026-01-10",
+        study__v=SIMULATED_STUDY_ID,
+    )
+    config = simulated_config(STUDY).model_copy(
+        update={"visits": default_visit_mapping().model_copy(update={"object_name": visit_object})}
+    )
+
+    with vault.client() as client:
+        result = export_vault(client, config, tmp_path / "out", mask_phi=mask)
+
+    with (tmp_path / "out" / f"{visit_object}.csv").open(newline="") as handle:
+        (row,) = csv.DictReader(handle)
+    assert row["name__v"] == ("***MASKED***" if mask else "'=Baseline")
+    assert (row["id"], row["subject__v"], row["visit_date__v"]) == ("VIS1", "SUBJ1", "2026-01-10")
+    assert result.rows[visit_object] == 1
+    assert visit_object not in result.skipped
+    manifest = json.loads((tmp_path / "out" / "manifest.json").read_text())
+    assert manifest["masked"] is mask
+    assert manifest["rows"][visit_object] == 1
+    assert visit_object not in manifest["skipped"]
+    assert vault.writes == []
+
+
+def test_export_handles_disabled_visits(vault: SimulatedVault, tmp_path: Path) -> None:
+    config = simulated_config(STUDY).model_copy(update={"visits": None})
+    visited: list[str] = []
+
+    with vault.client() as client:
+        result = export_vault(client, config, tmp_path / "out", on_object=visited.append)
+
+    assert visited == list(dict.fromkeys((*EXPORT_OBJECTS, config.subjects.object_name)))
+    assert result.rows["site__v"] == 2
+    manifest = json.loads((tmp_path / "out" / "manifest.json").read_text())
+    assert manifest["rows"]["site__v"] == 2
+    assert vault.writes == []
+
+
+def test_export_deduplicates_default_visit_object(
+    vault: SimulatedVault, connector: VeevaConnector, tmp_path: Path
+) -> None:
+    visited: list[str] = []
+
+    export_vault(connector.client, connector.config, tmp_path / "out", on_object=visited.append)
+
+    assert visited.count("visit__v") == 1
+    assert visited == list(EXPORT_OBJECTS)
+    describe_calls = [
+        path for method, path in vault.requests if method == "GET" and path.endswith("/visit__v")
+    ]
+    assert len(describe_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("visit_object", "unlinked", "expected_reason"),
+    [
+        ("missing_visit__c", False, "does not exist"),
+        ("unlinked_visit__c", True, "no reference to a Study"),
+    ],
+)
+def test_export_skips_missing_or_unlinked_configured_visit_object(
+    vault: SimulatedVault,
+    tmp_path: Path,
+    visit_object: str,
+    unlinked: bool,
+    expected_reason: str,
+) -> None:
+    if unlinked:
+        vault.schema[visit_object] = {"fields": [], "relationships": []}
+    config = simulated_config(STUDY).model_copy(
+        update={"visits": default_visit_mapping().model_copy(update={"object_name": visit_object})}
+    )
+
+    with vault.client() as client:
+        result = export_vault(client, config, tmp_path / "out")
+
+    assert visit_object not in result.rows
+    assert expected_reason in result.skipped[visit_object]
+    manifest = json.loads((tmp_path / "out" / "manifest.json").read_text())
+    assert visit_object not in manifest["rows"]
+    assert expected_reason in manifest["skipped"][visit_object]
     assert vault.writes == []
 
 

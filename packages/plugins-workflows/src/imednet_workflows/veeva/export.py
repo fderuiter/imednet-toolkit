@@ -98,7 +98,12 @@ def export_vault(
     """
     result = ExportResult()
     study_id = vql_id(config.vault_study_id)
-    for name in dict.fromkeys((*EXPORT_OBJECTS, config.subjects.object_name)):
+    objects = (
+        *EXPORT_OBJECTS,
+        config.subjects.object_name,
+        *((config.visits.object_name,) if config.visits is not None else ()),
+    )
+    for name in dict.fromkeys(objects):
         if on_object:
             on_object(name)
         try:
