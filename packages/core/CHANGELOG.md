@@ -1,5 +1,60 @@
 # Changelog
 
+## [2.3.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-v2.2.0...imednet-v2.3.0) (2027-01-02)
+
+
+### Features
+
+* **auth:** add lazy CredentialSource token refresh to OIDCAuth and config_file to SDK ([#2585](https://github.com/fderuiter/imednet-toolkit/issues/2585)) ([6d9838d](https://github.com/fderuiter/imednet-toolkit/commit/6d9838db5567c427fea1e22f8b4fde3e7634356b))
+* **cli:** add PROD confirmation guardrail with --confirm-prod override ([#2586](https://github.com/fderuiter/imednet-toolkit/issues/2586)) ([ab1a7d2](https://github.com/fderuiter/imednet-toolkit/commit/ab1a7d24720aed92013e15953892189cf2ad9e16))
+* **cli:** add secure credential inputs and redaction for SQL and MongoDB exports ([#2505](https://github.com/fderuiter/imednet-toolkit/issues/2505)) ([a0bb824](https://github.com/fderuiter/imednet-toolkit/commit/a0bb824bf32c79aaae25b83bd742e7986f9d3d7f))
+* **cli:** add symmetric status and clear commands for studies and profile ([#2564](https://github.com/fderuiter/imednet-toolkit/issues/2564)) ([bf6a5c9](https://github.com/fderuiter/imednet-toolkit/commit/bf6a5c92e490e1a063e731ae537e489ad6e79682))
+* **config:** unify profile credential resolution across CLI, SDK, TUI, and auth status ([#2544](https://github.com/fderuiter/imednet-toolkit/issues/2544)) ([ea2070b](https://github.com/fderuiter/imednet-toolkit/commit/ea2070b216a45e06a54e2f53d4fec0dfe5733982))
+* **deps:** support pandas 3, DuckDB 2, PyArrow 26 and HTTPX 0.29 ([#2560](https://github.com/fderuiter/imednet-toolkit/issues/2560)) ([d7200c1](https://github.com/fderuiter/imednet-toolkit/commit/d7200c10d665411beec39b3a40579f9609652985))
+* **profiles:** add core tier validation, CLI environment flag, and audit display ([#2555](https://github.com/fderuiter/imednet-toolkit/issues/2555)) ([2173de3](https://github.com/fderuiter/imednet-toolkit/commit/2173de3eb5ffbdbb87d391080037c61576877d14))
+* **profiles:** surface credential store status in profile show and list ([#2561](https://github.com/fderuiter/imednet-toolkit/issues/2561)) ([10947cc](https://github.com/fderuiter/imednet-toolkit/commit/10947cc4357f18c8a67967ec19be8c24d187eb0e))
+* **tui:** add interactive encrypted vault unlock with background decryption ([#2589](https://github.com/fderuiter/imednet-toolkit/issues/2589)) ([9d66ae5](https://github.com/fderuiter/imednet-toolkit/commit/9d66ae564b24575eda86900ef3b70f3bd39561ef))
+* **veeva:** add profile-scoped Veeva credential store and auth CLI ([#2593](https://github.com/fderuiter/imednet-toolkit/issues/2593)) ([cc224e3](https://github.com/fderuiter/imednet-toolkit/commit/cc224e32b0f668092f1b44af96de901bd636b6aa))
+* **workflows:** add experimental Veeva Vault connector ([#2541](https://github.com/fderuiter/imednet-toolkit/issues/2541)) ([17b6c37](https://github.com/fderuiter/imednet-toolkit/commit/17b6c37fa321a582bc116faa7721d82a41e689b4))
+
+
+### Bug Fixes
+
+* **airflow:** scope non-default connection checkpoints via variable profiles and stream names ([#2546](https://github.com/fderuiter/imednet-toolkit/issues/2546)) ([6ee079d](https://github.com/fderuiter/imednet-toolkit/commit/6ee079d47deb0f9aacf19c44be4315b42377625f))
+* **auth:** add vault file locking and preserve envelope KDF on write ([#2539](https://github.com/fderuiter/imednet-toolkit/issues/2539)) ([cca1f95](https://github.com/fderuiter/imednet-toolkit/commit/cca1f9591fd22a08bd41a62491fe17b5c8c9e2d6))
+* **auth:** guard dotted find_spec probes against missing parent packages ([#2515](https://github.com/fderuiter/imednet-toolkit/issues/2515)) ([3538193](https://github.com/fderuiter/imednet-toolkit/commit/3538193fd46fa350bc92cefa0324694978044d4d))
+* **auth:** prefer explicit vault intent in auto credential store resolution ([#2509](https://github.com/fderuiter/imednet-toolkit/issues/2509)) ([a7d6404](https://github.com/fderuiter/imednet-toolkit/commit/a7d64047a9080de22d50d6b971de03713b191560))
+* **auth:** require unlock for v2 vault clear and add logout unlock controls ([#2516](https://github.com/fderuiter/imednet-toolkit/issues/2516)) ([b2ce210](https://github.com/fderuiter/imednet-toolkit/commit/b2ce210c8069fe0d518f415cea6c26bd7c36f1b8))
+* **auth:** restrict vault parent directory chmod to new or default directories ([#2521](https://github.com/fderuiter/imednet-toolkit/issues/2521)) ([9e8dbe2](https://github.com/fderuiter/imednet-toolkit/commit/9e8dbe248e6ba845501cec860dac71a8de3f3982))
+* **auth:** surface profile errors and resolve env-backed profiles in auth status ([#2510](https://github.com/fderuiter/imednet-toolkit/issues/2510)) ([f0cc518](https://github.com/fderuiter/imednet-toolkit/commit/f0cc518cd30dfdcd9a10654135c26215bb1fdfb9))
+* **cdisc:** fix ODM item-group upserts, signature retention, and annotation SeqNum ([#2569](https://github.com/fderuiter/imednet-toolkit/issues/2569)) ([cd332a1](https://github.com/fderuiter/imednet-toolkit/commit/cd332a123ec2a24e34530c1d3d6cd9a00581841d))
+* **cdisc:** use symmetric type widening in Dataset-JSON merges ([#2567](https://github.com/fderuiter/imednet-toolkit/issues/2567)) ([5da9aa8](https://github.com/fderuiter/imednet-toolkit/commit/5da9aa82afb14181900f7b6d2669d7407dcfc5a2))
+* **cli:** add stdin secret flags, env fallback, and warnings to auth login and profile add ([#2522](https://github.com/fderuiter/imednet-toolkit/issues/2522)) ([04944b7](https://github.com/fderuiter/imednet-toolkit/commit/04944b71c0c28dd2eae88788c023d3c4643f7cd5))
+* **cli:** align resolve_profile_config precedence and oidc_leeway with load_config ([#2543](https://github.com/fderuiter/imednet-toolkit/issues/2543)) ([b31456b](https://github.com/fderuiter/imednet-toolkit/commit/b31456b8aa30339bd0cfc77e45a2e982151721cc))
+* **cli:** bind active profile in CLI dispatch and workflow store paths ([#2540](https://github.com/fderuiter/imednet-toolkit/issues/2540)) ([ad4c8a1](https://github.com/fderuiter/imednet-toolkit/commit/ad4c8a17a8c2a92f9e57bd4804685d938d21ac24))
+* **cli:** purge profile credentials by default during profile remove ([#2548](https://github.com/fderuiter/imednet-toolkit/issues/2548)) ([bc02b28](https://github.com/fderuiter/imednet-toolkit/commit/bc02b2896357ecdb451cac953379c15592826035))
+* **cli:** standardize vault unlock flags and prompts across auth and profile commands ([#2588](https://github.com/fderuiter/imednet-toolkit/issues/2588)) ([b7c0a92](https://github.com/fderuiter/imednet-toolkit/commit/b7c0a924c52fd3a9ae10a552c4fac4763e39d5f6))
+* **cli:** sync SessionStateStore in studies and profile clear/remove handlers ([#2587](https://github.com/fderuiter/imednet-toolkit/issues/2587)) ([2fc4fe0](https://github.com/fderuiter/imednet-toolkit/commit/2fc4fe088cee0a9da608f8d25a0742af5969fe05))
+* **cli:** validate credential backend before secret prompts in auth login ([#2520](https://github.com/fderuiter/imednet-toolkit/issues/2520)) ([727c63f](https://github.com/fderuiter/imednet-toolkit/commit/727c63f5ba6f3b1df74cd991275bcfc1e8bd816f))
+* **core:** forward explicit profile to state providers and scope export governance context ([#2545](https://github.com/fderuiter/imednet-toolkit/issues/2545)) ([9d06b1a](https://github.com/fderuiter/imednet-toolkit/commit/9d06b1a875fb9ea490b73d7fd2654d6f22760b71))
+* **core:** guard parent directory chmod in config and session saves ([#2595](https://github.com/fderuiter/imednet-toolkit/issues/2595)) ([0d6a6b4](https://github.com/fderuiter/imednet-toolkit/commit/0d6a6b40d4829f7595272205c72e1e472116d285))
+* **odm:** filter delta Remove nodes inline during Snapshot merge and counting ([#2573](https://github.com/fderuiter/imednet-toolkit/issues/2573)) ([ae60924](https://github.com/fderuiter/imednet-toolkit/commit/ae609241200a15d73dd50e02053eecae8c56b087))
+* **orchestration:** preserve profile context, cache and close resolved SDKs, and validate origins ([#2566](https://github.com/fderuiter/imednet-toolkit/issues/2566)) ([1a63a62](https://github.com/fderuiter/imednet-toolkit/commit/1a63a623bc62dc3709871bb243837f4fa84cbdea))
+* **parquet:** consolidate Hive pruning into single per-file pass with schema inspection ([#2571](https://github.com/fderuiter/imednet-toolkit/issues/2571)) ([d2ed15c](https://github.com/fderuiter/imednet-toolkit/commit/d2ed15cdf078c10ddf5e7dca595be3c7ea466e2b))
+* **profiles:** enforce strict profile-scoped study key resolution ([#2507](https://github.com/fderuiter/imednet-toolkit/issues/2507)) ([3101406](https://github.com/fderuiter/imednet-toolkit/commit/310140635e0d16965e7caaed472d0385185e25ff))
+* **profiles:** unify study key fallback under a profile-aware resolver ([#2542](https://github.com/fderuiter/imednet-toolkit/issues/2542)) ([4e4957e](https://github.com/fderuiter/imednet-toolkit/commit/4e4957e8b772048dc4992e0a801121a938eb4ad9))
+* **sdk:** unify SDK context entry via ExitStack and SDK-aware profile binding ([#2508](https://github.com/fderuiter/imednet-toolkit/issues/2508)) ([3053bf6](https://github.com/fderuiter/imednet-toolkit/commit/3053bf67e5069cd6881cf0d09b298acd3494cbe5))
+* **sdtm:** normalize deduplication keys and partial date year parsing ([#2570](https://github.com/fderuiter/imednet-toolkit/issues/2570)) ([100f931](https://github.com/fderuiter/imednet-toolkit/commit/100f931e76aa318a641daf96114ed4cdf2c41976))
+
+
+### Performance Improvements
+
+* **export:** gate manifest hashing and cache tabular sink schemas ([#2579](https://github.com/fderuiter/imednet-toolkit/issues/2579)) ([2140741](https://github.com/fderuiter/imednet-toolkit/commit/21407415ad8b0b2d4dfffe0ceb81800010031051))
+* **export:** share preflight study metadata across orchestrator, quality gate, and CDISC sinks ([#2574](https://github.com/fderuiter/imednet-toolkit/issues/2574)) ([abed1ac](https://github.com/fderuiter/imednet-toolkit/commit/abed1ace0b69dc985050223a7d01d250859e11d8))
+* **orchestration:** parallelize multi-profile study discovery with bounded concurrency ([#2598](https://github.com/fderuiter/imednet-toolkit/issues/2598)) ([748d186](https://github.com/fderuiter/imednet-toolkit/commit/748d1868c544c8f70bea2bd89c8b505761f0a480))
+* **sdtm:** extract lightweight ordering keys and unify stream orderer ([#2575](https://github.com/fderuiter/imednet-toolkit/issues/2575)) ([1083dd4](https://github.com/fderuiter/imednet-toolkit/commit/1083dd461b415b92c9d5c25ddcec1f4611ac2d26))
+* **subjects:** run filtered subject preflight concurrently with site validation ([#2596](https://github.com/fderuiter/imednet-toolkit/issues/2596)) ([de7a4e9](https://github.com/fderuiter/imednet-toolkit/commit/de7a4e97ac916f7ec3d62d6b16c3b8a62e76f495))
+
 ## [2.2.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-v2.1.0...imednet-v2.2.0) (2026-12-19)
 
 

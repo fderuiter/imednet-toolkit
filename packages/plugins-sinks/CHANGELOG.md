@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.2.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-plugins-sinks-v2.1.0...imednet-plugins-sinks-v2.2.0) (2027-01-02)
+
+
+### Features
+
+* **deps:** support pandas 3, DuckDB 2, PyArrow 26 and HTTPX 0.29 ([#2560](https://github.com/fderuiter/imednet-toolkit/issues/2560)) ([d7200c1](https://github.com/fderuiter/imednet-toolkit/commit/d7200c10d665411beec39b3a40579f9609652985))
+
+
+### Bug Fixes
+
+* **sinks:** redact credentials in Neo4j and MongoDB sink config repr ([#2525](https://github.com/fderuiter/imednet-toolkit/issues/2525)) ([35b08d1](https://github.com/fderuiter/imednet-toolkit/commit/35b08d1d643711d8cc90d292389340339c4b2969))
+
 ## [2.1.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-plugins-sinks-v2.0.1...imednet-plugins-sinks-v2.1.0) (2026-12-19)
 
 
