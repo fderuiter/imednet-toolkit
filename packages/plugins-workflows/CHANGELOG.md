@@ -1,5 +1,32 @@
 # Changelog
 
+## [2.3.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-workflows-v2.2.0...imednet-workflows-v2.3.0) (2027-01-02)
+
+
+### Features
+
+* **deps:** support pandas 3, DuckDB 2, PyArrow 26 and HTTPX 0.29 ([#2560](https://github.com/fderuiter/imednet-toolkit/issues/2560)) ([d7200c1](https://github.com/fderuiter/imednet-toolkit/commit/d7200c10d665411beec39b3a40579f9609652985))
+* **veeva:** add profile-scoped Veeva credential store and auth CLI ([#2593](https://github.com/fderuiter/imednet-toolkit/issues/2593)) ([cc224e3](https://github.com/fderuiter/imednet-toolkit/commit/cc224e32b0f668092f1b44af96de901bd636b6aa))
+* **workflows:** add experimental Veeva Vault connector ([#2541](https://github.com/fderuiter/imednet-toolkit/issues/2541)) ([17b6c37](https://github.com/fderuiter/imednet-toolkit/commit/17b6c37fa321a582bc116faa7721d82a41e689b4))
+* **workflows:** inspect a Vault's setup and match it to a Study ([#2572](https://github.com/fderuiter/imednet-toolkit/issues/2572)) ([7f5a5da](https://github.com/fderuiter/imednet-toolkit/commit/7f5a5dad18acca63052111eef17193d6d1637048))
+
+
+### Bug Fixes
+
+* **cli:** bind active profile in CLI dispatch and workflow store paths ([#2540](https://github.com/fderuiter/imednet-toolkit/issues/2540)) ([ad4c8a1](https://github.com/fderuiter/imednet-toolkit/commit/ad4c8a17a8c2a92f9e57bd4804685d938d21ac24))
+* **security:** enforce workspace security-floor parity in published manifests ([#2582](https://github.com/fderuiter/imednet-toolkit/issues/2582)) ([de438e9](https://github.com/fderuiter/imednet-toolkit/commit/de438e979a6dad29099370df058d1d707af9178c))
+* **workflows:** include configured Visit object in export_vault ([#2600](https://github.com/fderuiter/imednet-toolkit/issues/2600)) ([cba9708](https://github.com/fderuiter/imednet-toolkit/commit/cba970826ed0880e2012b474512f97ee87a2c28b))
+* **workflows:** remove --profile alias from validate-standards ([#2511](https://github.com/fderuiter/imednet-toolkit/issues/2511)) ([85ec9d6](https://github.com/fderuiter/imednet-toolkit/commit/85ec9d66f4eb212c843feb811c593b2aea0cd867))
+
+
+### Performance Improvements
+
+* **subjects:** run filtered subject preflight concurrently with site validation ([#2596](https://github.com/fderuiter/imednet-toolkit/issues/2596)) ([de7a4e9](https://github.com/fderuiter/imednet-toolkit/commit/de7a4e97ac916f7ec3d62d6b16c3b8a62e76f495))
+* **workflows:** filter, parallelize, and index UAT correlation lookups ([#2602](https://github.com/fderuiter/imednet-toolkit/issues/2602)) ([4657e30](https://github.com/fderuiter/imednet-toolkit/commit/4657e30c9fd2eb065d0b8a0afd10f253b5d8e8a9))
+* **workflows:** load subjects and records lazily in async UAT correlation ([#2578](https://github.com/fderuiter/imednet-toolkit/issues/2578)) ([f3a9173](https://github.com/fderuiter/imednet-toolkit/commit/f3a91738900913508771c622d1eddb63cfbb42bf))
+* **workflows:** parallelize Veeva fetches and reuse metadata caches ([#2601](https://github.com/fderuiter/imednet-toolkit/issues/2601)) ([5faa564](https://github.com/fderuiter/imednet-toolkit/commit/5faa5642d1b4d1c0b3804ac5518e2ed15a5707f4))
+* **workflows:** short-circuit unprefixed lookups and single-dump lazy payloads ([#2599](https://github.com/fderuiter/imednet-toolkit/issues/2599)) ([c344010](https://github.com/fderuiter/imednet-toolkit/commit/c34401074a5a1100087114039287425e9414c062))
+
 ## [2.2.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-workflows-v2.1.0...imednet-workflows-v2.2.0) (2026-12-19)
 
 

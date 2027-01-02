@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.3.0](https://github.com/fderuiter/imednet-toolkit/compare/apache-airflow-providers-imednet-v2.2.0...apache-airflow-providers-imednet-v2.3.0) (2027-01-02)
+
+
+### Features
+
+* **deps:** support pandas 3, DuckDB 2, PyArrow 26 and HTTPX 0.29 ([#2560](https://github.com/fderuiter/imednet-toolkit/issues/2560)) ([d7200c1](https://github.com/fderuiter/imednet-toolkit/commit/d7200c10d665411beec39b3a40579f9609652985))
+
+
+### Bug Fixes
+
+* **airflow:** assign connection-scoped profile in ImednetHook SDK config ([#2594](https://github.com/fderuiter/imednet-toolkit/issues/2594)) ([6f5d002](https://github.com/fderuiter/imednet-toolkit/commit/6f5d002626a372ebcb16085e25f7acf35308f40e))
+* **airflow:** scope non-default connection checkpoints via variable profiles and stream names ([#2546](https://github.com/fderuiter/imednet-toolkit/issues/2546)) ([6ee079d](https://github.com/fderuiter/imednet-toolkit/commit/6ee079d47deb0f9aacf19c44be4315b42377625f))
+
 ## [2.2.0](https://github.com/fderuiter/imednet-toolkit/compare/apache-airflow-providers-imednet-v2.1.0...apache-airflow-providers-imednet-v2.2.0) (2026-12-19)
 
 

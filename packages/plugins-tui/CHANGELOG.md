@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.3.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-tui-v1.2.0...imednet-tui-v1.3.0) (2027-01-02)
+
+
+### Features
+
+* **tui:** add interactive encrypted vault unlock with background decryption ([#2589](https://github.com/fderuiter/imednet-toolkit/issues/2589)) ([9d66ae5](https://github.com/fderuiter/imednet-toolkit/commit/9d66ae564b24575eda86900ef3b70f3bd39561ef))
+* **veeva:** add profile-scoped Veeva credential store and auth CLI ([#2593](https://github.com/fderuiter/imednet-toolkit/issues/2593)) ([cc224e3](https://github.com/fderuiter/imednet-toolkit/commit/cc224e32b0f668092f1b44af96de901bd636b6aa))
+* **workflows:** add experimental Veeva Vault connector ([#2541](https://github.com/fderuiter/imednet-toolkit/issues/2541)) ([17b6c37](https://github.com/fderuiter/imednet-toolkit/commit/17b6c37fa321a582bc116faa7721d82a41e689b4))
+* **workflows:** inspect a Vault's setup and match it to a Study ([#2572](https://github.com/fderuiter/imednet-toolkit/issues/2572)) ([7f5a5da](https://github.com/fderuiter/imednet-toolkit/commit/7f5a5dad18acca63052111eef17193d6d1637048))
+
+
+### Bug Fixes
+
+* **cli:** align resolve_profile_config precedence and oidc_leeway with load_config ([#2543](https://github.com/fderuiter/imednet-toolkit/issues/2543)) ([b31456b](https://github.com/fderuiter/imednet-toolkit/commit/b31456b8aa30339bd0cfc77e45a2e982151721cc))
+* **profiles:** unify study key fallback under a profile-aware resolver ([#2542](https://github.com/fderuiter/imednet-toolkit/issues/2542)) ([4e4957e](https://github.com/fderuiter/imednet-toolkit/commit/4e4957e8b772048dc4992e0a801121a938eb4ad9))
+
+
+### Performance Improvements
+
+* **workflows:** parallelize Veeva fetches and reuse metadata caches ([#2601](https://github.com/fderuiter/imednet-toolkit/issues/2601)) ([5faa564](https://github.com/fderuiter/imednet-toolkit/commit/5faa5642d1b4d1c0b3804ac5518e2ed15a5707f4))
+
 ## [1.2.0](https://github.com/fderuiter/imednet-toolkit/compare/imednet-tui-v1.1.1...imednet-tui-v1.2.0) (2026-12-19)
 
 
