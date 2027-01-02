@@ -130,6 +130,55 @@ def test_inspect_continues_without_every_permission(
     assert setup.objects[0].types == ()
 
 
+def test_inspect_reuses_connector_caches_and_skips_permissions(vault: SimulatedVault) -> None:
+    config = simulated_config("STUDY")
+    objects = connector_objects(config)
+    connector = VeevaConnector(vault.client(), config)
+
+    for name in objects:
+        meta = connector.describe(name)
+        connector.types(name)
+        for field in meta.fields.values():
+            if field.picklist:
+                connector.picklist(field.picklist)
+
+    vault.requests.clear()
+    setup = inspect_vault(
+        connector.client,
+        objects,
+        connector=connector,
+        include_permissions=False,
+    )
+
+    assert vault.requests == []
+    assert [item.meta.name for item in setup.objects] == list(objects)
+    assert all(item.permissions is None for item in setup.objects)
+    subject = next(item for item in setup.objects if item.meta.name == "subject__clin")
+    assert [kind.label for kind in subject.types] == ["Base Subject"]
+    assert subject.picklists["subject_status__clin"]["enrolled__v"] == "Enrolled"
+
+
+def test_inspect_with_connector_preserves_api_error_handling(
+    vault: SimulatedVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connector = VeevaConnector(vault.client(), simulated_config("STUDY"))
+    refuse(monkeypatch, "picklist")
+
+    setup = inspect_vault(
+        connector.client,
+        {"subject__clin": None, "gone__c": None},
+        connector=connector,
+        include_permissions=False,
+    )
+
+    assert list(setup.missing) == ["gone__c"]
+    assert "does not exist" in setup.missing["gone__c"]
+    assert any("Picklist subject_status__clin could not be read" in note for note in setup.notes)
+    assert len(setup.objects) == 1
+    assert setup.objects[0].permissions is None
+    assert setup.objects[0].picklists == {"subject_status__clin": {}}
+
+
 def test_objects_are_found_for_a_vault_without_a_mapping() -> None:
     catalog = [ObjectSummary("subject__v", "Subject", True, False)]
     assert connector_objects(None, catalog)["subject__v"] == "Written to"

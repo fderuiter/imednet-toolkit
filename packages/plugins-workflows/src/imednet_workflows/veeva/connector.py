@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections.abc import Callable, Iterator, Sequence
@@ -99,11 +100,12 @@ def fetch_source(sdk: ImednetFacade, study_key: str) -> SourceData:
 
 async def async_fetch_source(sdk: AsyncImednetFacade, study_key: str) -> SourceData:
     """Read Sites, Subjects and Visits from iMednet with an async SDK."""
-    return SourceData(
-        sites=await sdk.get_sites(study_key),
-        subjects=await sdk.get_subjects(study_key),
-        visits=await sdk.get_visits(study_key),
+    sites, subjects, visits = await asyncio.gather(
+        sdk.get_sites(study_key),
+        sdk.get_subjects(study_key),
+        sdk.get_visits(study_key),
     )
+    return SourceData(sites=sites, subjects=subjects, visits=visits)
 
 
 def list_vault_studies(client: VeevaClient) -> dict[str, str]:
@@ -224,7 +226,10 @@ class VeevaConnector:
         """Compare the mapping with the Vault's live configuration. Read-only."""
         issues: list[ReadinessIssue] = []
         study_id = vql_id(self.config.vault_study_id)
-        if study_id not in list_vault_studies(self.client):
+        study_rows = self.client.query(
+            f"SELECT id FROM {STUDY_OBJECT} WHERE id = '{study_id}'"  # noqa: S608 - names validated
+        )
+        if not any(str(row.get("id")) == study_id for row in study_rows):
             issues.append(
                 ReadinessIssue("error", f"Vault Study {study_id} was not found or is not visible.")
             )

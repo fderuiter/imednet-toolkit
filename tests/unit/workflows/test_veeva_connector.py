@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import json
 import stat
@@ -24,6 +25,7 @@ from imednet_workflows.veeva import (
     VeevaCredentials,
     VeevaError,
     VeevaStudyConfig,
+    async_fetch_source,
     build_dashboard,
     export_vault,
     load_config,
@@ -935,3 +937,63 @@ def test_export_skips_missing_or_unlinked_configured_visit_object(
 def test_config_rejects_unknown_study_config_values() -> None:
     with pytest.raises(ValueError, match="Invalid Vault DNS"):
         VeevaStudyConfig(study_key="A", vault_dns="nope", vault_id=1, vault_study_id="X")
+
+
+async def test_async_fetch_source_runs_requests_concurrently() -> None:
+    started = 0
+    all_started = asyncio.Event()
+
+    async def wait_for_all() -> None:
+        nonlocal started
+        started += 1
+        if started == 3:
+            all_started.set()
+        await asyncio.wait_for(all_started.wait(), timeout=1.0)
+
+    class ConcurrentAsyncSDK:
+        async def get_sites(self, study_key: str) -> list[Site]:
+            assert study_key == STUDY
+            await wait_for_all()
+            return [Site(site_id=1, site_name="Site 1")]
+
+        async def get_subjects(self, study_key: str) -> list[Subject]:
+            assert study_key == STUDY
+            await wait_for_all()
+            return [subject(1)]
+
+        async def get_visits(self, study_key: str) -> list[Visit]:
+            assert study_key == STUDY
+            await wait_for_all()
+            return [visit(10, 1)]
+
+    source = await async_fetch_source(ConcurrentAsyncSDK(), STUDY)  # type: ignore[arg-type]
+
+    assert started == 3
+    assert [s.site_id for s in source.sites] == [1]
+    assert [s.subject_id for s in source.subjects] == [1]
+    assert [v.visit_id for v in source.visits] == [10]
+
+
+def test_check_filters_study_query_by_id(
+    vault: SimulatedVault, connector: VeevaConnector, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    queries: list[str] = []
+    original_query = vault._query
+
+    def record_query(vql: str) -> dict[str, Any]:
+        queries.append(vql)
+        return original_query(vql)
+
+    monkeypatch.setattr(vault, "_query", record_query)
+
+    assert connector.check() == []
+    assert queries == [f"SELECT id FROM study__v WHERE id = '{SIMULATED_STUDY_ID}'"]
+
+    queries.clear()
+    connector.config.vault_study_id = "MISSING123"
+    issues = connector.check()
+    assert queries == ["SELECT id FROM study__v WHERE id = 'MISSING123'"]
+    assert any(
+        issue.level == "error" and "Vault Study MISSING123 was not found" in issue.message
+        for issue in issues
+    )

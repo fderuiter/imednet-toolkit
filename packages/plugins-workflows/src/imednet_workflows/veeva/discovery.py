@@ -5,13 +5,16 @@ from __future__ import annotations
 import difflib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from imednet.errors import ConfigurationError
 
 from .client import ObjectSummary, ObjectType, VaultObject, VeevaApiError, VeevaClient
 from .config import VeevaStudyConfig
 from .planner import COUNTRY_OBJECT, SITE_OBJECT, STUDY_OBJECT, VISIT_DEFINITION_OBJECT
+
+if TYPE_CHECKING:
+    from .connector import VeevaConnector
 
 # The object name differs between Vaults. The first one that exists is used.
 SUBJECT_OBJECTS = ("subject__clin", "subject__v")
@@ -88,6 +91,8 @@ def inspect_vault(
     names: Mapping[str, str | None],
     *,
     on_object: Callable[[str], None] | None = None,
+    connector: VeevaConnector | None = None,
+    include_permissions: bool = True,
 ) -> VaultSetup:
     """Read the setup of the given objects. Nothing in the Vault is changed.
 
@@ -95,6 +100,8 @@ def inspect_vault(
         client: Connected Vault client.
         names: Object names, each with how the connector uses it, or None.
         on_object: Called with each object name before it is read.
+        connector: Optional open connector whose metadata caches should be reused.
+        include_permissions: Whether to query per-object permissions.
 
     Returns:
         The objects found, those that could not be read with the reason, and notes on
@@ -102,31 +109,41 @@ def inspect_vault(
     """
     setup = VaultSetup()
     types: dict[str, tuple[ObjectType, ...]] = {}
-    try:
-        types = client.object_types()
-    except VeevaApiError as exc:
-        setup.notes.append(f"Object types could not be read: {exc.vault_message}")
+    if connector is None:
+        try:
+            types = client.object_types()
+        except VeevaApiError as exc:
+            setup.notes.append(f"Object types could not be read: {exc.vault_message}")
     picklists: dict[str, Mapping[str, str]] = {}
     for name, use in names.items():
         if on_object:
             on_object(name)
         try:
-            meta = client.describe(name)
+            meta = connector.describe(name) if connector is not None else client.describe(name)
         except VeevaApiError as exc:
             setup.missing[name] = exc.vault_message
             continue
         for picklist in {f.picklist for f in meta.fields.values() if f.picklist} - set(picklists):
             try:
-                picklists[picklist] = client.picklist(picklist)
+                picklists[picklist] = (
+                    connector.picklist(picklist)
+                    if connector is not None
+                    else client.picklist(picklist)
+                )
             except VeevaApiError as exc:
                 picklists[picklist] = {}
                 setup.notes.append(f"Picklist {picklist} could not be read: {exc.vault_message}")
+        object_types = (
+            connector.types(name)
+            if connector is not None
+            else tuple(t for t in types.get(name, ()) if t.active)
+        )
         setup.objects.append(
             ObjectSetup(
                 meta=meta,
                 use=use,
-                types=tuple(t for t in types.get(name, ()) if t.active),
-                permissions=_permissions(client, name),
+                types=object_types,
+                permissions=_permissions(client, name) if include_permissions else None,
                 picklists={
                     f.picklist: picklists[f.picklist] for f in meta.fields.values() if f.picklist
                 },
